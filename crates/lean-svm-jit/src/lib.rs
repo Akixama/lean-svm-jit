@@ -28,6 +28,7 @@ pub mod memory;
 pub mod opt_jit;
 pub mod runtime;
 pub mod sbpf;
+pub mod sbpf_jit;
 pub mod syscalls;
 pub mod x64;
 

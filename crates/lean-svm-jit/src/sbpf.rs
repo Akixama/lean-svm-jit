@@ -10,6 +10,7 @@ pub enum Version {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl Version {
@@ -19,6 +20,7 @@ impl Version {
             1 => Some(Self::V1),
             2 => Some(Self::V2),
             3 => Some(Self::V3),
+            4 => Some(Self::V4),
             _ => None,
         }
     }
@@ -51,22 +53,22 @@ impl Version {
         matches!(self, Self::V2)
     }
     pub const fn static_syscalls(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
     pub const fn enable_jmp32(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
     pub const fn callx_uses_src(self) -> bool {
         matches!(self, Self::V2)
     }
     pub const fn callx_uses_dst(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
     pub const fn lower_rodata_vaddr(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
     pub const fn enable_stricter_elf_headers(self) -> bool {
-        matches!(self, Self::V3)
+        matches!(self, Self::V3 | Self::V4)
     }
 }
 

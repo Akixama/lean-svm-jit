@@ -63,6 +63,20 @@ jobs:
           #print axioms LeanSvmJit.BountyProofs.fixed_arena_append_constant_memory
           #print axioms LeanSvmJit.BountyProofs.fixed_arena_sequence_zero_allocs
           #print axioms LeanSvmJit.BountyProofs.tx_constant_memory_upfront_alloc
+          #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_readonly_immutable
+          #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_owner_only_debit_and_data
+          #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_realloc_bounded
+          #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_lamport_conservation
+          #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_unchanged_roundtrip
+          #print axioms LeanSvmJit.BoundaryProofs.ix_apply_atomic_on_error
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_depth_bounded
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_no_signer_escalation
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_no_writable_escalation
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_pda_domain_separation
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_writeback_preserves_readonly_and_unpassed
+          #print axioms LeanSvmJit.BoundaryProofs.cpi_pre_sync_and_cu_monotonic
+          #print axioms LeanSvmJit.BoundaryProofs.tx_multi_ix_lamport_conservation
+          #print axioms LeanSvmJit.BoundaryProofs.tx_multi_ix_preserves_invariant
           EOF
           ! grep -q "sorryAx" /tmp/axioms.txt
 

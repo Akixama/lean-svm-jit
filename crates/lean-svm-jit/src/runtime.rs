@@ -317,12 +317,14 @@ impl SvmEngine {
 
             for &(pk, req_signer, req_writable) in cpi_metas {
                 if let Some(pos) = caller_accs.iter().position(|a| a.key == pk) {
+                    let caller_any_signer = caller_accs.iter().any(|a| a.key == pk && a.is_signer);
+                    let caller_any_writable = caller_accs.iter().any(|a| a.key == pk && a.is_writable);
                     let is_pda_signer = pda_signers.contains(&pk);
-                    let eff_signer = caller_accs[pos].is_signer || is_pda_signer;
+                    let eff_signer = caller_any_signer || is_pda_signer;
                     if req_signer && !eff_signer {
                         return Err(8); // PrivilegeEscalation (signer)
                     }
-                    if req_writable && !caller_accs[pos].is_writable {
+                    if req_writable && !caller_any_writable {
                         return Err(5); // PrivilegeEscalation (writable)
                     }
                     callee_accs.push(InvokeAccount {
@@ -360,9 +362,14 @@ impl SvmEngine {
             match res {
                 Ok(()) => {
                     for (i, mapped) in back_map.iter().enumerate() {
-                        if let Some(pos) = mapped {
+                        if let Some(_pos) = mapped {
                             if callee_accs[i].is_writable {
-                                caller_accs[*pos].account = callee_accs[i].account.clone();
+                                let pk = callee_accs[i].key;
+                                for ca in caller_accs.iter_mut() {
+                                    if ca.key == pk {
+                                        ca.account = callee_accs[i].account.clone();
+                                    }
+                                }
                             }
                         }
                     }

@@ -566,9 +566,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         let pid_addr = u64::from_le_bytes(ix_hdr[0..8].try_into().unwrap());
         let accs_addr = u64::from_le_bytes(ix_hdr[8..16].try_into().unwrap());
-        let accs_len = u64::from_le_bytes(ix_hdr[16..24].try_into().unwrap()) as usize;
+        let accs_len_u64 = u64::from_le_bytes(ix_hdr[16..24].try_into().unwrap());
         let data_addr = u64::from_le_bytes(ix_hdr[24..32].try_into().unwrap());
-        let data_len = u64::from_le_bytes(ix_hdr[32..40].try_into().unwrap()) as usize;
+        let data_len_u64 = u64::from_le_bytes(ix_hdr[32..40].try_into().unwrap());
+
+        // Enforce Agave CPI limits with overflow-proof checked arithmetic!
+        if accs_len_u64 > 255 || data_len_u64 > 10 * 1024 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let accs_len = accs_len_u64 as usize;
+        let data_len = data_len_u64 as usize;
 
         let Some(pid_slice) = translate_guest_slice(&ctx.regions, pid_addr, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -584,7 +592,11 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         let ix_data = ix_data_slice.to_vec();
 
         // SolAccountMeta (C ABI, 16 bytes): pubkey_addr (8), is_writable (1), is_signer (1), pad (6)
-        let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, accs_len * 16, false) else {
+        let Some(meta_bytes_len) = accs_len.checked_mul(16) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
@@ -605,6 +617,10 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
         // Derive PDA signers from r4 (signers_seeds_addr), r5 (signers_seeds_len)
         let mut pda_signers = Vec::new();
+        if r5 > 16 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
         let signer_sets_len = r5 as usize;
         if signer_sets_len > 0 {
             let Some(sets_bytes) =
@@ -615,7 +631,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             };
             for s_i in 0..signer_sets_len {
                 let s_addr = u64::from_le_bytes(sets_bytes[s_i * 16..s_i * 16 + 8].try_into().unwrap());
-                let s_len = u64::from_le_bytes(sets_bytes[s_i * 16 + 8..s_i * 16 + 16].try_into().unwrap()) as usize;
+                let s_len_u64 = u64::from_le_bytes(sets_bytes[s_i * 16 + 8..s_i * 16 + 16].try_into().unwrap());
+                if s_len_u64 > 16 {
+                    ctx.exit_code = ExitCode::SyscallAbort as u32;
+                    return 1;
+                }
+                let s_len = s_len_u64 as usize;
                 let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, s_addr, s_len * 16, false) else {
                     ctx.exit_code = ExitCode::AccessViolation as u32;
                     return 1;
@@ -623,8 +644,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 let mut owned_seeds = Vec::with_capacity(s_len);
                 for j in 0..s_len {
                     let ptr = u64::from_le_bytes(seed_hdrs[j * 16..j * 16 + 8].try_into().unwrap());
-                    let len = u64::from_le_bytes(seed_hdrs[j * 16 + 8..j * 16 + 16].try_into().unwrap()) as usize;
-                    let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+                    let len_u64 = u64::from_le_bytes(seed_hdrs[j * 16 + 8..j * 16 + 16].try_into().unwrap());
+                    if len_u64 > 32 {
+                        ctx.exit_code = ExitCode::SyscallAbort as u32;
+                        return 1;
+                    }
+                    let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len_u64 as usize, false) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
                         return 1;
                     };
@@ -639,32 +664,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
         }
 
-        // Sync caller input-buffer mutations -> `state.caller_accounts` BEFORE CPI!
-        for meta in &state.ser_input.metas {
-            if meta.duplicate_of.is_some() || !meta.is_writable {
-                continue;
-            }
-            let acc = &mut state.caller_accounts[meta.original_index];
-            let new_lamports = u64::from_le_bytes(
-                state.ser_input.buffer[meta.lamports_off..meta.lamports_off + 8]
-                    .try_into()
-                    .unwrap(),
-            );
-            let new_len = u64::from_le_bytes(
-                state.ser_input.buffer[meta.data_len_off..meta.data_len_off + 8]
-                    .try_into()
-                    .unwrap(),
-            ) as usize;
-            if new_len <= meta.original_data_len + crate::memory::MAX_PERMITTED_DATA_INCREASE {
-                acc.account.lamports = new_lamports;
-                acc.account.owner.copy_from_slice(
-                    &state.ser_input.buffer[meta.owner_off..meta.owner_off + 32],
-                );
-                acc.account.data.clear();
-                acc.account.data.extend_from_slice(
-                    &state.ser_input.buffer[meta.data_off..meta.data_off + new_len],
-                );
-            }
+        // Enforce ALL Solana account security rules (readonly immutability, owner-only
+        // debit/data/owner change, 10 KiB realloc cap, exact lamport conservation) BEFORE CPI!
+        if crate::memory::deserialize_parameters(
+            &state.program_id,
+            state.ser_input,
+            state.caller_accounts,
+        )
+        .is_err()
+        {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
         }
 
         // Execute CPI
@@ -688,17 +698,23 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                         continue;
                     }
                     let acc = &state.caller_accounts[meta.original_index];
+                    let len = acc.account.data.len();
+                    if len > meta.original_data_len.saturating_add(crate::memory::MAX_PERMITTED_DATA_INCREASE) {
+                        ctx.exit_code = ExitCode::SyscallAbort as u32;
+                        return 1;
+                    }
                     state.ser_input.buffer[meta.lamports_off..meta.lamports_off + 8]
                         .copy_from_slice(&acc.account.lamports.to_le_bytes());
                     state.ser_input.buffer[meta.owner_off..meta.owner_off + 32]
                         .copy_from_slice(&acc.account.owner);
-                    let len = acc.account.data.len();
-                    if len <= meta.original_data_len + crate::memory::MAX_PERMITTED_DATA_INCREASE {
-                        state.ser_input.buffer[meta.data_len_off..meta.data_len_off + 8]
-                            .copy_from_slice(&(len as u64).to_le_bytes());
-                        state.ser_input.buffer[meta.data_off..meta.data_off + len]
-                            .copy_from_slice(&acc.account.data);
-                    }
+                    state.ser_input.buffer[meta.data_len_off..meta.data_len_off + 8]
+                        .copy_from_slice(&(len as u64).to_le_bytes());
+                    state.ser_input.buffer[meta.data_off..meta.data_off + len]
+                        .copy_from_slice(&acc.account.data);
+                }
+                if ctx.cu_remaining < 0 {
+                    ctx.exit_code = ExitCode::OutOfCompute as u32;
+                    return 1;
                 }
                 ctx.regs[0] = 0;
                 return 0;

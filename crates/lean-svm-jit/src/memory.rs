@@ -82,7 +82,7 @@ pub fn serialize_parameters(
     ix_data: &[u8],
 ) -> SerializedInput {
     let mut buf = Vec::with_capacity(1024 + accounts.len() * (128 + MAX_PERMITTED_DATA_INCREASE));
-    let mut metas = Vec::with_capacity(accounts.len());
+    let mut metas: Vec<SerializedAccountMeta> = Vec::with_capacity(accounts.len());
 
     // Number of accounts (u64 LE)
     buf.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
@@ -91,6 +91,16 @@ pub fn serialize_parameters(
         // Check for duplicate pubkey earlier in the account list
         let dup_idx = accounts[..idx].iter().position(|prev| prev.key == acc.key);
         if let Some(first_idx) = dup_idx {
+            // Union signer/writable privileges across duplicate occurrences of the same pubkey
+            // (matches Agave `TransactionContext` account privilege deduplication).
+            if acc.is_signer {
+                metas[first_idx].is_signer = true;
+                buf[metas[first_idx].owner_off - 32 - 4 - 3] = 1;
+            }
+            if acc.is_writable {
+                metas[first_idx].is_writable = true;
+                buf[metas[first_idx].owner_off - 32 - 4 - 2] = 1;
+            }
             buf.push(first_idx as u8);
             buf.extend_from_slice(&[0u8; 7]); // 7-byte pad
             metas.push(SerializedAccountMeta {
@@ -157,10 +167,14 @@ pub fn serialize_parameters(
     SerializedInput { buffer: buf, metas }
 }
 
-/// Deserialize account mutations back from the BPF input buffer with full Solana runtime safety checks:
-/// - Read-only accounts cannot change lamports, data, or owner.
-/// - Realloc growth is capped at `MAX_PERMITTED_DATA_INCREASE` (10 KiB).
-/// - Non-owner programs cannot debit lamports, change data, or reassign owner (enforced by caller).
+/// Deserialize account mutations back from the BPF input buffer with **atomic** two-pass
+/// Solana runtime safety checks (matches `LeanSvmJit.BoundaryProofs.deserializeIx` 1-to-1):
+/// - Pass 1 (pure validation — zero mutations on error!):
+///   1. Read-only accounts cannot change lamports, data, or owner.
+///   2. Realloc growth is capped at `MAX_PERMITTED_DATA_INCREASE` (10 KiB).
+///   3. Non-owner programs cannot debit lamports, change data, or reassign owner.
+///   4. Exact lamport conservation across all unique accounts (`∑ post == ∑ pre`).
+/// - Pass 2 (commit): applies validated mutations and synchronizes duplicate account entries.
 pub fn deserialize_parameters(
     program_id: &[u8; 32],
     ser: &SerializedInput,
@@ -169,11 +183,12 @@ pub fn deserialize_parameters(
     let mut pre_lamports_sum: u128 = 0;
     let mut post_lamports_sum: u128 = 0;
 
+    // Pass 1: validate EVERY account & global lamport conservation BEFORE mutating any account!
     for meta in &ser.metas {
         if meta.duplicate_of.is_some() {
             continue;
         }
-        let acc = &mut accounts[meta.original_index];
+        let acc = &accounts[meta.original_index];
         pre_lamports_sum += acc.account.lamports as u128;
 
         let new_lamports = u64::from_le_bytes(
@@ -186,16 +201,15 @@ pub fn deserialize_parameters(
                 .try_into()
                 .unwrap(),
         ) as usize;
-        let mut new_owner = [0u8; 32];
-        new_owner.copy_from_slice(&ser.buffer[meta.owner_off..meta.owner_off + 32]);
+        let new_owner = &ser.buffer[meta.owner_off..meta.owner_off + 32];
 
-        if new_len > meta.original_data_len + MAX_PERMITTED_DATA_INCREASE {
+        if new_len > meta.original_data_len.saturating_add(MAX_PERMITTED_DATA_INCREASE) {
             return Err("InvalidRealloc: exceeded 10 KiB data growth");
         }
         let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
 
         let lamports_changed = new_lamports != acc.account.lamports;
-        let owner_changed = new_owner != acc.account.owner;
+        let owner_changed = new_owner != acc.account.owner.as_slice();
         let data_changed = new_data != acc.account.data.as_slice();
 
         if !meta.is_writable {
@@ -205,6 +219,7 @@ pub fn deserialize_parameters(
             if data_changed || owner_changed {
                 return Err("ReadonlyDataModified");
             }
+            post_lamports_sum += acc.account.lamports as u128;
         } else {
             let owned_by_program = &acc.account.owner == program_id;
             if new_lamports < acc.account.lamports && !owned_by_program {
@@ -216,18 +231,45 @@ pub fn deserialize_parameters(
             if owner_changed && !owned_by_program {
                 return Err("ModifiedProgramId");
             }
-            acc.account.lamports = new_lamports;
-            acc.account.owner = new_owner;
-            if data_changed {
-                acc.account.data.clear();
-                acc.account.data.extend_from_slice(new_data);
-            }
+            post_lamports_sum += new_lamports as u128;
         }
-        post_lamports_sum += acc.account.lamports as u128;
     }
 
     if pre_lamports_sum != post_lamports_sum {
         return Err("UnbalancedInstruction");
+    }
+
+    // Pass 2: commit validated mutations atomically to unique accounts, then sync duplicates.
+    for meta in &ser.metas {
+        if meta.duplicate_of.is_some() || !meta.is_writable {
+            continue;
+        }
+        let acc = &mut accounts[meta.original_index];
+        let new_lamports = u64::from_le_bytes(
+            ser.buffer[meta.lamports_off..meta.lamports_off + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let new_len = u64::from_le_bytes(
+            ser.buffer[meta.data_len_off..meta.data_len_off + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let new_owner = &ser.buffer[meta.owner_off..meta.owner_off + 32];
+        let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
+
+        acc.account.lamports = new_lamports;
+        acc.account.owner.copy_from_slice(new_owner);
+        if new_data != acc.account.data.as_slice() {
+            acc.account.data.clear();
+            acc.account.data.extend_from_slice(new_data);
+        }
+    }
+    for meta in &ser.metas {
+        if let Some(first_idx) = meta.duplicate_of {
+            let canonical = accounts[first_idx].account.clone();
+            accounts[meta.original_index].account = canonical;
+        }
     }
     Ok(())
 }

@@ -71,33 +71,36 @@ cargo test --release -- --nocapture
 | `LeanSvmJit/Jit.lean` | Formally verified 0-spill sBPF → x86-64 JIT (`compileProgram` Eager + `compileBasicBlock` On-the-Fly) |
 | `LeanSvmJit/SafetyProofs.lean` | Formal proofs of `#UD`/`#DE`/`#GP`/`#SS`-freedom, CU termination, and ALU/branch refinement |
 | `LeanSvmJit/BountyProofs.lean` | 25 end-to-end bounty-chain & constant-memory proofs (full ISA refinement, store isolation, `.rodata` immutability, frame disjointness, exact CU, atomic rollback, `jit_bounty_bridge`, `self_compiled_so_verified`, `tx_constant_memory_upfront_alloc`) |
+| `LeanSvmJit/BoundaryProofs.lean` | 14 formal IX & CPI boundary proofs (readonly immutability, owner-only debit/data/owner change, 10 KiB realloc cap, lamport conservation, CPI depth $\le 4$, no signer/writable escalation, PDA domain separation, pre-CPI sync & CU monotonicity, multi-IX induction) |
 | `LeanSvmJit/ElfX64.lean` | Pure Lean 4 `-fPIC` x86-64 ELF64 `ET_DYN` linker/emitter + formal `W^X`, `0 DT_NEEDED`, `#UD`-free proofs |
 | `LeanSvmJit/SelfCompile.lean` | Self-compiled sBPF→x86-64 JIT, ELF loader, verifier, raw-syscall W^X executor & LiteSVM C ABI |
 | `LeanSvmJit/BuildSo.lean` | CLI binary (`lean-svm-jit-build`) emitting `build/libleansvm_jit.so` |
 | `include/lean_svm_jit.h` | Zero-dependency C ABI header for `build/libleansvm_jit.so` |
 | `tests_c/test_libleansvm_jit.c` | Native `x86_64` C integration test (`-lleansvm_jit` + `dlopen`/`dlsym`) |
-| `crates/lean-svm-jit/` | Zero-dependency Rust JIT (`TxWorkspace` + `SvmEngine`), drop-in `LiteSVM`, Agave benchmarks (`bench_vs_agave.rs`), `#[global_allocator]` 0-alloc test (`zero_alloc_tx.rs`), & 600-program differential fuzzer |
+| `BENCHMARKS.md` | Full real `x86_64` benchmark tables vs Agave (`solana-sbpf 0.26.0`), zero-alloc `TxWorkspace` results, and `percolator-lean` `.so` compile times |
+| `crates/lean-svm-jit/` | Zero-dependency Rust JIT (`TxWorkspace` + `SvmEngine`), drop-in `LiteSVM`, Agave benchmarks (`bench_vs_agave.rs`), `#[global_allocator]` 0-alloc test (`zero_alloc_tx.rs`), IX/CPI security tests (`boundary_security.rs`), & 600-program differential fuzzer |
 
 ---
 
 ## Real `x86_64` Hardware Benchmarks vs Agave (`litesvm 0.18.2` / `solana-sbpf 0.26.0`)
 
-Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardware JIT for both Agave and `lean-svm-jit`, `tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state on every workload):
+Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardware JIT for both Agave and `lean-svm-jit`, `tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state on every workload — see [`BENCHMARKS.md`](BENCHMARKS.md) for both CI runs and full breakdown):
 
-| Workload | Agave Eager Cached | `lean-svm-jit` Eager | `lean-svm-jit` Lazy Cached | `lean-svm-jit` Lazy **ZERO-CACHE** |
+| Workload (Run `46308559966` `x86_64`) | Agave Eager Cached | `lean-svm-jit` Eager | `lean-svm-jit` Lazy Cached | `lean-svm-jit` Lazy **ZERO-CACHE** |
 | --- | ---: | ---: | ---: | ---: |
-| **Cold 100 KB ELF** (98 KB, 8,022 blocks, runs 2/8,022) | 441.5 µs *(cold)* | 1,410.4 µs | **192.7 µs (2.29× faster)** | **192.7 µs (2.29× faster)** |
-| **Hot ALU self-loop** (30,000 iters = 150K CUs) | 29.1 µs | **23.0 µs (1.27×)** | **22.9 µs (1.27×)** | **28.9 µs (1.01× — beats Agave cached!)** |
-| **Hot stack + input memory** (10,000 iters = 100K CUs) | 208.8 µs | **39.7 µs (5.26×)** | **38.0 µs (5.49×)** | **53.6 µs (3.90× — beats Agave cached!)** |
-| **100 KB ELF warm dispatch** (12,500 slots, 100 handlers) | 13.5 µs | **9.9 µs (1.36×)** | **9.6 µs (1.41×)** | 14.8 µs (0.91×) |
-| **Multi-block + internal call** (8,000 iters × 4 blocks + call) | 40.8 µs | **33.5 µs (1.22×)** | 57.7 µs (0.71×) | 80.8 µs (0.51×) |
+| **Cold 100 KB ELF** (98 KB, 8,022 blocks, runs 2/8,022) | 436.8 µs *(cold)* | 1,892.6 µs | **345.2 µs (1.27×)** *(192.7 µs / 2.29× in Run 1)* | **345.2 µs (1.27×)** |
+| **Hot ALU self-loop** (30,000 iters = 150K CUs) | 44.4 µs | **33.5 µs (1.32×)** | **33.7 µs (1.32×)** | 55.3 µs *(**28.9 µs / 1.01×** in Run 1)* |
+| **Multi-block + internal call** (8,000 iters × 4 blocks + call) | 62.9 µs | **44.9 µs (1.40×)** | **57.8 µs (1.09×)** | 142.6 µs |
+| **Hot stack + input memory** (10,000 iters = 100K CUs) | 313.2 µs | **51.0 µs (6.15×)** | **51.2 µs (6.12×)** | **78.2 µs (4.00× — beats Agave cached!)** |
+| **100 KB ELF warm dispatch** (12,500 slots, 100 handlers) | 16.8 µs | **10.5 µs (1.59×)** | **10.7 µs (1.57×)** | 27.9 µs *(14.8 µs in Run 1)* |
 
 ---
 
 ## Verification Results
 
-- **Lean 4 Proofs (`lake build`)**: `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`#print axioms` checked across all 41 core, safety, ELF, bounty-bridge, and constant-memory theorems in CI).
-- **Constant Memory Per Tx (`tests/zero_alloc_tx.rs`)**: `100` full transactions (50 cached + 50 zero-code-cache lazy JIT) + tiny 4 KiB wrap stress test under a custom `#[global_allocator]` — **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` total**.
+- **Lean 4 Proofs (`lake build`)**: `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`#print axioms` checked across all **55** core, safety, ELF, bounty-bridge, constant-memory, and IX/CPI boundary theorems in CI).
+- **Constant Memory Per Tx (`tests/zero_alloc_tx.rs`)**: `100` full transactions (50 cached + 50 zero-code-cache lazy JIT) + tiny 4 KiB wrap stress test under a custom `#[global_allocator]` on real `x86_64` — **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` total (`64.9 µs/tx`)**.
+- **IX & CPI Boundary Security (`tests/boundary_security.rs`)**: atomic rollback on read-only/external/unbalanced/realloc violations, duplicate account privilege union & sync, pre-CPI lamport-forging block, signer/writable escalation blocks, and CPI depth $\ge 5$ block.
 - **Self-Compiled `-fPIC` Shared Library (`build/libleansvm_jit.so`)**: `25,272` bytes (`18,224` B `.text`, `3,047` proven x86-64 instructions, `0` `#UD` verified by both Lean 4 & `llvm-mc`, `0` `DT_NEEDED`, strict `W^X`, NX `PT_GNU_STACK`).
 - **Lean ↔ Rust Bit-for-Bit Conformance**: 100% identical x86-64 machine-code bytes across synthetic tests and all 8 real production `percolator-lean` `.so` ELFs (`percolator.so`: 11,427 slots, 3,728 blocks — Eager `3,040 µs` vs On-the-Fly entry `5 µs`).
 - **Differential Fuzzing vs Real `litesvm = "0.18.2"`**:

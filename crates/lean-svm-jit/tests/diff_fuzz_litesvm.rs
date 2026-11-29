@@ -544,7 +544,9 @@ fn diff_system_transfer_and_real_percolator_so_against_litesvm() {
 
 #[test]
 fn diff_fuzz_self_compiled_so_against_litesvm() {
-    use lean_svm_jit::elf_so::{parse_and_audit_shared_lib, SharedLibVm};
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    use lean_svm_jit::elf_so::SharedLibVm;
+    use lean_svm_jit::elf_so::parse_and_audit_shared_lib;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let so_path = root.join("build/libleansvm_jit.so");
@@ -557,6 +559,9 @@ fn diff_fuzz_self_compiled_so_against_litesvm() {
         assert!(st.success());
     }
     let so_bytes = std::fs::read(&so_path).expect("read build/libleansvm_jit.so");
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let lib = parse_and_audit_shared_lib(&so_bytes).expect("audit libleansvm_jit.so");
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let lib = parse_and_audit_shared_lib(&so_bytes).expect("audit libleansvm_jit.so");
     assert_eq!(lib.dt_needed_count, 0);
 
@@ -657,8 +662,7 @@ fn diff_fuzz_self_compiled_so_against_litesvm() {
             {
                 unsafe {
                     let h = (native.litesvm_new)();
-                    let ctx = h as *mut lean_svm_jit::jit::JitContext;
-                    let in_ptr = (*ctx).input_ptr as *mut u8;
+                    let in_ptr = *((h as *const u8).add(0xA8) as *const u64) as *mut u8;
                     std::ptr::write_bytes(in_ptr, 0, 256);
                     let mut r0 = 0u64;
                     let rc = (native.litesvm_execute_elf)(h, elf.as_ptr(), elf.len() as u64, 200_000, &mut r0);

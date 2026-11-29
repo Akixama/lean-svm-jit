@@ -1535,3 +1535,121 @@ impl NativeArena {
         f(ctx_ptr);
     }
 }
+
+/// Strictly fixed-capacity single-upfront-`mmap` W^X executable arena (mirrors
+/// `LeanSvmJit.BountyProofs.FixedArenaState` 1-to-1).
+///
+/// Allocates ONE anonymous OS mapping upfront (`mmap_count == 1`) and NEVER calls `mmap` again.
+/// If an appended block would exceed `cap`, it deterministically wraps (`used = 0`) and returns
+/// `(addr, true)` so the caller clears its `dirty_pcs` table in O(blocks_compiled).
+#[cfg(all(target_arch = "x86_64", unix))]
+pub struct FixedNativeArena {
+    ptr: *mut u8,
+    used: usize,
+    cap: usize,
+    mmap_count: usize,
+    wrap_count: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl FixedNativeArena {
+    pub fn new(cap_bytes: usize) -> Result<Self, &'static str> {
+        let page_size = 4096usize;
+        let cap = ((cap_bytes.max(page_size) + page_size - 1) / page_size) * page_size;
+        unsafe {
+            let ptr = raw_mmap::mmap(
+                std::ptr::null_mut(),
+                cap,
+                raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+                raw_mmap::MAP_PRIVATE | raw_mmap::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ptr == raw_mmap::MAP_FAILED {
+                return Err("FixedNativeArena mmap failed");
+            }
+            Ok(Self {
+                ptr: ptr as *mut u8,
+                used: 0,
+                cap,
+                mmap_count: 1,
+                wrap_count: 0,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.used
+    }
+
+    #[inline]
+    pub fn mmap_count(&self) -> usize {
+        self.mmap_count
+    }
+
+    #[inline]
+    pub fn wrap_count(&self) -> usize {
+        self.wrap_count
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.used = 0;
+    }
+
+    /// Append verified machine code bytes with strict `W^X` transitions (`RW -> copy -> RX`).
+    /// Never allocates a new OS mapping; wraps to offset 0 if full (returning `wrapped = true`).
+    pub fn append_or_wrap(&mut self, code: &[u8]) -> Result<(u64, bool), &'static str> {
+        let len = code.len().max(1);
+        if len > self.cap {
+            return Err("block exceeds fixed arena capacity");
+        }
+        let aligned = (self.used + 15) & !15;
+        let (off, wrapped) = if aligned + len <= self.cap {
+            (aligned, false)
+        } else {
+            self.wrap_count += 1;
+            (0, true)
+        };
+        let page_size = 4096usize;
+        let page_start = off & !(page_size - 1);
+        let page_end = ((off + len) + page_size - 1) & !(page_size - 1);
+        let page_span = page_end - page_start;
+        unsafe {
+            let p_page = self.ptr.add(page_start) as *mut std::ffi::c_void;
+            if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
+                return Err("FixedNativeArena mprotect RW failed");
+            }
+            let dst = self.ptr.add(off);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
+                return Err("FixedNativeArena mprotect RX failed");
+            }
+            self.used = off + code.len();
+            Ok((dst as u64, wrapped))
+        }
+    }
+
+    /// # Safety
+    /// `entry_addr` must have been returned by `Self::append_or_wrap`, and `ctx_ptr` must be valid.
+    #[inline]
+    pub unsafe fn call_addr(entry_addr: u64, ctx_ptr: *mut u8) {
+        let f: unsafe extern "C" fn(*mut u8) = std::mem::transmute(entry_addr as usize);
+        f(ctx_ptr);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Drop for FixedNativeArena {
+    fn drop(&mut self) {
+        unsafe {
+            raw_mmap::munmap(self.ptr as *mut std::ffi::c_void, self.cap);
+        }
+    }
+}

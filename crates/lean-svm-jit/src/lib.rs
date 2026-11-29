@@ -30,7 +30,7 @@ pub mod sbpf;
 pub mod syscalls;
 pub mod x64;
 
-pub use jit::{ExitCode, JitMode, JitProgram};
+pub use jit::{ExitCode, JitMode, JitProgram, TxWorkspace, TxWorkspaceConfig};
 pub use runtime::{ExecError, SvmEngine};
 
 #[cfg(feature = "litesvm-compat")]

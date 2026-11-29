@@ -55,6 +55,14 @@ jobs:
           #print axioms LeanSvmJit.BountyProofs.tx_commit_atomic_rollback
           #print axioms LeanSvmJit.BountyProofs.jit_bounty_bridge
           #print axioms LeanSvmJit.BountyProofs.self_compiled_so_verified
+          #print axioms LeanSvmJit.BountyProofs.x64_encodeInsn_le_12
+          #print axioms LeanSvmJit.BountyProofs.jitItem_byteLen_le_12
+          #print axioms LeanSvmJit.BountyProofs.itemsByteLen_le_12_mul_size
+          #print axioms LeanSvmJit.BountyProofs.jit_emit_checked_mem_size_bound
+          #print axioms LeanSvmJit.BountyProofs.jit_host_stack_constant_64
+          #print axioms LeanSvmJit.BountyProofs.fixed_arena_append_constant_memory
+          #print axioms LeanSvmJit.BountyProofs.fixed_arena_sequence_zero_allocs
+          #print axioms LeanSvmJit.BountyProofs.tx_constant_memory_upfront_alloc
           EOF
           ! grep -q "sorryAx" /tmp/axioms.txt
 

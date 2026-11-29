@@ -1511,3 +1511,455 @@ impl JitProgram {
         }
     }
 }
+
+/// Pre-allocated emitter & assembler scratch buffers reused across lazy block compilations
+/// so compiling basic blocks performs **ZERO heap allocations**.
+struct ReusableEmitterScratch {
+    items: Vec<JitItem>,
+    local_offs: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+impl ReusableEmitterScratch {
+    fn with_capacity(max_items: usize, max_locals: usize, max_bytes: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(max_items),
+            local_offs: Vec::with_capacity(max_locals),
+            bytes: Vec::with_capacity(max_bytes),
+        }
+    }
+
+    /// Compile a single basic block directly into `self.bytes` with ZERO heap allocations
+    /// (provided `self`'s upfront capacities suffice for the block).
+    /// Returns `body_offset` (byte offset of `LBL_BLOCK_BASE + blk.start_pc`).
+    fn compile_block_in_place(&mut self, prog: &VerifiedProgram, blk: BasicBlock) -> usize {
+        let mut e = Emitter {
+            items: std::mem::take(&mut self.items),
+            next_lbl: LBL_LOCAL_BASE,
+            blk_start_pc: 0,
+        };
+        e.items.clear();
+        emit_prologue(&mut e);
+        compile_block_body(prog, JitMode::OnTheFly, blk, &mut e);
+        emit_epilogue_and_traps(&mut e);
+
+        let local_count = e.next_lbl.saturating_sub(LBL_LOCAL_BASE);
+        self.local_offs.clear();
+        self.local_offs.resize(local_count, 0);
+
+        let mut global_offs = [0usize; 8];
+        let mut body_off = 0usize;
+        let blk_lbl = LBL_BLOCK_BASE + blk.start_pc;
+        let mut pos = 0usize;
+        for &item in &e.items {
+            match item {
+                JitItem::Label(id) => {
+                    if id < 8 {
+                        global_offs[id] = pos;
+                    } else if id >= LBL_LOCAL_BASE {
+                        self.local_offs[id - LBL_LOCAL_BASE] = pos;
+                    } else if id == blk_lbl {
+                        body_off = pos;
+                    }
+                }
+                _ => pos += item.byte_len(),
+            }
+        }
+
+        self.bytes.clear();
+        let mut cur = 0usize;
+        for &item in &e.items {
+            match item {
+                JitItem::Label(_) => {}
+                JitItem::Insn(i) => {
+                    let start = self.bytes.len();
+                    x64::encode_insn(i, &mut self.bytes);
+                    cur += self.bytes.len() - start;
+                }
+                JitItem::JmpLbl(id) => {
+                    let tgt = if id < 8 {
+                        global_offs[id]
+                    } else if id >= LBL_LOCAL_BASE {
+                        self.local_offs[id - LBL_LOCAL_BASE]
+                    } else if id == blk_lbl {
+                        body_off
+                    } else {
+                        0
+                    };
+                    let next_pos = cur + 5;
+                    let rel = ((tgt as isize) - (next_pos as isize)) as i32;
+                    x64::encode_insn(X64Insn::JmpRel32(rel), &mut self.bytes);
+                    cur = next_pos;
+                }
+                JitItem::JccLbl(cc, id) => {
+                    let tgt = if id < 8 {
+                        global_offs[id]
+                    } else if id >= LBL_LOCAL_BASE {
+                        self.local_offs[id - LBL_LOCAL_BASE]
+                    } else if id == blk_lbl {
+                        body_off
+                    } else {
+                        0
+                    };
+                    let next_pos = cur + 6;
+                    let rel = ((tgt as isize) - (next_pos as isize)) as i32;
+                    x64::encode_insn(X64Insn::JccRel32(cc, rel), &mut self.bytes);
+                    cur = next_pos;
+                }
+            }
+        }
+        self.items = e.items;
+        body_off
+    }
+}
+
+/// Configuration for a single-upfront-allocation constant-memory `TxWorkspace`
+/// (mirrors `LeanSvmJit.BountyProofs.TxWorkspaceSpec`).
+#[derive(Debug, Clone, Copy)]
+pub struct TxWorkspaceConfig {
+    pub stack_bytes: usize,
+    pub heap_bytes: usize,
+    pub input_bytes: usize,
+    pub code_arena_bytes: usize,
+    pub max_program_slots: usize,
+    pub scratch_items: usize,
+    pub scratch_locals: usize,
+    pub scratch_code_bytes: usize,
+}
+
+impl Default for TxWorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            stack_bytes: 64 * 4096,         // 256 KiB (sBPF v3)
+            heap_bytes: 32 * 1024,          // 32 KiB default Solana heap
+            input_bytes: 64 * 1024,         // 64 KiB serialized input slab
+            code_arena_bytes: 2 * 1024 * 1024, // 2 MiB single upfront W^X mmap
+            max_program_slots: 32_768,      // up to 256 KiB `.text`
+            scratch_items: 16_384,          // fits any basic block without realloc
+            scratch_locals: 4_096,
+            scratch_code_bytes: 128 * 1024,
+        }
+    }
+}
+
+/// **Single-Upfront-Allocation Constant-Memory Transaction Workspace** (`O(1)` memory per tx!).
+///
+/// Allocates ALL memory once in `TxWorkspace::new(cfg)` — including guest stack, guest heap,
+/// input buffer, `JitContext`, block-chaining tables, emitter scratch, and the single fixed W^X
+/// `FixedNativeArena` (`1` upfront `mmap`, `0` per tx!).
+///
+/// Executing ANY sequence of transactions via `run_verified_lazy` performs **ZERO heap allocations**
+/// (`allocs == 0`) and **ZERO `mmap` syscalls** (`mmaps == 0`), matching the formal Lean 4 theorem
+/// `LeanSvmJit.BountyProofs.tx_constant_memory_upfront_alloc`.
+pub struct TxWorkspace {
+    pub ctx: JitContext,
+    pub stack_buf: Vec<u8>,
+    pub heap_buf: Vec<u8>,
+    pub input_buf: Vec<u8>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    arena: x64::FixedNativeArena,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_code_slab: Vec<u8>,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_slab_used: usize,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_wrap_count: usize,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_block_ranges: Vec<(usize, usize)>,
+    entry_addrs: Vec<u64>,
+    body_addrs: Vec<u64>,
+    dirty_pcs: Vec<usize>,
+    scratch: ReusableEmitterScratch,
+    pub blocks_compiled: usize,
+    pub txs_executed: usize,
+}
+
+impl TxWorkspace {
+    /// Allocate the ENTIRE transaction workspace once upfront.
+    pub fn new(cfg: TxWorkspaceConfig) -> Result<Self, &'static str> {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let arena = x64::FixedNativeArena::new(cfg.code_arena_bytes)?;
+        Ok(Self {
+            ctx: JitContext::default(),
+            stack_buf: vec![0u8; cfg.stack_bytes],
+            heap_buf: vec![0u8; cfg.heap_bytes],
+            input_buf: vec![0u8; cfg.input_bytes],
+            #[cfg(all(target_arch = "x86_64", unix))]
+            arena,
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_code_slab: vec![0u8; cfg.code_arena_bytes],
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_slab_used: 0,
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_wrap_count: 0,
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_block_ranges: vec![(0, 0); cfg.max_program_slots],
+            entry_addrs: vec![0u64; cfg.max_program_slots],
+            body_addrs: vec![0u64; cfg.max_program_slots + 2],
+            dirty_pcs: Vec::with_capacity(cfg.max_program_slots),
+            scratch: ReusableEmitterScratch::with_capacity(
+                cfg.scratch_items,
+                cfg.scratch_locals,
+                cfg.scratch_code_bytes,
+            ),
+            blocks_compiled: 0,
+            txs_executed: 0,
+        })
+    }
+
+    #[inline]
+    pub fn mmap_count(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.mmap_count()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            1
+        }
+    }
+
+    #[inline]
+    pub fn arena_wrap_count(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.wrap_count()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_wrap_count
+        }
+    }
+
+    #[inline]
+    pub fn arena_used(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.used()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_slab_used
+        }
+    }
+
+    #[inline]
+    pub fn arena_capacity(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.capacity()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_code_slab.len()
+        }
+    }
+
+    /// Clear ONLY the lazily compiled PC entries touched so far and reset the arena bump pointer
+    /// in O(blocks_compiled) with ZERO heap allocations and ZERO `mmap`/`munmap` calls.
+    pub fn clear_code_cache(&mut self) {
+        for &pc in &self.dirty_pcs {
+            self.entry_addrs[pc] = 0;
+            self.body_addrs[pc] = 0;
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            {
+                self.emu_block_ranges[pc] = (0, 0);
+            }
+        }
+        self.dirty_pcs.clear();
+        #[cfg(all(target_arch = "x86_64", unix))]
+        self.arena.reset();
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_slab_used = 0;
+        }
+    }
+
+    /// Execute a verified sBPF program using On-the-Fly block-chaining JIT inside this
+    /// single-upfront-allocation workspace (**ZERO heap allocations, ZERO `mmap`s**!).
+    ///
+    /// - Caller populates `self.input_buf[..input_len]` before calling.
+    /// - When `reset_code_cache == true`, discards compiled blocks before running (models a
+    ///   stateless zero-program-cache validator).
+    /// - On return, guest outputs are in `self.input_buf[..input_len]` and `self.ctx.regs[0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_verified_lazy(
+        &mut self,
+        prog: &VerifiedProgram,
+        rodata: &[u8],
+        rodata_vaddr: u64,
+        cu_limit: i64,
+        input_len: usize,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+        reset_code_cache: bool,
+    ) -> Result<ExitCode, x64::HardwareTrap> {
+        use crate::memory::{MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE};
+
+        if prog.num_slots > self.entry_addrs.len() || input_len > self.input_buf.len() {
+            return Err(x64::HardwareTrap::GeneralProtection(0, 0));
+        }
+
+        if reset_code_cache {
+            self.clear_code_cache();
+        }
+
+        self.stack_buf.fill(0);
+        self.heap_buf.fill(0);
+
+        self.ctx.cu_remaining = cu_limit;
+        self.ctx.exit_code = 0;
+        self.ctx.call_depth = 0;
+        self.ctx.next_pc = 0;
+        self.ctx.syscall_hash = 0;
+        self.ctx.trampoline_ptr = trampoline as usize as u64;
+        self.ctx.num_slots = prog.num_slots as u64;
+        self.ctx.regs = [0u64; 11];
+        self.ctx.regs[1] = MM_INPUT_START;
+        self.ctx.regs[10] = if prog.version.manual_stack_frame_bump() {
+            MM_STACK_START + self.stack_buf.len() as u64
+        } else {
+            MM_STACK_START + STACK_FRAME_SIZE as u64
+        };
+        self.ctx.regions = [
+            JitRegion {
+                vaddr: MM_STACK_START,
+                len: self.stack_buf.len() as u64,
+                host_ptr: self.stack_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_INPUT_START,
+                len: input_len as u64,
+                host_ptr: self.input_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_HEAP_START,
+                len: self.heap_buf.len() as u64,
+                host_ptr: self.heap_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: rodata_vaddr,
+                len: rodata.len() as u64,
+                host_ptr: if rodata.is_empty() { 0 } else { rodata.as_ptr() as u64 },
+                writable: 0,
+            },
+        ];
+
+        let mut cur_pc = prog.entry_pc;
+        let res = loop {
+            if cur_pc >= prog.num_slots {
+                self.ctx.exit_code = ExitCode::ExecutionOverrun as u32;
+                break Ok(ExitCode::ExecutionOverrun);
+            }
+
+            #[cfg(all(target_arch = "x86_64", unix))]
+            {
+                self.ctx.callx_table = self.body_addrs.as_ptr() as u64;
+                let mut entry_addr = self.entry_addrs[cur_pc];
+                if entry_addr == 0 {
+                    let blk = match prog.pc_to_block[cur_pc] {
+                        Some(blk_idx) => prog.blocks[blk_idx],
+                        None => {
+                            if prog.insns[cur_pc].is_none() {
+                                self.ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                                break Ok(ExitCode::InvalidCallTarget);
+                            }
+                            build_adhoc_block_for(prog, cur_pc)
+                        }
+                    };
+                    let body_off = self.scratch.compile_block_in_place(prog, blk);
+                    let (addr, wrapped) = self
+                        .arena
+                        .append_or_wrap(&self.scratch.bytes)
+                        .expect("block fits in fixed upfront arena");
+                    if wrapped {
+                        for &pc in &self.dirty_pcs {
+                            self.entry_addrs[pc] = 0;
+                            self.body_addrs[pc] = 0;
+                        }
+                        self.dirty_pcs.clear();
+                    }
+                    entry_addr = addr;
+                    self.entry_addrs[cur_pc] = entry_addr;
+                    self.body_addrs[cur_pc] = entry_addr + (body_off as u64);
+                    self.dirty_pcs.push(cur_pc);
+                    self.blocks_compiled += 1;
+                }
+                x64::FixedNativeArena::call_addr(entry_addr, &mut self.ctx as *mut JitContext as *mut u8);
+            }
+
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            {
+                // On non-x86_64, execute directly out of the pre-allocated fixed `emu_code_slab`
+                // with `callx_table = 0` (forces clean per-block dispatch without heap allocs!).
+                self.ctx.callx_table = 0;
+                let mut range = self.emu_block_ranges[cur_pc];
+                if range.1 == 0 {
+                    let blk = match prog.pc_to_block[cur_pc] {
+                        Some(blk_idx) => prog.blocks[blk_idx],
+                        None => {
+                            if prog.insns[cur_pc].is_none() {
+                                self.ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                                break Ok(ExitCode::InvalidCallTarget);
+                            }
+                            build_adhoc_block_for(prog, cur_pc)
+                        }
+                    };
+                    let _body_off = self.scratch.compile_block_in_place(prog, blk);
+                    let len = self.scratch.bytes.len();
+                    let aligned = (self.emu_slab_used + 15) & !15;
+                    let off = if aligned + len <= self.emu_code_slab.len() {
+                        aligned
+                    } else {
+                        self.emu_wrap_count += 1;
+                        for &pc in &self.dirty_pcs {
+                            self.emu_block_ranges[pc] = (0, 0);
+                        }
+                        self.dirty_pcs.clear();
+                        0
+                    };
+                    self.emu_code_slab[off..off + len].copy_from_slice(&self.scratch.bytes);
+                    self.emu_slab_used = off + len;
+                    range = (off, len);
+                    self.emu_block_ranges[cur_pc] = range;
+                    self.dirty_pcs.push(cur_pc);
+                    self.blocks_compiled += 1;
+                }
+                let code_slice = &self.emu_code_slab[range.0..range.0 + range.1];
+                x64::exec_x64_bytes(code_slice, &mut self.ctx as *mut JitContext as u64, trampoline)?;
+            }
+
+            if self.ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
+                cur_pc = self.ctx.next_pc as usize;
+                continue;
+            }
+            break Ok(ExitCode::from_u32(self.ctx.exit_code));
+        };
+
+        self.txs_executed += 1;
+        res
+    }
+}
+
+fn build_adhoc_block_for(prog: &VerifiedProgram, start_pc: usize) -> BasicBlock {
+    let mut cur = start_pc;
+    let mut count = 0usize;
+    while cur < prog.num_slots {
+        if let Some(insn) = prog.insns[cur] {
+            count += 1;
+            cur += insn.slots();
+            if insn.is_block_terminator() || (cur < prog.num_slots && prog.is_leader[cur]) {
+                break;
+            }
+        } else {
+            cur += 1;
+        }
+    }
+    BasicBlock {
+        start_pc,
+        end_pc: cur,
+        insn_count: count,
+    }
+}

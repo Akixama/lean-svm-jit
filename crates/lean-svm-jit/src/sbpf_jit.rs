@@ -36,6 +36,8 @@ pub const CTX_CB_KIND_OFF: i32 = 3368;
 pub const CTX_SLOW_MEM_TAIL_OFF: i32 = 3372;
 pub const CTX_FRAMES_PTR_OFF: i32 = 3376;
 pub const CTX_TLB_OFF: i32 = 3384;
+pub const CTX_SMALL_TLB_OFF: i32 = 5432;
+pub const CTX_SLOW_MEM_CALLS_OFF: i32 = 7480;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -51,15 +53,19 @@ pub struct TlbEntry {
     pub host_ptr: u64,  // +24
 }
 
-/// Exact bucket index used by both inline x86-64 JIT code and host TLB refill:
-/// `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
-///
-/// Maps `rodata` (0x1_0000_0000 -> 16), `stack` (0x2_0000_0000 -> 32), `heap` (0x3_0000_0000 -> 48),
-/// and up to 16 distinct 1 MiB direct-mapped accounts (0x4_0000_0000 + k*1MiB -> 0..15) to
-/// completely disjoint buckets simultaneously with zero collisions.
+/// Level-1 bucket index for large regions (`rodata`, `stack`, `heap`, and 1 MiB+ direct-mapped
+/// accounts at arbitrary unaligned offsets): `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
 #[inline]
 pub const fn tlb_bucket(vm_addr: u64) -> usize {
     (((vm_addr >> 20) ^ (vm_addr >> 28)) as usize) & (TLB_SIZE - 1)
+}
+
+/// Level-2 bucket index for small direct-mapped accounts (< 64 KiB, e.g., 165-byte SPL Token
+/// accounts packed at arbitrary unaligned offsets in the same 1 MiB page):
+/// `((vm_addr >> 7) ^ (vm_addr >> 13)) & 63`.
+#[inline]
+pub const fn small_tlb_bucket(vm_addr: u64) -> usize {
+    (((vm_addr >> 7) ^ (vm_addr >> 13)) as usize) & (TLB_SIZE - 1)
 }
 
 pub const CB_KIND_SYSCALL: i32 = 0;
@@ -126,9 +132,14 @@ pub struct SbpfJitContext {
     pub cb_kind: u32,                 // offset 3368 (0 = syscall, 1 = slow_mem)
     pub slow_mem_tail: u32,           // offset 3372 (remaining instructions in block after this mem op)
     pub frames_ptr: u64,              // offset 3376 (pointer to active JitCallFrame array)
-    /// 64-entry direct-mapped inline software TLB (2 KiB, L1-resident) for O(1) zero-FFI
-    /// address translation across arbitrary direct-mapped `MemoryRegion`s (e.g. 10 × 1 MiB accounts).
-    pub tlb: [TlbEntry; TLB_SIZE],    // offset 3384..5432
+    /// Level-1 64-entry direct-mapped inline software TLB (2 KiB, 1 MiB buckets) for `rodata`,
+    /// `stack`, `heap`, and large direct-mapped accounts at arbitrary unaligned offsets.
+    pub tlb: [TlbEntry; TLB_SIZE],        // offset 3384..5432
+    /// Level-2 64-entry direct-mapped inline software TLB (2 KiB, 128-byte buckets) for small
+    /// direct-mapped accounts (< 64 KiB) packed at arbitrary unaligned offsets in the same page.
+    pub small_tlb: [TlbEntry; TLB_SIZE],  // offset 5432..7480
+    /// Counter of host `MemoryMapping` slow-path calls (for diagnostics & benchmarking).
+    pub slow_mem_calls: u64,              // offset 7480
 }
 
 impl Default for SbpfJitContext {
@@ -152,6 +163,8 @@ impl Default for SbpfJitContext {
             slow_mem_tail: 0,
             frames_ptr: 0,
             tlb: [TlbEntry::default(); TLB_SIZE],
+            small_tlb: [TlbEntry::default(); TLB_SIZE],
+            slow_mem_calls: 0,
         }
     }
 }
@@ -885,13 +898,14 @@ fn emit_mem_access(
 ) {
     let is_store = store_val.is_some();
     let done_lbl = e.fresh_label();
+    let hit_lbl = e.fresh_label();
+    let l2_probe_lbl = e.fresh_label();
     let slow_restore_lbl = e.fresh_label();
     let width_i32 = w.bytes() as i32;
-    let len_field_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
+    let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
+    let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
-    // Fast path: single O(1) probe into the 64-entry direct-mapped software TLB (`ctx.tlb`).
-    // Bucket index: `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
-    // Zero loops, zero FFI calls, zero register spills, zero extra writable branch on stores!
+    // Level-1 fast path: O(1) probe into 64-entry large-region TLB (`((va>>20)^(va>>28)) & 63`).
     e.emit_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rcx, 20),
@@ -899,26 +913,64 @@ fn emit_mem_access(
         X64Insn::ShrImm64(Reg::Rdx, 28),
         X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
         X64Insn::AndImm64(Reg::Rcx, TLB_MASK),
-        X64Insn::ShlImm64(Reg::Rcx, 5), // * 32 (sizeof TlbEntry)
+        X64Insn::ShlImm64(Reg::Rcx, 5),
         X64Insn::AddRR64(Reg::Rcx, Reg::R15),
-        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF), // rdx = entry.vaddr
-        X64Insn::SubRR64(Reg::Rax, Reg::Rdx),             // rax = off = vm_addr - vaddr
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF),
+        X64Insn::SubRR64(Reg::Rax, Reg::Rdx), // rax = off
+    ]);
+    e.jcc(Cond::B, l2_probe_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, l1_len_off),
+        X64Insn::CmpImm64(Reg::Rdx, width_i32),
+    ]);
+    e.jcc(Cond::B, l2_probe_lbl);
+    e.emit_all(&[
+        X64Insn::SubImm64(Reg::Rdx, width_i32),
+        X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),
+    ]);
+    e.jcc(Cond::A, l2_probe_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rcx, Reg::Rcx, CTX_TLB_OFF + 24),
+        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
+    ]);
+    e.jmp(hit_lbl);
+
+    // Level-2 fast path (ONLY executed on L1 miss): restore `Rax = vm_addr`, then O(1) probe
+    // into 64-entry small-account TLB (`((va>>7)^(va>>13)) & 63`) for tightly packed unaligned
+    // small accounts (< 64 KiB) sharing a 1 MiB window.
+    e.label(l2_probe_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF),
+        X64Insn::AddRR64(Reg::Rax, Reg::Rdx), // restore exact vm_addr
+        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rcx, 7),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 13),
+        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
+        X64Insn::AndImm64(Reg::Rcx, TLB_MASK),
+        X64Insn::ShlImm64(Reg::Rcx, 5),
+        X64Insn::AddRR64(Reg::Rcx, Reg::R15),
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_SMALL_TLB_OFF),
+        X64Insn::SubRR64(Reg::Rax, Reg::Rdx), // rax = off
     ]);
     e.jcc(Cond::B, slow_restore_lbl);
     e.emit_all(&[
-        X64Insn::Load64(Reg::Rdx, Reg::Rcx, len_field_off), // read_len or write_len
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, l2_len_off),
         X64Insn::CmpImm64(Reg::Rdx, width_i32),
     ]);
     e.jcc(Cond::B, slow_restore_lbl);
     e.emit_all(&[
-        X64Insn::SubImm64(Reg::Rdx, width_i32), // rdx = len - width
-        X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),   // off <= len - width
+        X64Insn::SubImm64(Reg::Rdx, width_i32),
+        X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),
     ]);
     e.jcc(Cond::A, slow_restore_lbl);
     e.emit_all(&[
-        X64Insn::Load64(Reg::Rcx, Reg::Rcx, CTX_TLB_OFF + 24), // rcx = entry.host_ptr
-        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),                  // rcx = host_ptr + off
+        X64Insn::Load64(Reg::Rcx, Reg::Rcx, CTX_SMALL_TLB_OFF + 24),
+        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
     ]);
+
+    // Shared memory load/store on either L1 or L2 hit (`Rcx = verified host_addr`).
+    e.label(hit_lbl);
     match (load_dst, store_val) {
         (Some(dst), None) => {
             let xd = map_reg(dst);
@@ -961,11 +1013,11 @@ fn emit_mem_access(
     }
     e.jmp(done_lbl);
 
-    // Cold slow path: restore `Rax = vm_addr = off + entry.vaddr`, then invoke host
-    // `MemoryMapping` (`load_first_attempt`/`second_attempt` or store) + refill `ctx.tlb[idx]`.
+    // Cold slow path: restore `Rax = vm_addr = off + small_tlb[idx].vaddr`, then invoke host
+    // `MemoryMapping` (`load_first_attempt`/`second_attempt` or store) + refill TLB.
     e.label(slow_restore_lbl);
     e.emit_all(&[
-        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF),
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_SMALL_TLB_OFF),
         X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
         X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_ADDR_OFF),
     ]);
@@ -1990,6 +2042,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SbpfJitContext, slow_mem_tail) as i32, CTX_SLOW_MEM_TAIL_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, frames_ptr) as i32, CTX_FRAMES_PTR_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, tlb) as i32, CTX_TLB_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, small_tlb) as i32, CTX_SMALL_TLB_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, slow_mem_calls) as i32, CTX_SLOW_MEM_CALLS_OFF);
         assert_eq!(std::mem::size_of::<TlbEntry>(), 32);
     }
 }

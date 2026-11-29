@@ -63,6 +63,10 @@ jobs:
           #print axioms LeanSvmJit.BountyProofs.fixed_arena_append_constant_memory
           #print axioms LeanSvmJit.BountyProofs.fixed_arena_sequence_zero_allocs
           #print axioms LeanSvmJit.BountyProofs.tx_constant_memory_upfront_alloc
+          #print axioms LeanSvmJit.BountyProofs.stack_r10_static_bounds_safe
+          #print axioms LeanSvmJit.BountyProofs.coalesced_span_bounds_iff
+          #print axioms LeanSvmJit.BountyProofs.peephole_pow2_udiv_mod_exact
+          #print axioms LeanSvmJit.BountyProofs.batch_cache_epoch_safe_reuse
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_readonly_immutable
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_owner_only_debit_and_data
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_realloc_bounded

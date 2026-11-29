@@ -10,7 +10,7 @@ use lean_svm_jit::crypto::fnv1a64;
 use lean_svm_jit::jit::{
     compile_basic_block, compile_program, JitContext, CTX_CALLX_TBL_OFF, CTX_CALL_DEPTH_OFF,
     CTX_CU_OFF, CTX_EXIT_CODE_OFF, CTX_FRAMES_OFF, CTX_NEXT_PC_OFF, CTX_NUM_SLOTS_OFF,
-    CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF,
+    CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_STACK_BIAS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF,
 };
 use lean_svm_jit::sbpf::{parse_elf, verify_program, Version};
 use lean_svm_jit::x64::{self, Cond, Insn, Reg};
@@ -28,6 +28,7 @@ fn jit_context_abi_offsets_match_lean() {
     assert_eq!(offset_of!(JitContext, regs) as i32, CTX_REGS_OFF);
     assert_eq!(offset_of!(JitContext, regions) as i32, CTX_REGIONS_OFF);
     assert_eq!(offset_of!(JitContext, frames) as i32, CTX_FRAMES_OFF);
+    assert_eq!(offset_of!(JitContext, stack_bias) as i32, CTX_STACK_BIAS_OFF);
 }
 
 #[test]

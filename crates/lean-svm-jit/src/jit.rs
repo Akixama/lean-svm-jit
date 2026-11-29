@@ -28,6 +28,7 @@ pub const CTX_NUM_SLOTS_OFF: i32 = 48;
 pub const CTX_REGS_OFF: i32 = 56;
 pub const CTX_REGIONS_OFF: i32 = 144;
 pub const CTX_FRAMES_OFF: i32 = 272;
+pub const CTX_STACK_BIAS_OFF: i32 = 3352;
 
 pub const REGION_STRIDE: i32 = 32;
 pub const FRAME_STRIDE: i32 = 48;
@@ -101,7 +102,10 @@ pub struct JitContext {
     pub regions: [JitRegion; 4],       // offset 144..272 (0=stack, 1=input, 2=heap, 3=rodata)
     pub frames: [JitCallFrame; 64],    // offset 272..3344
     /// Opaque host pointer for syscall handler state (never accessed by guest JIT code).
-    pub user_data: *mut std::ffi::c_void,
+    pub user_data: *mut std::ffi::c_void, // offset 3344
+    /// Precomputed `regions[0].host_ptr.wrapping_sub(regions[0].vaddr)` for statically-proven
+    /// zero-branch `r10` stack-frame accesses (offset 3352; preserves all Lean offsets 0..3344).
+    pub stack_bias: u64,
 }
 
 impl Default for JitContext {
@@ -119,6 +123,7 @@ impl Default for JitContext {
             regions: [JitRegion::default(); 4],
             frames: [JitCallFrame::default(); 64],
             user_data: std::ptr::null_mut(),
+            stack_bias: 0,
         }
     }
 }
@@ -1271,6 +1276,7 @@ impl CompiledUnit {
         trampoline: unsafe extern "C" fn(u64) -> u32,
     ) -> Result<(), x64::HardwareTrap> {
         ctx.trampoline_ptr = trampoline as usize as u64;
+        ctx.stack_bias = ctx.regions[0].host_ptr.wrapping_sub(ctx.regions[0].vaddr);
         ctx.callx_table = self.callx_table.as_ptr() as u64;
         ctx.num_slots = self.pc_offsets.len() as u64;
 
@@ -1399,6 +1405,7 @@ impl JitProgram {
                 #[cfg(all(target_arch = "x86_64", unix))]
                 {
                     ctx.trampoline_ptr = trampoline as usize as u64;
+                    ctx.stack_bias = ctx.regions[0].host_ptr.wrapping_sub(ctx.regions[0].vaddr);
                     ctx.callx_table = self.lazy_body_addrs.as_ptr() as u64;
                     ctx.num_slots = self.verified.num_slots as u64;
 
@@ -1846,6 +1853,7 @@ impl TxWorkspace {
                 writable: 0,
             },
         ];
+        self.ctx.stack_bias = self.ctx.regions[0].host_ptr.wrapping_sub(self.ctx.regions[0].vaddr);
 
         let mut cur_pc = prog.entry_pc;
         let res = loop {

@@ -25,12 +25,14 @@ pub mod crypto;
 pub mod elf_so;
 pub mod jit;
 pub mod memory;
+pub mod opt_jit;
 pub mod runtime;
 pub mod sbpf;
 pub mod syscalls;
 pub mod x64;
 
 pub use jit::{ExitCode, JitMode, JitProgram, TxWorkspace, TxWorkspaceConfig};
+pub use opt_jit::{BatchJitStats, ReplayBatchCache, ReplayBatchConfig};
 pub use runtime::{ExecError, SvmEngine};
 
 #[cfg(feature = "litesvm-compat")]

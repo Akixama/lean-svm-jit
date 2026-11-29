@@ -5,7 +5,7 @@
 //! - FNV-1a 64-bit digest (for fast Lean↔Rust conformance fingerprints)
 
 /// Murmur3-32 hash matching `solana_sbpf::ebpf::hash_symbol_name` (seed = 0).
-pub fn murmur3_32(data: &[u8]) -> u32 {
+pub const fn murmur3_32(data: &[u8]) -> u32 {
     const C1: u32 = 0xcc9e_2d51;
     const C2: u32 = 0x1b87_3593;
     let mut h: u32 = 0;

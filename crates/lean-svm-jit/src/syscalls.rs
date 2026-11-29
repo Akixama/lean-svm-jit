@@ -152,7 +152,7 @@ pub struct SyscallHashes {
 }
 
 impl SyscallHashes {
-    pub fn compute() -> Self {
+    pub const fn compute() -> Self {
         Self {
             abort: murmur3_32(b"abort"),
             sol_panic: murmur3_32(b"sol_panic_"),
@@ -187,6 +187,9 @@ impl SyscallHashes {
     }
 }
 
+/// Compile-time precomputed Murmur3-32 syscall hash table (ZERO runtime hashing per syscall!).
+pub const SYSCALL_HASHES: SyscallHashes = SyscallHashes::compute();
+
 fn consume_cu(ctx: &mut JitContext, cost: i64) -> bool {
     ctx.cu_remaining -= cost;
     if ctx.cu_remaining < 0 {
@@ -218,7 +221,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 1;
     }
     let state = &mut *(ctx.user_data as *mut SyscallState<'_>);
-    let h = SyscallHashes::compute();
+    let h = &SYSCALL_HASHES;
     let hash = ctx.syscall_hash as u32;
     let (r1, r2, r3, r4, r5) = (
         ctx.regs[1],

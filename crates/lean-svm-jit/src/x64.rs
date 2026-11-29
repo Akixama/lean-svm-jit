@@ -1549,6 +1549,8 @@ pub struct FixedNativeArena {
     cap: usize,
     mmap_count: usize,
     wrap_count: usize,
+    mprotect_count: usize,
+    epoch: u64,
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
@@ -1574,8 +1576,15 @@ impl FixedNativeArena {
                 cap,
                 mmap_count: 1,
                 wrap_count: 0,
+                mprotect_count: 0,
+                epoch: 1,
             })
         }
+    }
+
+    #[inline]
+    pub fn base_addr(&self) -> u64 {
+        self.ptr as u64
     }
 
     #[inline]
@@ -1599,13 +1608,40 @@ impl FixedNativeArena {
     }
 
     #[inline]
+    pub fn mprotect_count(&self) -> usize {
+        self.mprotect_count
+    }
+
+    #[inline]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[inline]
     pub fn reset(&mut self) {
         self.used = 0;
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// Append verified machine code bytes with strict `W^X` transitions (`RW -> copy -> RX`).
     /// Never allocates a new OS mapping; wraps to offset 0 if full (returning `wrapped = true`).
     pub fn append_or_wrap(&mut self, code: &[u8]) -> Result<(u64, bool), &'static str> {
+        self.append_and_patch(code, &[], &[])
+    }
+
+    /// Append a compiled trace AND optionally fix up:
+    /// - `self_patches`: `(rel32_offset_inside_code, target_abs_addr)` resolved once `dst` is known
+    /// - `incoming_patches`: `(rel32_offset_inside_arena, target_offset_inside_code)` backpatched
+    ///   in existing arena blocks to directly chain (`jmp rel32` / `jcc rel32`) into this trace!
+    ///
+    /// Preserves strict `W^X` at all times: pages are writable ONLY during the copy/patch window
+    /// and immediately restored to `PROT_READ | PROT_EXEC` before returning.
+    pub fn append_and_patch(
+        &mut self,
+        code: &[u8],
+        self_patches: &[(usize, u64)],
+        incoming_patches: &[(usize, usize)],
+    ) -> Result<(u64, bool), &'static str> {
         let len = code.len().max(1);
         if len > self.cap {
             return Err("block exceeds fixed arena capacity");
@@ -1615,6 +1651,7 @@ impl FixedNativeArena {
             (aligned, false)
         } else {
             self.wrap_count += 1;
+            self.epoch = self.epoch.wrapping_add(1);
             (0, true)
         };
         let page_size = 4096usize;
@@ -1626,13 +1663,56 @@ impl FixedNativeArena {
             if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
                 return Err("FixedNativeArena mprotect RW failed");
             }
+            self.mprotect_count += 1;
             let dst = self.ptr.add(off);
+            let dst_addr = dst as u64;
             std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            // Patch outgoing direct `jmp rel32` / `jcc rel32` targets inside the freshly copied trace
+            for &(rel_off, tgt_addr) in self_patches {
+                debug_assert!(rel_off + 4 <= code.len());
+                let next_ip = dst_addr + (rel_off as u64) + 4;
+                let disp = ((tgt_addr as i64) - (next_ip as i64)) as i32;
+                std::ptr::copy_nonoverlapping(
+                    disp.to_le_bytes().as_ptr(),
+                    dst.add(rel_off),
+                    4,
+                );
+            }
             if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
                 return Err("FixedNativeArena mprotect RX failed");
             }
+            self.mprotect_count += 1;
             self.used = off + code.len();
-            Ok((dst as u64, wrapped))
+
+            // Backpatch any existing arena `jmp rel32` sites targeting blocks in this new trace!
+            // (Skip if arena just wrapped, since all prior blocks were invalidated.)
+            if !wrapped && !incoming_patches.is_empty() {
+                for &(arena_rel_off, target_code_off) in incoming_patches {
+                    if arena_rel_off + 4 > off {
+                        continue;
+                    }
+                    let ps = arena_rel_off & !(page_size - 1);
+                    let pe = ((arena_rel_off + 4) + page_size - 1) & !(page_size - 1);
+                    let pp = self.ptr.add(ps) as *mut std::ffi::c_void;
+                    if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
+                        return Err("FixedNativeArena backpatch mprotect RW failed");
+                    }
+                    self.mprotect_count += 1;
+                    let site_addr = (self.ptr as u64) + (arena_rel_off as u64);
+                    let tgt_addr = dst_addr + (target_code_off as u64);
+                    let disp = ((tgt_addr as i64) - ((site_addr + 4) as i64)) as i32;
+                    std::ptr::copy_nonoverlapping(
+                        disp.to_le_bytes().as_ptr(),
+                        self.ptr.add(arena_rel_off),
+                        4,
+                    );
+                    if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
+                        return Err("FixedNativeArena backpatch mprotect RX failed");
+                    }
+                    self.mprotect_count += 1;
+                }
+            }
+            Ok((dst_addr, wrapped))
         }
     }
 
@@ -1642,6 +1722,17 @@ impl FixedNativeArena {
     pub unsafe fn call_addr(entry_addr: u64, ctx_ptr: *mut u8) {
         let f: unsafe extern "C" fn(*mut u8) = std::mem::transmute(entry_addr as usize);
         f(ctx_ptr);
+    }
+
+    /// Invoke a shared entry trampoline (`extern "C" fn(ctx_ptr, body_addr)`) to enter ANY
+    /// compiled block body inside this arena without duplicating per-trace prologues.
+    ///
+    /// # Safety
+    /// `trampoline_addr` and `body_addr` must be valid executable code addresses in this arena.
+    #[inline]
+    pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
+        let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
+        f(ctx_ptr, body_addr);
     }
 }
 

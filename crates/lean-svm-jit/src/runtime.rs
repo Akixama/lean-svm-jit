@@ -314,6 +314,7 @@ impl SvmEngine {
                 writable: 0,
             },
         ];
+        ctx.stack_bias = ctx.regions[0].host_ptr.wrapping_sub(ctx.regions[0].vaddr);
 
         let clock = self.clock;
         let rent = self.rent;

@@ -1,0 +1,796 @@
+//! Core zero-dependency Solana SVM execution engine (`SvmEngine`) and drop-in
+//! `LiteSVM` API wrapper (`#[cfg(feature = "litesvm-compat")]`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::builtins::{
+    execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
+    SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
+};
+use crate::crypto::Sha256;
+use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
+use crate::memory::{
+    deserialize_parameters, serialize_parameters, InvokeAccount, RuntimeAccount, MAX_CALL_DEPTH,
+    MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
+};
+use crate::sbpf::{parse_elf, verify_program, VerifyError, Version};
+use crate::syscalls::{syscall_trampoline, ClockData, RentData, SyscallState};
+
+pub const DEFAULT_COMPUTE_BUDGET: u64 = 200_000;
+pub const MAX_COMPUTE_BUDGET: u64 = 1_400_000;
+pub const DEFAULT_HEAP_SIZE: usize = 32 * 1024;
+pub const DEFAULT_FEE_PER_SIG: u64 = 5_000;
+
+/// Instruction execution error (maps cleanly to Solana `TransactionError` / `InstructionError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    ProgramNotFound,
+    InvalidProgram(VerifyError),
+    Custom(u64),
+    OutOfCompute,
+    DivByZeroOrOverflow,
+    AccessViolation,
+    CallDepthExceeded,
+    InvalidCallTarget,
+    ExecutionOverrun,
+    SyscallAbort,
+    RuntimeViolation(&'static str),
+    InsufficientFundsForFee,
+    BlockhashNotFound,
+    HardwareTrap(crate::x64::HardwareTrap),
+}
+
+/// Core zero-dependency transaction & program execution engine (usable directly in a validator
+/// with `--no-default-features` — zero external Cargo dependencies!).
+pub struct SvmEngine {
+    pub accounts: HashMap<[u8; 32], RuntimeAccount>,
+    pub programs: HashMap<[u8; 32], JitProgram>,
+    pub jit_mode: JitMode,
+    pub clock: ClockData,
+    pub rent: RentData,
+    pub blockhash: [u8; 32],
+    pub blockhash_counter: u64,
+    pub compute_budget: u64,
+    pub heap_size: usize,
+    pub check_sigverify: bool,
+}
+
+impl Default for SvmEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SvmEngine {
+    pub fn new() -> Self {
+        let mut engine = Self {
+            accounts: HashMap::new(),
+            programs: HashMap::new(),
+            jit_mode: JitMode::OnTheFly,
+            clock: ClockData::default(),
+            rent: RentData::default(),
+            blockhash: [0u8; 32],
+            blockhash_counter: 1,
+            compute_budget: DEFAULT_COMPUTE_BUDGET,
+            heap_size: DEFAULT_HEAP_SIZE,
+            check_sigverify: false,
+        };
+        engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
+        engine.sync_sysvar_accounts();
+        engine
+    }
+
+    pub fn with_jit_mode(mut self, mode: JitMode) -> Self {
+        self.jit_mode = mode;
+        self
+    }
+
+    fn sync_sysvar_accounts(&mut self) {
+        self.accounts.insert(
+            SYSVAR_CLOCK_ID,
+            RuntimeAccount {
+                lamports: 1,
+                data: self.clock.to_bytes().to_vec(),
+                owner: [0u8; 32],
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+        self.accounts.insert(
+            SYSVAR_RENT_ID,
+            RuntimeAccount {
+                lamports: 1,
+                data: self.rent.to_bytes().to_vec(),
+                owner: [0u8; 32],
+                executable: false,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    pub fn expire_blockhash(&mut self) {
+        self.blockhash_counter += 1;
+        self.blockhash = Sha256::hash_slices(&[
+            b"lean-svm-jit-blockhash",
+            &self.blockhash_counter.to_le_bytes(),
+        ]);
+    }
+
+    pub fn warp_to_slot(&mut self, slot: u64) {
+        self.clock.slot = slot;
+        self.sync_sysvar_accounts();
+    }
+
+    /// Deploy a compiled sBPF `.so` ELF program under `program_id`.
+    /// Verifies the ELF & bytecode statically; compiles eagerly or lazily according to `self.jit_mode`.
+    pub fn add_program_bytes(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
+        let elf = parse_elf(elf_bytes).map_err(ExecError::InvalidProgram)?;
+        let verified = verify_program(elf.version, &elf.text, elf.entry_pc)
+            .map_err(ExecError::InvalidProgram)?;
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, self.jit_mode)
+            .map_err(ExecError::RuntimeViolation)?;
+        self.programs.insert(program_id, jit_prog);
+        self.accounts.insert(
+            program_id,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(elf_bytes.len()).max(1),
+                data: elf_bytes.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Deploy raw verified sBPF `.text` bytecode directly (used by differential fuzzers & unit tests).
+    pub fn add_raw_program(
+        &mut self,
+        program_id: [u8; 32],
+        version: Version,
+        text: &[u8],
+        rodata: Vec<u8>,
+    ) -> Result<(), ExecError> {
+        let verified = verify_program(version, text, 0).map_err(ExecError::InvalidProgram)?;
+        let rodata_vaddr = if version.lower_rodata_vaddr() {
+            0
+        } else {
+            0x1_0000_0000
+        };
+        let jit_prog = JitProgram::new(verified, rodata, rodata_vaddr, self.jit_mode)
+            .map_err(ExecError::RuntimeViolation)?;
+        self.programs.insert(program_id, jit_prog);
+        self.accounts.insert(
+            program_id,
+            RuntimeAccount {
+                lamports: 1,
+                data: text.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Execute a single raw instruction (top-level or CPI).
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_instruction(
+        &mut self,
+        program_id: &[u8; 32],
+        ix_data: &[u8],
+        accounts: &mut [InvokeAccount],
+        cu_remaining: &mut i64,
+        logs: &mut Vec<String>,
+        return_data: &mut ([u8; 32], Vec<u8>),
+        stack_height: usize,
+    ) -> Result<(), ExecError> {
+        // Built-in programs (System, ComputeBudget, SPL Token, Token-2022, ATA)
+        if is_builtin_program(program_id) {
+            let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::Custom)?;
+            *cu_remaining -= cost as i64;
+            if *cu_remaining < 0 {
+                return Err(ExecError::OutOfCompute);
+            }
+            return Ok(());
+        }
+
+        // Remove program temporarily so nested CPI can borrow `&mut self` cleanly
+        let mut jit_prog = self
+            .programs
+            .remove(program_id)
+            .ok_or(ExecError::ProgramNotFound)?;
+
+        let result = self.run_jit_program(
+            program_id,
+            &mut jit_prog,
+            ix_data,
+            accounts,
+            cu_remaining,
+            logs,
+            return_data,
+            stack_height,
+        );
+
+        self.programs.insert(*program_id, jit_prog);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_jit_program(
+        &mut self,
+        program_id: &[u8; 32],
+        jit_prog: &mut JitProgram,
+        ix_data: &[u8],
+        accounts: &mut [InvokeAccount],
+        cu_remaining: &mut i64,
+        logs: &mut Vec<String>,
+        return_data: &mut ([u8; 32], Vec<u8>),
+        stack_height: usize,
+    ) -> Result<(), ExecError> {
+        let mut ser = serialize_parameters(program_id, accounts, ix_data);
+
+        // Allocate stack & heap regions
+        let frame_mult = if jit_prog.verified.version.stack_frame_gaps() {
+            2
+        } else {
+            1
+        };
+        let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE * frame_mult;
+        let mut stack_buf = vec![0u8; stack_bytes];
+        let mut heap_buf = vec![0u8; self.heap_size];
+
+        let mut ctx = JitContext::default();
+        ctx.cu_remaining = *cu_remaining;
+        ctx.regs[1] = MM_INPUT_START;
+        // Initial frame pointer `r10`: top of first frame (`MM_STACK_START + STACK_FRAME_SIZE`)
+        ctx.regs[10] = if jit_prog.verified.version.manual_stack_frame_bump() {
+            MM_STACK_START + stack_bytes as u64
+        } else {
+            MM_STACK_START + STACK_FRAME_SIZE as u64
+        };
+
+        ctx.regions = [
+            JitRegion {
+                vaddr: MM_STACK_START,
+                len: stack_buf.len() as u64,
+                host_ptr: stack_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_INPUT_START,
+                len: ser.buffer.len() as u64,
+                host_ptr: ser.buffer.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_HEAP_START,
+                len: heap_buf.len() as u64,
+                host_ptr: heap_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: jit_prog.rodata_vaddr,
+                len: jit_prog.rodata.len() as u64,
+                host_ptr: if jit_prog.rodata.is_empty() {
+                    0
+                } else {
+                    jit_prog.rodata.as_ptr() as u64
+                },
+                writable: 0,
+            },
+        ];
+
+        let clock = self.clock;
+        let rent = self.rent;
+
+        let mut cpi_closure = |callee_pid: &[u8; 32],
+                               callee_data: &[u8],
+                               cpi_metas: &[([u8; 32], bool, bool)],
+                               pda_signers: &[[u8; 32]],
+                               caller_accs: &mut [InvokeAccount],
+                               cu_rem: &mut i64,
+                               cpi_logs: &mut Vec<String>,
+                               cpi_ret: &mut ([u8; 32], Vec<u8>),
+                               next_height: usize|
+         -> Result<(), u64> {
+            // Assemble callee accounts from caller accounts with privilege checks
+            let mut callee_accs = Vec::with_capacity(cpi_metas.len());
+            let mut back_map: Vec<Option<usize>> = Vec::with_capacity(cpi_metas.len());
+
+            for &(pk, req_signer, req_writable) in cpi_metas {
+                if let Some(pos) = caller_accs.iter().position(|a| a.key == pk) {
+                    let is_pda_signer = pda_signers.contains(&pk);
+                    let eff_signer = caller_accs[pos].is_signer || is_pda_signer;
+                    if req_signer && !eff_signer {
+                        return Err(8); // PrivilegeEscalation (signer)
+                    }
+                    if req_writable && !caller_accs[pos].is_writable {
+                        return Err(5); // PrivilegeEscalation (writable)
+                    }
+                    callee_accs.push(InvokeAccount {
+                        key: pk,
+                        is_signer: req_signer,
+                        is_writable: req_writable,
+                        account: caller_accs[pos].account.clone(),
+                    });
+                    back_map.push(Some(pos));
+                } else {
+                    // Check if it's a read-only program or sysvar in `self.accounts`
+                    let acc = self.accounts.get(&pk).cloned().unwrap_or_default();
+                    if req_signer || req_writable {
+                        return Err(8);
+                    }
+                    callee_accs.push(InvokeAccount {
+                        key: pk,
+                        is_signer: false,
+                        is_writable: false,
+                        account: acc,
+                    });
+                    back_map.push(None);
+                }
+            }
+
+            let res = self.invoke_instruction(
+                callee_pid,
+                callee_data,
+                &mut callee_accs,
+                cu_rem,
+                cpi_logs,
+                cpi_ret,
+                next_height,
+            );
+            match res {
+                Ok(()) => {
+                    for (i, mapped) in back_map.iter().enumerate() {
+                        if let Some(pos) = mapped {
+                            if callee_accs[i].is_writable {
+                                caller_accs[*pos].account = callee_accs[i].account.clone();
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                Err(ExecError::Custom(c)) => Err(c),
+                Err(_) => Err(1),
+            }
+        };
+
+        let mut syscall_state = SyscallState {
+            program_id: *program_id,
+            stack_height,
+            clock,
+            rent,
+            logs,
+            return_data,
+            caller_accounts: accounts,
+            ser_input: &mut ser,
+            cpi_cb: &mut cpi_closure,
+            custom_error: None,
+        };
+        ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
+
+        let exit_res = unsafe { jit_prog.run(&mut ctx, syscall_trampoline) };
+        *cu_remaining = ctx.cu_remaining;
+
+        let custom_err = syscall_state.custom_error;
+        drop(syscall_state);
+
+        let exit_code = exit_res.map_err(ExecError::HardwareTrap)?;
+        match exit_code {
+            ExitCode::Ok => {
+                if ctx.regs[0] != 0 {
+                    return Err(ExecError::Custom(ctx.regs[0]));
+                }
+                deserialize_parameters(program_id, &ser, accounts)
+                    .map_err(ExecError::RuntimeViolation)?;
+                Ok(())
+            }
+            ExitCode::OutOfCompute => Err(ExecError::OutOfCompute),
+            ExitCode::DivByZeroOrOverflow => Err(ExecError::DivByZeroOrOverflow),
+            ExitCode::AccessViolation => Err(ExecError::AccessViolation),
+            ExitCode::CallDepthExceeded => Err(ExecError::CallDepthExceeded),
+            ExitCode::InvalidCallTarget => Err(ExecError::InvalidCallTarget),
+            ExitCode::ExecutionOverrun => Err(ExecError::ExecutionOverrun),
+            ExitCode::SyscallAbort => {
+                if let Some(c) = custom_err {
+                    Err(ExecError::Custom(c))
+                } else {
+                    Err(ExecError::SyscallAbort)
+                }
+            }
+        }
+    }
+
+    /// Parse ComputeBudget instructions in a transaction to get its effective CU limit & heap size.
+    pub fn parse_compute_budget_ixs(&self, ixs: &[(&[u8; 32], &[u8])]) -> (u64, usize) {
+        let mut cu_limit = self.compute_budget;
+        let mut heap = self.heap_size;
+        for &(pid, data) in ixs {
+            if *pid == COMPUTE_BUDGET_PROGRAM_ID && !data.is_empty() {
+                match data[0] {
+                    // RequestHeapFrame (u32 LE)
+                    1 if data.len() >= 5 => {
+                        let req = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
+                        if req >= 32 * 1024 && req <= 256 * 1024 && req % 1024 == 0 {
+                            heap = req;
+                        }
+                    }
+                    // SetComputeUnitLimit (u32 LE)
+                    2 if data.len() >= 5 => {
+                        let req = u32::from_le_bytes(data[1..5].try_into().unwrap()) as u64;
+                        cu_limit = req.min(MAX_COMPUTE_BUDGET);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (cu_limit, heap)
+    }
+
+    pub fn add_program_from_file_raw(
+        &mut self,
+        program_id: [u8; 32],
+        path: impl AsRef<Path>,
+    ) -> Result<(), ExecError> {
+        let bytes = std::fs::read(path).map_err(|_| ExecError::ProgramNotFound)?;
+        self.add_program_bytes(program_id, &bytes)
+    }
+}
+
+// ============================================================================
+// Drop-in `LiteSVM` API (`#[cfg(feature = "litesvm-compat")]`)
+// ============================================================================
+
+#[cfg(feature = "litesvm-compat")]
+pub mod compat {
+    use super::*;
+    use crate::builtins::SYSTEM_PROGRAM_ID;
+    use solana_account::Account;
+    use solana_address::Address;
+    use solana_clock::Clock;
+    use solana_message::Hash;
+    use solana_transaction::versioned::VersionedTransaction;
+    use solana_transaction::Transaction;
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct ReturnData {
+        pub program_id: Address,
+        pub data: Vec<u8>,
+    }
+
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub struct TransactionMetadata {
+        pub logs: Vec<String>,
+        pub compute_units_consumed: u64,
+        pub return_data: ReturnData,
+        pub fee: u64,
+    }
+
+    impl TransactionMetadata {
+        pub fn pretty_logs(&self) -> String {
+            self.logs.join("\n")
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct FailedTransactionMetadata {
+        pub err: ExecError,
+        pub meta: TransactionMetadata,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SimulatedTransactionInfo {
+        pub meta: TransactionMetadata,
+        pub post_accounts: Vec<(Address, Account)>,
+    }
+
+    pub type TransactionResult = Result<TransactionMetadata, FailedTransactionMetadata>;
+
+    /// Trait for `get_sysvar` / `set_sysvar` drop-in compatibility.
+    pub trait SvmSysvar: Sized {
+        fn get_from(engine: &SvmEngine) -> Self;
+        fn set_on(engine: &mut SvmEngine, val: &Self);
+    }
+
+    impl SvmSysvar for Clock {
+        fn get_from(engine: &SvmEngine) -> Self {
+            Clock {
+                slot: engine.clock.slot,
+                epoch_start_timestamp: engine.clock.epoch_start_timestamp,
+                epoch: engine.clock.epoch,
+                leader_schedule_epoch: engine.clock.leader_schedule_epoch,
+                unix_timestamp: engine.clock.unix_timestamp,
+            }
+        }
+        fn set_on(engine: &mut SvmEngine, val: &Self) {
+            engine.clock = ClockData {
+                slot: val.slot,
+                epoch_start_timestamp: val.epoch_start_timestamp,
+                epoch: val.epoch,
+                leader_schedule_epoch: val.leader_schedule_epoch,
+                unix_timestamp: val.unix_timestamp,
+            };
+            engine.sync_sysvar_accounts();
+        }
+    }
+
+    fn to_runtime_account(a: Account) -> RuntimeAccount {
+        RuntimeAccount {
+            lamports: a.lamports,
+            data: a.data,
+            owner: a.owner.to_bytes(),
+            executable: a.executable,
+            rent_epoch: a.rent_epoch,
+        }
+    }
+
+    fn from_runtime_account(a: &RuntimeAccount) -> Account {
+        Account {
+            lamports: a.lamports,
+            data: a.data.clone(),
+            owner: Address::new_from_array(a.owner),
+            executable: a.executable,
+            rent_epoch: a.rent_epoch,
+        }
+    }
+
+    /// Drop-in replacement for `litesvm::LiteSVM`, powered by the Lean-4-verified
+    /// zero-dependency sBPF → x86-64 JIT compiler!
+    pub struct LiteSVM {
+        pub engine: SvmEngine,
+    }
+
+    impl Default for LiteSVM {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl LiteSVM {
+        pub fn new() -> Self {
+            Self {
+                engine: SvmEngine::new(),
+            }
+        }
+
+        pub fn with_jit_mode(mut self, mode: JitMode) -> Self {
+            self.engine.jit_mode = mode;
+            self
+        }
+
+        pub fn with_compute_budget(mut self, max_cu: u64) -> Self {
+            self.engine.compute_budget = max_cu;
+            self
+        }
+
+        pub fn add_program(&mut self, program_id: Address, elf_bytes: &[u8]) -> Result<(), ExecError> {
+            self.engine.add_program_bytes(program_id.to_bytes(), elf_bytes)
+        }
+
+        pub fn add_program_from_file(
+            &mut self,
+            program_id: Address,
+            path: impl AsRef<Path>,
+        ) -> Result<(), ExecError> {
+            self.engine
+                .add_program_from_file_raw(program_id.to_bytes(), path)
+        }
+
+        pub fn set_account(&mut self, pubkey: Address, account: Account) -> Result<(), ExecError> {
+            self.engine
+                .accounts
+                .insert(pubkey.to_bytes(), to_runtime_account(account));
+            Ok(())
+        }
+
+        pub fn get_account(&self, pubkey: &Address) -> Option<Account> {
+            self.engine
+                .accounts
+                .get(&pubkey.to_bytes())
+                .map(from_runtime_account)
+        }
+
+        pub fn airdrop(&mut self, pubkey: &Address, lamports: u64) -> TransactionResult {
+            let entry = self
+                .engine
+                .accounts
+                .entry(pubkey.to_bytes())
+                .or_insert_with(|| RuntimeAccount {
+                    lamports: 0,
+                    data: Vec::new(),
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                });
+            entry.lamports = entry.lamports.saturating_add(lamports);
+            Ok(TransactionMetadata::default())
+        }
+
+        pub fn get_sysvar<T: SvmSysvar>(&self) -> T {
+            T::get_from(&self.engine)
+        }
+
+        pub fn set_sysvar<T: SvmSysvar>(&mut self, sysvar: &T) {
+            T::set_on(&mut self.engine, sysvar);
+        }
+
+        pub fn warp_to_slot(&mut self, slot: u64) {
+            self.engine.warp_to_slot(slot);
+        }
+
+        pub fn latest_blockhash(&self) -> Hash {
+            Hash::new_from_array(self.engine.blockhash)
+        }
+
+        pub fn expire_blockhash(&mut self) {
+            self.engine.expire_blockhash();
+        }
+
+        pub fn send_transaction(&mut self, tx: impl Into<VersionedTransaction>) -> TransactionResult {
+            self.process_tx(tx.into(), true).map(|info| info.meta)
+        }
+
+        pub fn simulate_transaction(
+            &mut self,
+            tx: impl Into<VersionedTransaction>,
+        ) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata> {
+            self.process_tx(tx.into(), false)
+        }
+
+        pub fn send_legacy_transaction(&mut self, tx: Transaction) -> TransactionResult {
+            self.send_transaction(VersionedTransaction::from(tx))
+        }
+
+        fn process_tx(
+            &mut self,
+            tx: VersionedTransaction,
+            commit: bool,
+        ) -> Result<SimulatedTransactionInfo, FailedTransactionMetadata> {
+            let msg = &tx.message;
+            let keys: &[Address] = msg.static_account_keys();
+            let num_sigs = tx.signatures.len() as u64;
+            let fee = num_sigs.max(1) * DEFAULT_FEE_PER_SIG;
+
+            // Fee payer is account 0
+            if keys.is_empty() {
+                return Err(FailedTransactionMetadata {
+                    err: ExecError::RuntimeViolation("empty account keys"),
+                    meta: TransactionMetadata::default(),
+                });
+            }
+            let payer_key = keys[0].to_bytes();
+
+            // Snapshot accounts for atomic rollback on instruction error or simulation
+            let mut working: Vec<(Address, RuntimeAccount)> = keys
+                .iter()
+                .map(|k| {
+                    let acc = self
+                        .engine
+                        .accounts
+                        .get(&k.to_bytes())
+                        .cloned()
+                        .unwrap_or_default();
+                    (*k, acc)
+                })
+                .collect();
+
+            if working[0].1.lamports < fee {
+                return Err(FailedTransactionMetadata {
+                    err: ExecError::InsufficientFundsForFee,
+                    meta: TransactionMetadata::default(),
+                });
+            }
+            working[0].1.lamports -= fee;
+
+            let compiled_ixs = msg.instructions();
+            let ix_slices: Vec<([u8; 32], &[u8])> = compiled_ixs
+                .iter()
+                .map(|ci| (keys[ci.program_id_index as usize].to_bytes(), ci.data.as_slice()))
+                .collect();
+            let ix_ref_slices: Vec<(&[u8; 32], &[u8])> =
+                ix_slices.iter().map(|(p, d)| (p, *d)).collect();
+            let (cu_budget, heap_size) = self.engine.parse_compute_budget_ixs(&ix_ref_slices);
+            let old_heap = self.engine.heap_size;
+            self.engine.heap_size = heap_size;
+
+            let mut cu_remaining = cu_budget as i64;
+            let mut logs = Vec::new();
+            let mut return_data = ([0u8; 32], Vec::new());
+
+            for ci in compiled_ixs {
+                let prog_id = keys[ci.program_id_index as usize].to_bytes();
+                let mut ix_accs: Vec<InvokeAccount> = ci
+                    .accounts
+                    .iter()
+                    .map(|&idx| {
+                        let i = idx as usize;
+                        InvokeAccount {
+                            key: keys[i].to_bytes(),
+                            is_signer: msg.is_signer(i),
+                            is_writable: msg.is_maybe_writable_with_reserved_addresses(
+                                i,
+                                None::<&std::collections::HashSet<Address>>,
+                            ),
+                            account: working[i].1.clone(),
+                        }
+                    })
+                    .collect();
+
+                let res = self.engine.invoke_instruction(
+                    &prog_id,
+                    &ci.data,
+                    &mut ix_accs,
+                    &mut cu_remaining,
+                    &mut logs,
+                    &mut return_data,
+                    1,
+                );
+
+                match res {
+                    Ok(()) => {
+                        for (pos, &idx) in ci.accounts.iter().enumerate() {
+                            let i = idx as usize;
+                            if ix_accs[pos].is_writable {
+                                working[i].1 = ix_accs[pos].account.clone();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.engine.heap_size = old_heap;
+                        let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
+                        // Even on failed tx, fee payer pays fee if committed (Agave semantics)
+                        if commit {
+                            if let Some(payer) = self.engine.accounts.get_mut(&payer_key) {
+                                payer.lamports = payer.lamports.saturating_sub(fee);
+                            }
+                        }
+                        return Err(FailedTransactionMetadata {
+                            err,
+                            meta: TransactionMetadata {
+                                logs,
+                                compute_units_consumed: consumed,
+                                return_data: ReturnData {
+                                    program_id: Address::new_from_array(return_data.0),
+                                    data: return_data.1,
+                                },
+                                fee,
+                            },
+                        });
+                    }
+                }
+            }
+
+            self.engine.heap_size = old_heap;
+            let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
+            let post_accounts: Vec<(Address, Account)> = working
+                .iter()
+                .map(|(k, a)| (*k, from_runtime_account(a)))
+                .collect();
+
+            if commit {
+                for (k, acc) in working {
+                    if acc.lamports == 0 && acc.data.is_empty() && !acc.executable {
+                        self.engine.accounts.remove(&k.to_bytes());
+                    } else {
+                        self.engine.accounts.insert(k.to_bytes(), acc);
+                    }
+                }
+            }
+
+            Ok(SimulatedTransactionInfo {
+                meta: TransactionMetadata {
+                    logs,
+                    compute_units_consumed: consumed,
+                    return_data: ReturnData {
+                        program_id: Address::new_from_array(return_data.0),
+                        data: return_data.1,
+                    },
+                    fee,
+                },
+                post_accounts,
+            })
+        }
+    }
+}

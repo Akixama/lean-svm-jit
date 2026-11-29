@@ -1,0 +1,289 @@
+//! Exact Solana SVM 4-region virtual memory layout and BPF ABI input serializer/deserializer.
+//!
+//! Matches Agave's `solana_program_runtime::serialization` bit-for-bit:
+//! - Region 0 (`0x2_0000_0000`): Stack (`64 * 4096 = 256 KiB` RW; `512 KiB` with V0 gaps)
+//! - Region 1 (`0x4_0000_0000`): Input buffer (serialized accounts + ix data + program_id, RW)
+//! - Region 2 (`0x3_0000_0000`): Heap (`32 KiB` default, up to `256 KiB`, RW)
+//! - Region 3 (`0x0` in V3 / `0x1_0000_0000` in V0..V2): Rodata (RO)
+
+use crate::jit::JitRegion;
+
+pub const MM_RODATA_START_V3: u64 = 0x0;
+pub const MM_PROGRAM_START: u64 = 0x1_0000_0000;
+pub const MM_STACK_START: u64 = 0x2_0000_0000;
+pub const MM_HEAP_START: u64 = 0x3_0000_0000;
+pub const MM_INPUT_START: u64 = 0x4_0000_0000;
+
+pub const STACK_FRAME_SIZE: usize = 4096;
+pub const MAX_CALL_DEPTH: usize = 64;
+pub const MAX_PERMITTED_DATA_INCREASE: usize = 10 * 1024;
+pub const BPF_ALIGN_OF_U128: usize = 8;
+
+/// Runtime account record (zero external dependencies; converts to/from `solana_account::Account`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeAccount {
+    pub lamports: u64,
+    pub data: Vec<u8>,
+    pub owner: [u8; 32],
+    pub executable: bool,
+    pub rent_epoch: u64,
+}
+
+impl Default for RuntimeAccount {
+    fn default() -> Self {
+        Self {
+            lamports: 0,
+            data: Vec::new(),
+            owner: [0u8; 32],
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+}
+
+/// Account metadata passed into a single BPF instruction invocation.
+#[derive(Debug, Clone)]
+pub struct InvokeAccount {
+    pub key: [u8; 32],
+    pub is_signer: bool,
+    pub is_writable: bool,
+    pub account: RuntimeAccount,
+}
+
+/// Recorded layout metadata for deserializing account mutations back out of the input buffer.
+#[derive(Debug, Clone)]
+pub struct SerializedAccountMeta {
+    pub original_index: usize,
+    pub duplicate_of: Option<usize>,
+    pub lamports_off: usize,
+    pub data_len_off: usize,
+    pub data_off: usize,
+    pub original_data_len: usize,
+    pub owner_off: usize,
+    pub is_writable: bool,
+    pub is_signer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SerializedInput {
+    pub buffer: Vec<u8>,
+    pub metas: Vec<SerializedAccountMeta>,
+}
+
+#[inline]
+fn align_up(x: usize, align: usize) -> usize {
+    (x + align - 1) & !(align - 1)
+}
+
+/// Serialize accounts, instruction data, and `program_id` into Solana's exact BPF input ABI.
+pub fn serialize_parameters(
+    program_id: &[u8; 32],
+    accounts: &[InvokeAccount],
+    ix_data: &[u8],
+) -> SerializedInput {
+    let mut buf = Vec::with_capacity(1024 + accounts.len() * (128 + MAX_PERMITTED_DATA_INCREASE));
+    let mut metas = Vec::with_capacity(accounts.len());
+
+    // Number of accounts (u64 LE)
+    buf.extend_from_slice(&(accounts.len() as u64).to_le_bytes());
+
+    for (idx, acc) in accounts.iter().enumerate() {
+        // Check for duplicate pubkey earlier in the account list
+        let dup_idx = accounts[..idx].iter().position(|prev| prev.key == acc.key);
+        if let Some(first_idx) = dup_idx {
+            buf.push(first_idx as u8);
+            buf.extend_from_slice(&[0u8; 7]); // 7-byte pad
+            metas.push(SerializedAccountMeta {
+                original_index: idx,
+                duplicate_of: Some(first_idx),
+                lamports_off: 0,
+                data_len_off: 0,
+                data_off: 0,
+                original_data_len: 0,
+                owner_off: 0,
+                is_writable: acc.is_writable,
+                is_signer: acc.is_signer,
+            });
+            continue;
+        }
+
+        buf.push(0xFF); // non-duplicate sentinel
+        buf.push(acc.is_signer as u8);
+        buf.push(acc.is_writable as u8);
+        buf.push(acc.account.executable as u8);
+        // original_data_len (u32 LE, 4 bytes) — Agave ABI uses these 4 padding bytes for original_data_len
+        buf.extend_from_slice(&(acc.account.data.len() as u32).to_le_bytes());
+        // key (32 bytes)
+        buf.extend_from_slice(&acc.key);
+        // owner (32 bytes)
+        let owner_off = buf.len();
+        buf.extend_from_slice(&acc.account.owner);
+        // lamports (u64 LE)
+        let lamports_off = buf.len();
+        buf.extend_from_slice(&acc.account.lamports.to_le_bytes());
+        // data_len (u64 LE)
+        let data_len_off = buf.len();
+        let data_len = acc.account.data.len();
+        buf.extend_from_slice(&(data_len as u64).to_le_bytes());
+        // data bytes + 10 KiB realloc space
+        let data_off = buf.len();
+        buf.extend_from_slice(&acc.account.data);
+        buf.resize(buf.len() + MAX_PERMITTED_DATA_INCREASE, 0);
+        // 8-byte alignment padding before rent_epoch
+        let aligned = align_up(buf.len(), BPF_ALIGN_OF_U128);
+        buf.resize(aligned, 0);
+        // rent_epoch (u64 LE)
+        buf.extend_from_slice(&acc.account.rent_epoch.to_le_bytes());
+
+        metas.push(SerializedAccountMeta {
+            original_index: idx,
+            duplicate_of: None,
+            lamports_off,
+            data_len_off,
+            data_off,
+            original_data_len: data_len,
+            owner_off,
+            is_writable: acc.is_writable,
+            is_signer: acc.is_signer,
+        });
+    }
+
+    // Instruction data length (u64 LE) + bytes
+    buf.extend_from_slice(&(ix_data.len() as u64).to_le_bytes());
+    buf.extend_from_slice(ix_data);
+    // Program ID (32 bytes)
+    buf.extend_from_slice(program_id);
+
+    SerializedInput { buffer: buf, metas }
+}
+
+/// Deserialize account mutations back from the BPF input buffer with full Solana runtime safety checks:
+/// - Read-only accounts cannot change lamports, data, or owner.
+/// - Realloc growth is capped at `MAX_PERMITTED_DATA_INCREASE` (10 KiB).
+/// - Non-owner programs cannot debit lamports, change data, or reassign owner (enforced by caller).
+pub fn deserialize_parameters(
+    program_id: &[u8; 32],
+    ser: &SerializedInput,
+    accounts: &mut [InvokeAccount],
+) -> Result<(), &'static str> {
+    let mut pre_lamports_sum: u128 = 0;
+    let mut post_lamports_sum: u128 = 0;
+
+    for meta in &ser.metas {
+        if meta.duplicate_of.is_some() {
+            continue;
+        }
+        let acc = &mut accounts[meta.original_index];
+        pre_lamports_sum += acc.account.lamports as u128;
+
+        let new_lamports = u64::from_le_bytes(
+            ser.buffer[meta.lamports_off..meta.lamports_off + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let new_len = u64::from_le_bytes(
+            ser.buffer[meta.data_len_off..meta.data_len_off + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let mut new_owner = [0u8; 32];
+        new_owner.copy_from_slice(&ser.buffer[meta.owner_off..meta.owner_off + 32]);
+
+        if new_len > meta.original_data_len + MAX_PERMITTED_DATA_INCREASE {
+            return Err("InvalidRealloc: exceeded 10 KiB data growth");
+        }
+        let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
+
+        let lamports_changed = new_lamports != acc.account.lamports;
+        let owner_changed = new_owner != acc.account.owner;
+        let data_changed = new_data != acc.account.data.as_slice();
+
+        if !meta.is_writable {
+            if lamports_changed {
+                return Err("ReadonlyLamportChange");
+            }
+            if data_changed || owner_changed {
+                return Err("ReadonlyDataModified");
+            }
+        } else {
+            let owned_by_program = &acc.account.owner == program_id;
+            if new_lamports < acc.account.lamports && !owned_by_program {
+                return Err("ExternalAccountLamportSpend");
+            }
+            if data_changed && !owned_by_program {
+                return Err("ExternalAccountDataModified");
+            }
+            if owner_changed && !owned_by_program {
+                return Err("ModifiedProgramId");
+            }
+            acc.account.lamports = new_lamports;
+            acc.account.owner = new_owner;
+            if data_changed {
+                acc.account.data.clear();
+                acc.account.data.extend_from_slice(new_data);
+            }
+        }
+        post_lamports_sum += acc.account.lamports as u128;
+    }
+
+    if pre_lamports_sum != post_lamports_sum {
+        return Err("UnbalancedInstruction");
+    }
+    Ok(())
+}
+
+/// Safe guest virtual-to-host translator used by syscalls (matches JIT inline bounds checks 1:1).
+pub fn translate_guest_slice<'a>(
+    regions: &[JitRegion; 4],
+    vaddr: u64,
+    len: usize,
+    write: bool,
+) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let indices: &[usize] = if write { &[0, 1, 2] } else { &[0, 1, 2, 3] };
+    for &idx in indices {
+        let r = regions[idx];
+        if write && r.writable == 0 {
+            continue;
+        }
+        if vaddr >= r.vaddr {
+            let off = vaddr - r.vaddr;
+            if let Some(end) = off.checked_add(len as u64) {
+                if end <= r.len && r.host_ptr != 0 {
+                    let ptr = (r.host_ptr + off) as *const u8;
+                    return Some(unsafe { std::slice::from_raw_parts(ptr, len) });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Mutable variant of `translate_guest_slice` for writable guest buffers.
+pub fn translate_guest_slice_mut<'a>(
+    regions: &[JitRegion; 4],
+    vaddr: u64,
+    len: usize,
+) -> Option<&'a mut [u8]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    for idx in 0..3 {
+        let r = regions[idx];
+        if r.writable == 0 {
+            continue;
+        }
+        if vaddr >= r.vaddr {
+            let off = vaddr - r.vaddr;
+            if let Some(end) = off.checked_add(len as u64) {
+                if end <= r.len && r.host_ptr != 0 {
+                    let ptr = (r.host_ptr + off) as *mut u8;
+                    return Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
+                }
+            }
+        }
+    }
+    None
+}

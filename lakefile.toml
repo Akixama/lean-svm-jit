@@ -1,0 +1,11 @@
+name = "lean-svm-jit"
+version = "0.1.0"
+defaultTargets = ["LeanSvmJit", "lean-svm-jit-conformance"]
+
+[[lean_lib]]
+name = "LeanSvmJit"
+
+[[lean_exe]]
+name = "lean-svm-jit-conformance"
+root = "LeanSvmJit.Conformance"
+supportInterpreter = true

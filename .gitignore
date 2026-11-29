@@ -1,0 +1,6 @@
+/.lake
+/target
+crates/lean-svm-jit/target
+*.olean
+*.ilean
+*.so

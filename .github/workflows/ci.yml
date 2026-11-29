@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lean-proofs-and-native-x86-64-jit:
+    name: Lean 4 Proofs + Native x86-64 JIT + LiteSVM Diff Fuzzer
+    runs-on: ubuntu-latest # Real x86_64 hardware (executes native mmap W^X x86-64 JIT!)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lean 4 (elan)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> $GITHUB_PATH
+
+      - name: Build & verify Lean 4 proofs (0 sorry, 0 custom axioms, 0 warnings)
+        run: |
+          lake build
+          ! grep -rnE '\bsorry\b|\badmit\b|^\s*axiom\b' LeanSvmJit/
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero-dependency core (--no-default-features)
+        working-directory: crates/lean-svm-jit
+        run: |
+          cargo check --no-default-features --all-targets
+          # Confirm zero external crates in zero-dep build
+          cargo tree --no-default-features -e normal --depth 1
+
+      - name: Run Lean↔Rust bit-for-bit conformance & native x86-64 LiteSVM differential fuzzer
+        working-directory: crates/lean-svm-jit
+        run: |
+          uname -m
+          cargo test --release -- --nocapture

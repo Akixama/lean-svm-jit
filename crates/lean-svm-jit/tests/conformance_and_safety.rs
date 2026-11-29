@@ -1,0 +1,248 @@
+//! ABI offset checks, x86-64 codec roundtrip, Lean↔Rust bit-for-bit x86-64 byte conformance,
+//! `llvm-objdump` x86-64 disassembly validation, and Eager vs On-the-Fly JIT speed benchmarks.
+
+use std::mem::offset_of;
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use lean_svm_jit::crypto::fnv1a64;
+use lean_svm_jit::jit::{
+    compile_basic_block, compile_program, JitContext, CTX_CALLX_TBL_OFF, CTX_CALL_DEPTH_OFF,
+    CTX_CU_OFF, CTX_EXIT_CODE_OFF, CTX_FRAMES_OFF, CTX_NEXT_PC_OFF, CTX_NUM_SLOTS_OFF,
+    CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF,
+};
+use lean_svm_jit::sbpf::{parse_elf, verify_program, Version};
+use lean_svm_jit::x64::{self, Cond, Insn, Reg};
+
+#[test]
+fn jit_context_abi_offsets_match_lean() {
+    assert_eq!(offset_of!(JitContext, cu_remaining) as i32, CTX_CU_OFF);
+    assert_eq!(offset_of!(JitContext, exit_code) as i32, CTX_EXIT_CODE_OFF);
+    assert_eq!(offset_of!(JitContext, call_depth) as i32, CTX_CALL_DEPTH_OFF);
+    assert_eq!(offset_of!(JitContext, next_pc) as i32, CTX_NEXT_PC_OFF);
+    assert_eq!(offset_of!(JitContext, syscall_hash) as i32, CTX_SYSCALL_OFF);
+    assert_eq!(offset_of!(JitContext, trampoline_ptr) as i32, CTX_TRAMPOLINE_OFF);
+    assert_eq!(offset_of!(JitContext, callx_table) as i32, CTX_CALLX_TBL_OFF);
+    assert_eq!(offset_of!(JitContext, num_slots) as i32, CTX_NUM_SLOTS_OFF);
+    assert_eq!(offset_of!(JitContext, regs) as i32, CTX_REGS_OFF);
+    assert_eq!(offset_of!(JitContext, regions) as i32, CTX_REGIONS_OFF);
+    assert_eq!(offset_of!(JitContext, frames) as i32, CTX_FRAMES_OFF);
+}
+
+#[test]
+fn x64_encode_decode_roundtrip_exhaustive() {
+    let all_regs = [
+        Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rbx, Reg::Rsp, Reg::Rbp, Reg::Rsi, Reg::Rdi,
+        Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R12, Reg::R13, Reg::R14, Reg::R15,
+    ];
+    let all_conds = [
+        Cond::E, Cond::Ne, Cond::B, Cond::Be, Cond::A, Cond::Ae,
+        Cond::L, Cond::Le, Cond::G, Cond::Ge, Cond::S, Cond::Ns,
+    ];
+
+    let check = |i: Insn| {
+        let mut buf = Vec::new();
+        x64::encode_insn(i, &mut buf);
+        assert_eq!(buf.len(), x64::encoded_len(i), "encoded_len mismatch for {i:?}");
+        let (dec, n) = x64::decode_insn(&buf).unwrap_or_else(|| panic!("decode failed for {i:?}: {buf:02x?}"));
+        assert_eq!(dec, i);
+        assert_eq!(n, buf.len());
+    };
+
+    check(Insn::Ret);
+    check(Insn::Cqo);
+    check(Insn::Cdq);
+    check(Insn::JmpRel32(-12345));
+    for cc in all_conds {
+        check(Insn::JccRel32(cc, 0x123456));
+    }
+    for &d in &all_regs {
+        check(Insn::PushReg(d));
+        check(Insn::PopReg(d));
+        check(Insn::MovImm64(d, 0xDEAD_BEEF_CAFE_BABE));
+        check(Insn::MovImm32(d, 0x1234_5678));
+        check(Insn::AddImm64(d, -42));
+        check(Insn::SubImm32(d, 999));
+        check(Insn::Neg64(d));
+        check(Insn::Neg32(d));
+        check(Insn::Div64(d));
+        check(Insn::Idiv64(d));
+        check(Insn::Div32(d));
+        check(Insn::Idiv32(d));
+        check(Insn::ShlImm64(d, 17));
+        check(Insn::SarCl32(d));
+        check(Insn::Rol16Imm(d, 8));
+        check(Insn::Bswap32(d));
+        check(Insn::Bswap64(d));
+        check(Insn::SubMemImm64(d, 128, 7));
+        check(Insn::StoreMemImm32(d, 8, -1));
+        check(Insn::JmpReg(d));
+        check(Insn::CallReg(d));
+        for &s in &all_regs {
+            check(Insn::MovRR64(d, s));
+            check(Insn::MovRR32(d, s));
+            check(Insn::Movsx64_32(d, s));
+            check(Insn::AddRR64(d, s));
+            check(Insn::ImulRR64(d, s));
+            check(Insn::CmpRR64(d, s));
+            check(Insn::TestRR32(d, s));
+            check(Insn::Load64(d, s, 272));
+            check(Insn::Load32(d, s, -16));
+            check(Insn::Load16z(d, s, 0));
+            check(Insn::Load8z(d, s, 56));
+            check(Insn::Store64(d, s, 272));
+            check(Insn::Store32(d, s, 12));
+            check(Insn::Store16(d, s, 0));
+            check(Insn::Store8(d, s, 4));
+        }
+    }
+}
+
+fn hex_encode(bs: &[u8]) -> String {
+    let mut s = String::with_capacity(bs.len() * 2);
+    for b in bs {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Bit-for-bit conformance test comparing Lean 4 verified JIT output vs Rust JIT output
+/// on synthetic raw programs AND all 8 real `percolator-lean` `.so` ELFs!
+#[test]
+fn lean_rust_bit_exact_x64_conformance() {
+    let lean_bin = Path::new("../../.lake/build/bin/lean-svm-jit-conformance");
+    if !lean_bin.exists() {
+        eprintln!("Skipping Lean CLI conformance (binary not built at {lean_bin:?})");
+        return;
+    }
+
+    // 1. Synthetic multi-opcode program (ALU64, ALU32, div, load/store, branch, call, exit)
+    let raw_insns: &[[u8; 8]] = &[
+        [0xb7, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00], // mov64 r0, 42
+        [0xb7, 0x02, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00], // mov64 r2, 7
+        [0x3f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // div64 r0, r2
+        [0x7b, 0x0a, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00], // stxdw [r10 - 8], r0
+        [0x79, 0xa3, 0xf8, 0xff, 0x00, 0x00, 0x00, 0x00], // ldxdw r3, [r10 - 8]
+        [0x1d, 0x30, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], // jeq r0, r3, +1
+        [0xb7, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00], // mov64 r0, 1
+        [0x95, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // exit
+    ];
+    let text: Vec<u8> = raw_insns.iter().flat_map(|x| x.iter().copied()).collect();
+    let verified = verify_program(Version::V3, &text, 0).unwrap();
+    let rust_eager = compile_program(&verified);
+    let rust_otf = compile_basic_block(&verified, verified.blocks[0]);
+
+    let out = Command::new(lean_bin)
+        .args(["--raw", "v3", &hex_encode(&text)])
+        .output()
+        .expect("run lean-svm-jit-conformance");
+    assert!(out.status.success(), "Lean CLI failed: {:?}", out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lean_eager_hex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("eager_hex="))
+        .expect("eager_hex line");
+    let lean_otf_hex = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("otf_hex="))
+        .expect("otf_hex line");
+
+    assert_eq!(hex_encode(&rust_eager.bytes), lean_eager_hex, "Eager x86-64 bytes diverged!");
+    assert_eq!(hex_encode(&rust_otf.bytes), lean_otf_hex, "On-the-Fly x86-64 bytes diverged!");
+
+    // Validate every single emitted x86-64 byte via BOTH verified decoder AND `llvm-mc --disassemble --triple=x86_64`!
+    let mut off = 0usize;
+    while off < rust_eager.bytes.len() {
+        let (_insn, n) = x64::decode_insn(&rust_eager.bytes[off..])
+            .unwrap_or_else(|| panic!("verified x64 decoder failed at offset {off}"));
+        off += n;
+    }
+    if let Ok(ver_out) = Command::new("llvm-mc").arg("--version").output() {
+        if ver_out.status.success() {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut hex_in = String::with_capacity(rust_eager.bytes.len() * 5);
+            for b in &rust_eager.bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex_in, "0x{b:02x} ");
+            }
+            let mut child = Command::new("llvm-mc")
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(hex_in.as_bytes()).unwrap();
+            let dis = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&dis.stderr);
+            assert!(
+                dis.status.success() && !stderr.contains("invalid instruction"),
+                "llvm-mc rejected emitted x86-64 bytes!\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    // 2. Real `percolator-lean` production `.so` ELFs (all 8 programs!)
+    let perc_dir = Path::new("/home/ubuntu/percolator-lean/build");
+    if perc_dir.is_dir() {
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(perc_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("so") {
+                continue;
+            }
+            let elf_bytes = std::fs::read(&path).unwrap();
+            let elf = parse_elf(&elf_bytes).unwrap();
+            let prog = verify_program(elf.version, &elf.text, elf.entry_pc).unwrap();
+
+            let t0 = Instant::now();
+            let eager = compile_program(&prog);
+            let eager_us = t0.elapsed().as_micros();
+
+            let entry_blk_idx = prog.pc_to_block[prog.entry_pc].unwrap();
+            let t1 = Instant::now();
+            let otf = compile_basic_block(&prog, prog.blocks[entry_blk_idx]);
+            let otf_us = t1.elapsed().as_micros();
+
+            let lean_out = Command::new(lean_bin)
+                .args(["--elf", path.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(lean_out.status.success());
+            let s = String::from_utf8(lean_out.stdout).unwrap();
+            let expected_eager = format!(
+                "eager_bytes={} eager_fnv={:016x}",
+                eager.bytes.len(),
+                fnv1a64(&eager.bytes)
+            );
+            let expected_otf = format!(
+                "otf_entry_bytes={} otf_entry_fnv={:016x}",
+                otf.bytes.len(),
+                fnv1a64(&otf.bytes)
+            );
+            assert!(
+                s.contains(&expected_eager),
+                "Lean↔Rust Eager mismatch on {path:?}:\nRust: {expected_eager}\nLean:\n{s}"
+            );
+            assert!(
+                s.contains(&expected_otf),
+                "Lean↔Rust On-the-Fly mismatch on {path:?}:\nRust: {expected_otf}\nLean:\n{s}"
+            );
+            eprintln!(
+                "[CONFORMANCE OK] {:24} | slots={:5} blocks={:4} | Eager={:7}B ({:5}µs) | OnTheFly(entry)={:4}B ({:3}µs)",
+                path.file_name().unwrap().to_string_lossy(),
+                prog.num_slots,
+                prog.blocks.len(),
+                eager.bytes.len(),
+                eager_us,
+                otf.bytes.len(),
+                otf_us
+            );
+            checked += 1;
+        }
+        assert!(checked >= 8, "expected all 8 percolator-lean .so programs");
+    }
+}

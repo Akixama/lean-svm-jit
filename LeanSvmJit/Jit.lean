@@ -95,8 +95,9 @@ inductive JitMode where
 
 /-- Emitter state for constructing `List JitItem` with fresh local label IDs. -/
 structure EmitState where
-  items   : Array JitItem := #[]
-  nextLbl : Nat := LBL_LOCAL_BASE
+  items      : Array JitItem := #[]
+  nextLbl    : Nat := LBL_LOCAL_BASE
+  blkStartPc : Nat := 0
   deriving Inhabited
 
 def EmitState.emit (s : EmitState) (i : X64.Insn) : EmitState :=
@@ -284,16 +285,39 @@ def mapJmpCond : JmpCond → X64.Cond
 
 /-- Emit a transfer to target sBPF PC `tgtPc`:
     - In `eager` mode: direct `jmp LBL_BLOCK_BASE + tgtPc`.
-    - In `onTheFly` mode: writes `ctx.next_pc = tgtPc`, `ctx.exit_code = EXIT_CODE_CONTINUE`,
-      and jumps to `LBL_EPILOGUE` so the lazy JIT compiles/dispatches `tgtPc` on demand. -/
+    - In `onTheFly` mode:
+      - Self-loop (`tgtPc == s.blkStartPc`): direct `jmp LBL_BLOCK_BASE + tgtPc` (0 overhead!).
+      - Cross-block: fast-path block-chaining table lookup (`ctx.callx_table[tgtPc]`) → direct
+        native `jmp rax` with ZERO epilogue/prologue/host roundtrip once compiled; on cold miss,
+        writes `ctx.next_pc = tgtPc`, `ctx.exit_code = EXIT_CODE_CONTINUE`, and exits to lazy JIT. -/
 def emitTransferToPc (mode : JitMode) (s : EmitState) (tgtPc : Nat) : EmitState :=
   match mode with
   | .eager => s.emitJmp (LBL_BLOCK_BASE + tgtPc)
   | .onTheFly =>
-    (s.emitAll
-      [ .movImm64 .rax (UInt64.ofNat tgtPc)
-      , .store64 .r15 .rax CTX_NEXT_PC_OFF
-      , .storeMemImm32 .r15 CTX_EXIT_CODE_OFF EXIT_CODE_CONTINUE ]).emitJmp LBL_EPILOGUE
+    if tgtPc == s.blkStartPc then
+      s.emitJmp (LBL_BLOCK_BASE + tgtPc)
+    else
+      let (missLbl, s) := s.freshLabel
+      let s := s.emitAll
+        [ .load64 .rcx .r15 CTX_CALLX_TBL_OFF
+        , .testRR64 .rcx .rcx ]
+      let s := s.emitJcc .e missLbl
+      let s :=
+        if tgtPc * 8 ≤ 0x7FFFFFFF then
+          s.emit (.load64 .rax .rcx (Int32.ofInt (tgtPc * 8)))
+        else
+          s.emitAll
+            [ .movImm64 .rax (UInt64.ofNat (tgtPc * 8))
+            , .addRR64 .rcx .rax
+            , .load64 .rax .rcx 0 ]
+      let s := s.emit (.testRR64 .rax .rax)
+      let s := s.emitJcc .e missLbl
+      let s := s.emit (.jmpReg .rax)
+      let s := s.emitLabel missLbl
+      (s.emitAll
+        [ .movImm64 .rax (UInt64.ofNat tgtPc)
+        , .store64 .r15 .rax CTX_NEXT_PC_OFF
+        , .storeMemImm32 .r15 CTX_EXIT_CODE_OFF EXIT_CODE_CONTINUE ]).emitJmp LBL_EPILOGUE
 
 /-- Emit pushing a call frame onto `ctx.frames[call_depth]` and updating `r10` (if fixed frames). -/
 def emitPushCallFrame (ver : Version) (s : EmitState) (retPc : Nat) : EmitState :=
@@ -491,10 +515,14 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
     match mode with
     | .eager => s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
     | .onTheFly =>
-      let (takenLbl, s) := s.freshLabel
-      let s := s.emitJcc (mapJmpCond cond) takenLbl
-      let s := emitTransferToPc .onTheFly s nextPc
-      emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
+      if tgt == s.blkStartPc then
+        let s := s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
+        emitTransferToPc .onTheFly s nextPc
+      else
+        let (takenLbl, s) := s.freshLabel
+        let s := s.emitJcc (mapJmpCond cond) takenLbl
+        let s := emitTransferToPc .onTheFly s nextPc
+        emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
   | .jcc64Reg cond dst src off =>
     let xd := mapReg dst
     let xs := mapReg src
@@ -505,10 +533,14 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
     match mode with
     | .eager => s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
     | .onTheFly =>
-      let (takenLbl, s) := s.freshLabel
-      let s := s.emitJcc (mapJmpCond cond) takenLbl
-      let s := emitTransferToPc .onTheFly s nextPc
-      emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
+      if tgt == s.blkStartPc then
+        let s := s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
+        emitTransferToPc .onTheFly s nextPc
+      else
+        let (takenLbl, s) := s.freshLabel
+        let s := s.emitJcc (mapJmpCond cond) takenLbl
+        let s := emitTransferToPc .onTheFly s nextPc
+        emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
   | .jcc32Imm cond dst off imm =>
     let xd := mapReg dst
     let tgt := jumpTargetPc pc off
@@ -518,10 +550,14 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
     match mode with
     | .eager => s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
     | .onTheFly =>
-      let (takenLbl, s) := s.freshLabel
-      let s := s.emitJcc (mapJmpCond cond) takenLbl
-      let s := emitTransferToPc .onTheFly s nextPc
-      emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
+      if tgt == s.blkStartPc then
+        let s := s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
+        emitTransferToPc .onTheFly s nextPc
+      else
+        let (takenLbl, s) := s.freshLabel
+        let s := s.emitJcc (mapJmpCond cond) takenLbl
+        let s := emitTransferToPc .onTheFly s nextPc
+        emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
   | .jcc32Reg cond dst src off =>
     let xd := mapReg dst
     let xs := mapReg src
@@ -532,10 +568,14 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
     match mode with
     | .eager => s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
     | .onTheFly =>
-      let (takenLbl, s) := s.freshLabel
-      let s := s.emitJcc (mapJmpCond cond) takenLbl
-      let s := emitTransferToPc .onTheFly s nextPc
-      emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
+      if tgt == s.blkStartPc then
+        let s := s.emitJcc (mapJmpCond cond) (LBL_BLOCK_BASE + tgt)
+        emitTransferToPc .onTheFly s nextPc
+      else
+        let (takenLbl, s) := s.freshLabel
+        let s := s.emitJcc (mapJmpCond cond) takenLbl
+        let s := emitTransferToPc .onTheFly s nextPc
+        emitTransferToPc .onTheFly (s.emitLabel takenLbl) tgt
   | .callImm tgtPc =>
     let s := emitPushCallFrame ver s nextPc
     emitTransferToPc mode s tgtPc
@@ -586,6 +626,20 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
       let s := s.emitJcc .e LBL_TRAP_CALLX
       s.emit (.jmpReg .rax)
     | .onTheFly =>
+      let (missLbl, s) := s.freshLabel
+      let s := s.emitAll
+        [ .load64 .rcx .r15 CTX_CALLX_TBL_OFF
+        , .testRR64 .rcx .rcx ]
+      let s := s.emitJcc .e missLbl
+      let s := s.emitAll
+        [ .load64 .rax .r15 CTX_NEXT_PC_OFF
+        , .shlImm64 .rax 3
+        , .addRR64 .rcx .rax
+        , .load64 .rax .rcx 0
+        , .testRR64 .rax .rax ]
+      let s := s.emitJcc .e missLbl
+      let s := s.emit (.jmpReg .rax)
+      let s := s.emitLabel missLbl
       (s.emit (.storeMemImm32 .r15 CTX_EXIT_CODE_OFF EXIT_CODE_CONTINUE)).emitJmp LBL_EPILOGUE
   | .exit =>
     let (popFrameLbl, s) := s.freshLabel
@@ -624,6 +678,24 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
       let s := s.emitJcc .e LBL_TRAP_OVERRUN
       s.emit (.jmpReg .rax)
     | .onTheFly =>
+      let (missLbl, s) := s.freshLabel
+      let s := s.emitAll
+        [ .load64 .rcx .r15 CTX_NUM_SLOTS_OFF
+        , .cmpRR64 .rax .rcx ]
+      let s := s.emitJcc .ae LBL_TRAP_OVERRUN
+      let s := s.emitAll
+        [ .load64 .rcx .r15 CTX_CALLX_TBL_OFF
+        , .testRR64 .rcx .rcx ]
+      let s := s.emitJcc .e missLbl
+      let s := s.emitAll
+        [ .movRR64 .rdx .rax
+        , .shlImm64 .rdx 3
+        , .addRR64 .rcx .rdx
+        , .load64 .rdx .rcx 0
+        , .testRR64 .rdx .rdx ]
+      let s := s.emitJcc .e missLbl
+      let s := s.emit (.jmpReg .rdx)
+      let s := s.emitLabel missLbl
       (s.emitAll
         [ .store64 .r15 .rax CTX_NEXT_PC_OFF
         , .storeMemImm32 .r15 CTX_EXIT_CODE_OFF EXIT_CODE_CONTINUE ]).emitJmp LBL_EPILOGUE
@@ -686,6 +758,7 @@ def compileInsnFull (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Ins
     (`sub qword [r15 + 0], insnCount; jl LBL_TRAP_OOC`). -/
 def compileBlockBody (prog : VerifiedProgram) (mode : JitMode) (blk : BasicBlock)
     (s : EmitState) : EmitState :=
+  let s := { s with blkStartPc := blk.startPc }
   let s := s.emitLabel (LBL_BLOCK_BASE + blk.startPc)
   -- Exact basic-block CU metering (guarantees termination!)
   let s := s.emit (.subMemImm64 .r15 CTX_CU_OFF (Int32.ofInt blk.insnCount))

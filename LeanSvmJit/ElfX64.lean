@@ -366,24 +366,28 @@ def emitSharedLibX64
     for o in sortedOffs do
       if o > off then return o - off
     return textSize - off
-  let mut dynsymBytes := pushSym ByteArray.empty 0 0 0 0 0 0 -- STN_UNDEF
-  let mut symAddrs : List (String × UInt64) := []
-  for (name, off) in symOffsets do
-    let nameOff := dynstrTab.offsets.getD name 0
-    let vaddr : UInt64 := (textOff + off).toUInt64
-    let sz : UInt64 := (findSymSize off).toUInt64
-    -- STB_GLOBAL (1) << 4 | STT_FUNC (2) = 0x12, shndx = 5 (.text)
-    dynsymBytes := pushSym dynsymBytes nameOff 0x12 0 5 vaddr sz
-    symAddrs := symAddrs ++ [(name, vaddr)]
+  let (dynsymBytes, symAddrs) : ByteArray × List (String × UInt64) := Id.run do
+    let mut dBytes := pushSym ByteArray.empty 0 0 0 0 0 0 -- STN_UNDEF
+    let mut sAddrs : List (String × UInt64) := []
+    for (name, off) in symOffsets do
+      let nameOff := dynstrTab.offsets.getD name 0
+      let vaddr : UInt64 := (textOff + off).toUInt64
+      let sz : UInt64 := (findSymSize off).toUInt64
+      -- STB_GLOBAL (1) << 4 | STT_FUNC (2) = 0x12, shndx = 5 (.text)
+      dBytes := pushSym dBytes nameOff 0x12 0 5 vaddr sz
+      sAddrs := sAddrs ++ [(name, vaddr)]
+    return (dBytes, sAddrs)
 
   -- 4. Layout RW Segment 2 (`.dynamic`) at next 4096-byte page boundary (0 DT_NEEDED!)
   let dynOff : Nat := alignUp (textOff + textBytes.size) 0x1000
   let sonameOff := (dynstrTab.offsets.getD soname 0).toUInt64
   let dynEntries := buildDynamicEntries
     sonameOff hashOff.toUInt64 dynstrOff.toUInt64 dynsymOff.toUInt64 dynstrBytes.size.toUInt64
-  let mut dynBytes := ByteArray.empty
-  for e in dynEntries do
-    dynBytes := pushU64LE (pushU64LE dynBytes e.dTag) e.dVal
+  let dynBytes : ByteArray := Id.run do
+    let mut db := ByteArray.empty
+    for e in dynEntries do
+      db := pushU64LE (pushU64LE db e.dTag) e.dVal
+    return db
 
   -- 5. Build `.shstrtab` and 8 section headers
   let shNames := [".hash", ".dynsym", ".dynstr", ".rodata", ".text", ".dynamic", ".shstrtab"]
@@ -395,50 +399,52 @@ def emitSharedLibX64
     dynOff.toUInt64 dynBytes.size.toUInt64
 
   -- 6. Serialize entire ELF64 binary
-  let mut out := ByteArray.empty
-  out := pushEhdr out entryVaddr 64 shoff.toUInt64 phdrCount.toUInt16 8 7
-  for p in phdrs do
-    out := pushPhdr out p
-  out := padTo out hashOff
-  out := out ++ hashBytes
-  out := padTo out dynsymOff
-  out := out ++ dynsymBytes
-  out := padTo out dynstrOff
-  out := out ++ dynstrBytes
-  out := padTo out rodataOff
-  out := out ++ rodata
-  out := padTo out textOff
-  out := out ++ textBytes
-  out := padTo out dynOff
-  out := out ++ dynBytes
-  out := padTo out shstrOff
-  out := out ++ shstrTab.bytes
-  out := padTo out shoff
+  let out : ByteArray := Id.run do
+    let mut out := ByteArray.empty
+    out := pushEhdr out entryVaddr 64 shoff.toUInt64 phdrCount.toUInt16 8 7
+    for p in phdrs do
+      out := pushPhdr out p
+    out := padTo out hashOff
+    out := out ++ hashBytes
+    out := padTo out dynsymOff
+    out := out ++ dynsymBytes
+    out := padTo out dynstrOff
+    out := out ++ dynstrBytes
+    out := padTo out rodataOff
+    out := out ++ rodata
+    out := padTo out textOff
+    out := out ++ textBytes
+    out := padTo out dynOff
+    out := out ++ dynBytes
+    out := padTo out shstrOff
+    out := out ++ shstrTab.bytes
+    out := padTo out shoff
 
-  -- Section headers [0..7]
-  -- [0] NULL
-  out := pushShdr out 0 SHT_NULL 0 0 0 0 0 0 0 0
-  -- [1] .hash
-  out := pushShdr out (shstrTab.offsets.getD ".hash" 0) SHT_HASH SHF_ALLOC
-    hashOff.toUInt64 hashOff.toUInt64 hashBytes.size.toUInt64 2 0 8 4
-  -- [2] .dynsym
-  out := pushShdr out (shstrTab.offsets.getD ".dynsym" 0) SHT_DYNSYM SHF_ALLOC
-    dynsymOff.toUInt64 dynsymOff.toUInt64 dynsymBytes.size.toUInt64 3 1 8 24
-  -- [3] .dynstr
-  out := pushShdr out (shstrTab.offsets.getD ".dynstr" 0) SHT_STRTAB SHF_ALLOC
-    dynstrOff.toUInt64 dynstrOff.toUInt64 dynstrBytes.size.toUInt64 0 0 1 0
-  -- [4] .rodata
-  out := pushShdr out (shstrTab.offsets.getD ".rodata" 0) SHT_PROGBITS SHF_ALLOC
-    rodataOff.toUInt64 rodataOff.toUInt64 rodata.size.toUInt64 0 0 16 0
-  -- [5] .text
-  out := pushShdr out (shstrTab.offsets.getD ".text" 0) SHT_PROGBITS (SHF_ALLOC ||| SHF_EXECINSTR)
-    textOff.toUInt64 textOff.toUInt64 textBytes.size.toUInt64 0 0 16 0
-  -- [6] .dynamic
-  out := pushShdr out (shstrTab.offsets.getD ".dynamic" 0) SHT_DYNAMIC (SHF_WRITE ||| SHF_ALLOC)
-    dynOff.toUInt64 dynOff.toUInt64 dynBytes.size.toUInt64 3 0 8 16
-  -- [7] .shstrtab
-  out := pushShdr out (shstrTab.offsets.getD ".shstrtab" 0) SHT_STRTAB 0
-    0 shstrOff.toUInt64 shstrTab.bytes.size.toUInt64 0 0 1 0
+    -- Section headers [0..7]
+    -- [0] NULL
+    out := pushShdr out 0 SHT_NULL 0 0 0 0 0 0 0 0
+    -- [1] .hash
+    out := pushShdr out (shstrTab.offsets.getD ".hash" 0) SHT_HASH SHF_ALLOC
+      hashOff.toUInt64 hashOff.toUInt64 hashBytes.size.toUInt64 2 0 8 4
+    -- [2] .dynsym
+    out := pushShdr out (shstrTab.offsets.getD ".dynsym" 0) SHT_DYNSYM SHF_ALLOC
+      dynsymOff.toUInt64 dynsymOff.toUInt64 dynsymBytes.size.toUInt64 3 1 8 24
+    -- [3] .dynstr
+    out := pushShdr out (shstrTab.offsets.getD ".dynstr" 0) SHT_STRTAB SHF_ALLOC
+      dynstrOff.toUInt64 dynstrOff.toUInt64 dynstrBytes.size.toUInt64 0 0 1 0
+    -- [4] .rodata
+    out := pushShdr out (shstrTab.offsets.getD ".rodata" 0) SHT_PROGBITS SHF_ALLOC
+      rodataOff.toUInt64 rodataOff.toUInt64 rodata.size.toUInt64 0 0 16 0
+    -- [5] .text
+    out := pushShdr out (shstrTab.offsets.getD ".text" 0) SHT_PROGBITS (SHF_ALLOC ||| SHF_EXECINSTR)
+      textOff.toUInt64 textOff.toUInt64 textBytes.size.toUInt64 0 0 16 0
+    -- [6] .dynamic
+    out := pushShdr out (shstrTab.offsets.getD ".dynamic" 0) SHT_DYNAMIC (SHF_WRITE ||| SHF_ALLOC)
+      dynOff.toUInt64 dynOff.toUInt64 dynBytes.size.toUInt64 3 0 8 16
+    -- [7] .shstrtab
+    out := pushShdr out (shstrTab.offsets.getD ".shstrtab" 0) SHT_STRTAB 0
+      0 shstrOff.toUInt64 shstrTab.bytes.size.toUInt64 0 0 1 0
+    return out
 
   return {
     bytes       := out

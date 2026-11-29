@@ -1416,3 +1416,122 @@ impl Drop for NativeCodeBuffer {
         }
     }
 }
+
+/// Reusable strict-W^X executable bump arena for zero-`mmap`-per-block On-the-Fly lazy JIT.
+///
+/// Allocates 256 KiB anonymous chunks on demand; when appending a newly compiled basic block,
+/// flips ONLY the touched 4 KiB page(s) RW → copies verified machine code → flips back RX.
+/// Never maps any page simultaneously writable and executable (`W^X` invariant), and never
+/// moves previously emitted blocks so `lazy_body_addrs` pointers remain valid for the arena's
+/// lifetime.
+#[cfg(all(target_arch = "x86_64", unix))]
+struct ArenaChunk {
+    ptr: *mut u8,
+    used: usize,
+    cap: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Drop for ArenaChunk {
+    fn drop(&mut self) {
+        unsafe {
+            raw_mmap::munmap(self.ptr as *mut std::ffi::c_void, self.cap);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+pub struct NativeArena {
+    chunks: Vec<ArenaChunk>,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Default for NativeArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl NativeArena {
+    pub const fn new() -> Self {
+        Self { chunks: Vec::new() }
+    }
+
+    /// Append verified machine code bytes into the arena (16-byte aligned), preserving strict
+    /// `W^X` page protections at all times. Returns the executable entry address.
+    pub fn append(&mut self, code: &[u8]) -> Result<u64, &'static str> {
+        let page_size = 4096usize;
+        let default_chunk = 256 * 1024usize;
+        let len = code.len().max(1);
+
+        let need_new = match self.chunks.last() {
+            Some(c) => {
+                let aligned = (c.used + 15) & !15;
+                aligned + len > c.cap
+            }
+            None => true,
+        };
+        if need_new {
+            let cap = ((len.max(default_chunk) + page_size - 1) / page_size) * page_size;
+            unsafe {
+                let ptr = raw_mmap::mmap(
+                    std::ptr::null_mut(),
+                    cap,
+                    raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+                    raw_mmap::MAP_PRIVATE | raw_mmap::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                );
+                if ptr == raw_mmap::MAP_FAILED {
+                    return Err("mmap arena failed");
+                }
+                self.chunks.push(ArenaChunk {
+                    ptr: ptr as *mut u8,
+                    used: 0,
+                    cap,
+                });
+            }
+        }
+
+        let chunk = self.chunks.last_mut().unwrap();
+        let off = (chunk.used + 15) & !15;
+        let page_start = off & !(page_size - 1);
+        let page_end = ((off + len) + page_size - 1) & !(page_size - 1);
+        let page_span = page_end - page_start;
+        unsafe {
+            let p_page = chunk.ptr.add(page_start) as *mut std::ffi::c_void;
+            if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
+                return Err("mprotect arena RW failed");
+            }
+            let dst = chunk.ptr.add(off);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            if raw_mmap::mprotect(p_page, page_span, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
+                return Err("mprotect arena RX failed");
+            }
+            chunk.used = off + code.len();
+            Ok(dst as u64)
+        }
+    }
+
+    /// Reset the arena bump pointer to reuse its mapped pages with zero `mmap`/`munmap` syscalls
+    /// (used for zero-code-cache stateless lazy JIT benchmarking and per-tx arena reuse).
+    pub fn reset(&mut self) {
+        if self.chunks.len() > 1 {
+            self.chunks.truncate(1);
+        }
+        if let Some(c) = self.chunks.first_mut() {
+            c.used = 0;
+        }
+    }
+
+    /// Invoke a compiled native entry address in this arena (`extern "C" fn(*mut JitContext)`).
+    ///
+    /// # Safety
+    /// `entry_addr` must have been returned by `Self::append`, and `ctx_ptr` must be valid.
+    #[inline]
+    pub unsafe fn call_addr(entry_addr: u64, ctx_ptr: *mut u8) {
+        let f: unsafe extern "C" fn(*mut u8) = std::mem::transmute(entry_addr as usize);
+        f(ctx_ptr);
+    }
+}

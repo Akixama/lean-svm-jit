@@ -6,4 +6,5 @@ import LeanSvmJit.Jit
 import LeanSvmJit.SafetyProofs
 import LeanSvmJit.ElfX64
 import LeanSvmJit.SelfCompile
+import LeanSvmJit.BountyProofs
 import LeanSvmJit.Conformance

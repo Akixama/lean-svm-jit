@@ -54,6 +54,8 @@ pub struct SvmEngine {
     pub compute_budget: u64,
     pub heap_size: usize,
     pub check_sigverify: bool,
+    stack_pool: Vec<Vec<u8>>,
+    heap_pool: Vec<Vec<u8>>,
 }
 
 impl Default for SvmEngine {
@@ -75,6 +77,8 @@ impl SvmEngine {
             compute_budget: DEFAULT_COMPUTE_BUDGET,
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
+            stack_pool: Vec::new(),
+            heap_pool: Vec::new(),
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
@@ -238,8 +242,20 @@ impl SvmEngine {
             1
         };
         let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE * frame_mult;
-        let mut stack_buf = vec![0u8; stack_bytes];
-        let mut heap_buf = vec![0u8; self.heap_size];
+        let mut stack_buf = match self.stack_pool.pop() {
+            Some(mut buf) if buf.len() == stack_bytes => {
+                buf.fill(0);
+                buf
+            }
+            _ => vec![0u8; stack_bytes],
+        };
+        let mut heap_buf = match self.heap_pool.pop() {
+            Some(mut buf) if buf.len() == self.heap_size => {
+                buf.fill(0);
+                buf
+            }
+            _ => vec![0u8; self.heap_size],
+        };
 
         let mut ctx = JitContext::default();
         ctx.cu_remaining = *cu_remaining;
@@ -376,6 +392,8 @@ impl SvmEngine {
 
         let custom_err = syscall_state.custom_error;
         drop(syscall_state);
+        self.stack_pool.push(stack_buf);
+        self.heap_pool.push(heap_buf);
 
         let exit_code = exit_res.map_err(ExecError::HardwareTrap)?;
         match exit_code {

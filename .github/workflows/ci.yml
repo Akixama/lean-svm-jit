@@ -38,6 +38,23 @@ jobs:
           #print axioms LeanSvmJit.SafetyProofs.jit_jcc64_refines_sbpf
           #print axioms LeanSvmJit.SafetyProofs.jit_jcc32_refines_sbpf
           #print axioms LeanSvmJit.SafetyProofs.jit_alu64Reg_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.jit_reg_write_preserves_others
+          #print axioms LeanSvmJit.BountyProofs.verified_v3_r10_readonly
+          #print axioms LeanSvmJit.BountyProofs.jit_lddw_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.jit_endian_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.jit_alu64ShiftReg_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.jit_alu64Imm_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.jit_alu32Reg_refines_sbpf
+          #print axioms LeanSvmJit.BountyProofs.x64_idiv32_no_de
+          #print axioms LeanSvmJit.BountyProofs.host_writeN_in_bounds_and_isolated
+          #print axioms LeanSvmJit.BountyProofs.guest_store_preserves_rodata
+          #print axioms LeanSvmJit.BountyProofs.jit_store_never_touches_rodata_descriptor
+          #print axioms LeanSvmJit.BountyProofs.call_frames_disjoint
+          #print axioms LeanSvmJit.BountyProofs.jit_block_cu_exact
+          #print axioms LeanSvmJit.BountyProofs.jit_eager_otf_nonterm_identical
+          #print axioms LeanSvmJit.BountyProofs.tx_commit_atomic_rollback
+          #print axioms LeanSvmJit.BountyProofs.jit_bounty_bridge
+          #print axioms LeanSvmJit.BountyProofs.self_compiled_so_verified
           EOF
           ! grep -q "sorryAx" /tmp/axioms.txt
 

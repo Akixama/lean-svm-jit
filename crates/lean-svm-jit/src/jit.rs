@@ -6,6 +6,7 @@
 //! (`#UD`, `#DE`, `#GP`, `#SS`-freedom, sandbox isolation, CU termination, branch/ALU
 //! semantic refinement) are formally proven in `LeanSvmJit/SafetyProofs.lean`.
 
+#[cfg(not(all(target_arch = "x86_64", unix)))]
 use std::collections::HashMap;
 
 use crate::sbpf::{
@@ -198,6 +199,7 @@ impl JitItem {
 struct Emitter {
     items: Vec<JitItem>,
     next_lbl: usize,
+    blk_start_pc: usize,
 }
 
 impl Emitter {
@@ -205,6 +207,7 @@ impl Emitter {
         Self {
             items: Vec::with_capacity(cap),
             next_lbl: LBL_LOCAL_BASE,
+            blk_start_pc: 0,
         }
     }
     #[inline]
@@ -423,12 +426,35 @@ fn emit_transfer_to_pc(mode: JitMode, e: &mut Emitter, tgt_pc: usize) {
     match mode {
         JitMode::Eager => e.jmp(LBL_BLOCK_BASE + tgt_pc),
         JitMode::OnTheFly => {
-            e.emit_all(&[
-                X64Insn::MovImm64(Reg::Rax, tgt_pc as u64),
-                X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
-                X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
-            ]);
-            e.jmp(LBL_EPILOGUE);
+            if tgt_pc == e.blk_start_pc {
+                e.jmp(LBL_BLOCK_BASE + tgt_pc);
+            } else {
+                let miss_lbl = e.fresh_label();
+                e.emit_all(&[
+                    X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_CALLX_TBL_OFF),
+                    X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+                ]);
+                e.jcc(Cond::E, miss_lbl);
+                if tgt_pc.saturating_mul(8) <= 0x7FFF_FFFF {
+                    e.emit(X64Insn::Load64(Reg::Rax, Reg::Rcx, (tgt_pc * 8) as i32));
+                } else {
+                    e.emit_all(&[
+                        X64Insn::MovImm64(Reg::Rax, (tgt_pc as u64).wrapping_mul(8)),
+                        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
+                        X64Insn::Load64(Reg::Rax, Reg::Rcx, 0),
+                    ]);
+                }
+                e.emit(X64Insn::TestRR64(Reg::Rax, Reg::Rax));
+                e.jcc(Cond::E, miss_lbl);
+                e.emit(X64Insn::JmpReg(Reg::Rax));
+                e.label(miss_lbl);
+                e.emit_all(&[
+                    X64Insn::MovImm64(Reg::Rax, tgt_pc as u64),
+                    X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                    X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
+                ]);
+                e.jmp(LBL_EPILOGUE);
+            }
         }
     }
 }
@@ -765,11 +791,16 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
             match mode {
                 JitMode::Eager => e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt),
                 JitMode::OnTheFly => {
-                    let taken = e.fresh_label();
-                    e.jcc(map_jmp_cond(cond), taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
-                    e.label(taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    if tgt == e.blk_start_pc {
+                        e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                    } else {
+                        let taken = e.fresh_label();
+                        e.jcc(map_jmp_cond(cond), taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                        e.label(taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    }
                 }
             }
         }
@@ -784,11 +815,16 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
             match mode {
                 JitMode::Eager => e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt),
                 JitMode::OnTheFly => {
-                    let taken = e.fresh_label();
-                    e.jcc(map_jmp_cond(cond), taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
-                    e.label(taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    if tgt == e.blk_start_pc {
+                        e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                    } else {
+                        let taken = e.fresh_label();
+                        e.jcc(map_jmp_cond(cond), taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                        e.label(taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    }
                 }
             }
         }
@@ -802,11 +838,16 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
             match mode {
                 JitMode::Eager => e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt),
                 JitMode::OnTheFly => {
-                    let taken = e.fresh_label();
-                    e.jcc(map_jmp_cond(cond), taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
-                    e.label(taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    if tgt == e.blk_start_pc {
+                        e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                    } else {
+                        let taken = e.fresh_label();
+                        e.jcc(map_jmp_cond(cond), taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                        e.label(taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    }
                 }
             }
         }
@@ -821,11 +862,16 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
             match mode {
                 JitMode::Eager => e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt),
                 JitMode::OnTheFly => {
-                    let taken = e.fresh_label();
-                    e.jcc(map_jmp_cond(cond), taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
-                    e.label(taken);
-                    emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    if tgt == e.blk_start_pc {
+                        e.jcc(map_jmp_cond(cond), LBL_BLOCK_BASE + tgt);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                    } else {
+                        let taken = e.fresh_label();
+                        e.jcc(map_jmp_cond(cond), taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, next_pc);
+                        e.label(taken);
+                        emit_transfer_to_pc(JitMode::OnTheFly, e, tgt);
+                    }
                 }
             }
         }
@@ -883,6 +929,22 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
                     e.emit(X64Insn::JmpReg(Reg::Rax));
                 }
                 JitMode::OnTheFly => {
+                    let miss_lbl = e.fresh_label();
+                    e.emit_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_CALLX_TBL_OFF),
+                        X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+                    ]);
+                    e.jcc(Cond::E, miss_lbl);
+                    e.emit_all(&[
+                        X64Insn::Load64(Reg::Rax, Reg::R15, CTX_NEXT_PC_OFF),
+                        X64Insn::ShlImm64(Reg::Rax, 3),
+                        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
+                        X64Insn::Load64(Reg::Rax, Reg::Rcx, 0),
+                        X64Insn::TestRR64(Reg::Rax, Reg::Rax),
+                    ]);
+                    e.jcc(Cond::E, miss_lbl);
+                    e.emit(X64Insn::JmpReg(Reg::Rax));
+                    e.label(miss_lbl);
                     e.emit(X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE));
                     e.jmp(LBL_EPILOGUE);
                 }
@@ -929,6 +991,27 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
                     e.emit(X64Insn::JmpReg(Reg::Rax));
                 }
                 JitMode::OnTheFly => {
+                    let miss_lbl = e.fresh_label();
+                    e.emit_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_NUM_SLOTS_OFF),
+                        X64Insn::CmpRR64(Reg::Rax, Reg::Rcx),
+                    ]);
+                    e.jcc(Cond::Ae, LBL_TRAP_OVERRUN);
+                    e.emit_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_CALLX_TBL_OFF),
+                        X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+                    ]);
+                    e.jcc(Cond::E, miss_lbl);
+                    e.emit_all(&[
+                        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+                        X64Insn::ShlImm64(Reg::Rdx, 3),
+                        X64Insn::AddRR64(Reg::Rcx, Reg::Rdx),
+                        X64Insn::Load64(Reg::Rdx, Reg::Rcx, 0),
+                        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                    ]);
+                    e.jcc(Cond::E, miss_lbl);
+                    e.emit(X64Insn::JmpReg(Reg::Rdx));
+                    e.label(miss_lbl);
                     e.emit_all(&[
                         X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
                         X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
@@ -941,6 +1024,7 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
 }
 
 fn compile_block_body(prog: &VerifiedProgram, mode: JitMode, blk: BasicBlock, e: &mut Emitter) {
+    e.blk_start_pc = blk.start_pc;
     e.label(LBL_BLOCK_BASE + blk.start_pc);
     e.emit(X64Insn::SubMemImm64(Reg::R15, CTX_CU_OFF, blk.insn_count as i32));
     e.jcc(Cond::L, LBL_TRAP_OOC);
@@ -982,23 +1066,41 @@ pub struct AssembledCode {
     pub pc_offsets: Vec<Option<usize>>,
 }
 
-fn assemble(num_slots: usize, items: &[JitItem]) -> AssembledCode {
-    let mut lbl_offs: HashMap<usize, usize> = HashMap::with_capacity(items.len() / 8 + 16);
+fn assemble(num_slots: usize, items: &[JitItem], max_local_lbl: usize) -> AssembledCode {
+    let local_count = max_local_lbl.saturating_sub(LBL_LOCAL_BASE);
+    let mut global_offs = [0usize; 8];
+    let mut pc_offsets = vec![None; num_slots];
+    let mut local_offs = vec![0usize; local_count];
     let mut pos = 0usize;
     for &item in items {
         match item {
             JitItem::Label(id) => {
-                lbl_offs.insert(id, pos);
+                if id < 8 {
+                    global_offs[id] = pos;
+                } else if id >= LBL_LOCAL_BASE {
+                    local_offs[id - LBL_LOCAL_BASE] = pos;
+                } else if id >= LBL_BLOCK_BASE {
+                    let pc = id - LBL_BLOCK_BASE;
+                    if pc < num_slots {
+                        pc_offsets[pc] = Some(pos);
+                    }
+                }
             }
             _ => pos += item.byte_len(),
         }
     }
-    let mut pc_offsets = vec![None; num_slots];
-    for pc in 0..num_slots {
-        if let Some(&off) = lbl_offs.get(&(LBL_BLOCK_BASE + pc)) {
-            pc_offsets[pc] = Some(off);
+    let resolve = |id: usize| -> usize {
+        if id < 8 {
+            global_offs[id]
+        } else if id >= LBL_LOCAL_BASE {
+            local_offs[id - LBL_LOCAL_BASE]
+        } else if id >= LBL_BLOCK_BASE {
+            let pc = id - LBL_BLOCK_BASE;
+            pc_offsets.get(pc).and_then(|&o| o).unwrap_or(0)
+        } else {
+            0
         }
-    }
+    };
     let mut bytes = Vec::with_capacity(pos);
     let mut cur = 0usize;
     for &item in items {
@@ -1010,14 +1112,14 @@ fn assemble(num_slots: usize, items: &[JitItem]) -> AssembledCode {
                 cur += bytes.len() - start;
             }
             JitItem::JmpLbl(id) => {
-                let tgt = *lbl_offs.get(&id).unwrap_or(&0);
+                let tgt = resolve(id);
                 let next_pos = cur + 5;
                 let rel = ((tgt as isize) - (next_pos as isize)) as i32;
                 x64::encode_insn(X64Insn::JmpRel32(rel), &mut bytes);
                 cur = next_pos;
             }
             JitItem::JccLbl(cc, id) => {
-                let tgt = *lbl_offs.get(&id).unwrap_or(&0);
+                let tgt = resolve(id);
                 let next_pos = cur + 6;
                 let rel = ((tgt as isize) - (next_pos as isize)) as i32;
                 x64::encode_insn(X64Insn::JccRel32(cc, rel), &mut bytes);
@@ -1026,6 +1128,70 @@ fn assemble(num_slots: usize, items: &[JitItem]) -> AssembledCode {
         }
     }
     AssembledCode { bytes, pc_offsets }
+}
+
+/// Fast O(blk.insn_count) single-block assembler for `OnTheFly` lazy JIT:
+/// ZERO `HashMap`, ZERO `vec![None; num_slots]` allocation! Returns `(bytes, body_offset)`.
+#[cfg(all(target_arch = "x86_64", unix))]
+fn assemble_single_block(blk_start_pc: usize, items: &[JitItem], max_local_lbl: usize) -> (Vec<u8>, usize) {
+    let local_count = max_local_lbl.saturating_sub(LBL_LOCAL_BASE);
+    let mut global_offs = [0usize; 8];
+    let mut body_off = 0usize;
+    let blk_lbl = LBL_BLOCK_BASE + blk_start_pc;
+    let mut local_offs = vec![0usize; local_count];
+    let mut pos = 0usize;
+    for &item in items {
+        match item {
+            JitItem::Label(id) => {
+                if id < 8 {
+                    global_offs[id] = pos;
+                } else if id >= LBL_LOCAL_BASE {
+                    local_offs[id - LBL_LOCAL_BASE] = pos;
+                } else if id == blk_lbl {
+                    body_off = pos;
+                }
+            }
+            _ => pos += item.byte_len(),
+        }
+    }
+    let resolve = |id: usize| -> usize {
+        if id < 8 {
+            global_offs[id]
+        } else if id >= LBL_LOCAL_BASE {
+            local_offs[id - LBL_LOCAL_BASE]
+        } else if id == blk_lbl {
+            body_off
+        } else {
+            0
+        }
+    };
+    let mut bytes = Vec::with_capacity(pos);
+    let mut cur = 0usize;
+    for &item in items {
+        match item {
+            JitItem::Label(_) => {}
+            JitItem::Insn(i) => {
+                let start = bytes.len();
+                x64::encode_insn(i, &mut bytes);
+                cur += bytes.len() - start;
+            }
+            JitItem::JmpLbl(id) => {
+                let tgt = resolve(id);
+                let next_pos = cur + 5;
+                let rel = ((tgt as isize) - (next_pos as isize)) as i32;
+                x64::encode_insn(X64Insn::JmpRel32(rel), &mut bytes);
+                cur = next_pos;
+            }
+            JitItem::JccLbl(cc, id) => {
+                let tgt = resolve(id);
+                let next_pos = cur + 6;
+                let rel = ((tgt as isize) - (next_pos as isize)) as i32;
+                x64::encode_insn(X64Insn::JccRel32(cc, rel), &mut bytes);
+                cur = next_pos;
+            }
+        }
+    }
+    (bytes, body_off)
 }
 
 /// **Eager single-pass O(N) JIT compiler**: mirrors `LeanSvmJit.Jit.compileProgram` bit-for-bit.
@@ -1037,7 +1203,7 @@ pub fn compile_program(prog: &VerifiedProgram) -> AssembledCode {
         compile_block_body(prog, JitMode::Eager, blk, &mut e);
     }
     emit_epilogue_and_traps(&mut e);
-    assemble(prog.num_slots, &e.items)
+    assemble(prog.num_slots, &e.items, e.next_lbl)
 }
 
 /// **On-the-Fly lazy basic-block JIT compiler**: mirrors `LeanSvmJit.Jit.compileBasicBlock` bit-for-bit.
@@ -1047,7 +1213,16 @@ pub fn compile_basic_block(prog: &VerifiedProgram, blk: BasicBlock) -> Assembled
     emit_prologue(&mut e);
     compile_block_body(prog, JitMode::OnTheFly, blk, &mut e);
     emit_epilogue_and_traps(&mut e);
-    assemble(prog.num_slots, &e.items)
+    assemble(prog.num_slots, &e.items, e.next_lbl)
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+fn compile_basic_block_fast(prog: &VerifiedProgram, blk: BasicBlock) -> (Vec<u8>, usize) {
+    let mut e = Emitter::new(blk.insn_count * 8 + 64);
+    emit_prologue(&mut e);
+    compile_block_body(prog, JitMode::OnTheFly, blk, &mut e);
+    emit_epilogue_and_traps(&mut e);
+    assemble_single_block(blk.start_pc, &e.items, e.next_lbl)
 }
 
 /// Executable compiled unit (holds raw x86-64 bytes + optional W^X `mmap` native buffer on `x86_64`).
@@ -1068,7 +1243,7 @@ impl CompiledUnit {
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         let base_addr = asm.bytes.as_ptr() as u64;
 
-        let mut callx_table = vec![0u64; asm.pc_offsets.len()];
+        let mut callx_table = vec![0u64; asm.pc_offsets.len() + 2];
         for (pc, off) in asm.pc_offsets.iter().enumerate() {
             if let Some(o) = off {
                 callx_table[pc] = base_addr + (*o as u64);
@@ -1097,7 +1272,7 @@ impl CompiledUnit {
     ) -> Result<(), x64::HardwareTrap> {
         ctx.trampoline_ptr = trampoline as usize as u64;
         ctx.callx_table = self.callx_table.as_ptr() as u64;
-        ctx.num_slots = self.callx_table.len() as u64;
+        ctx.num_slots = self.pc_offsets.len() as u64;
 
         #[cfg(all(target_arch = "x86_64", unix))]
         {
@@ -1109,7 +1284,7 @@ impl CompiledUnit {
         {
             // Keep `callx_table` synced to `self.bytes.as_ptr()` (in case `Vec` moved).
             let base = self.bytes.as_ptr() as u64;
-            let mut local_tbl = vec![0u64; self.pc_offsets.len()];
+            let mut local_tbl = vec![0u64; self.pc_offsets.len() + 2];
             for (pc, off) in self.pc_offsets.iter().enumerate() {
                 if let Some(o) = off {
                     local_tbl[pc] = base + (*o as u64);
@@ -1122,13 +1297,22 @@ impl CompiledUnit {
 }
 
 /// Complete JIT-backed program engine supporting BOTH `JitMode::Eager` and `JitMode::OnTheFly`
-/// (lazy basic-block compilation with per-PC native code caching!).
+/// (direct block-chaining lazy basic-block JIT backed by a strict-W^X `NativeArena`!).
 pub struct JitProgram {
     pub verified: VerifiedProgram,
     pub rodata: Vec<u8>,
     pub rodata_vaddr: u64,
     pub mode: JitMode,
     eager_unit: Option<CompiledUnit>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    lazy_arena: x64::NativeArena,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    lazy_entry_addrs: Vec<u64>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    lazy_body_addrs: Vec<u64>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    lazy_dirty_pcs: Vec<usize>,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
     lazy_blocks: HashMap<usize, CompiledUnit>,
     pub blocks_compiled: usize,
 }
@@ -1140,6 +1324,7 @@ impl JitProgram {
         rodata_vaddr: u64,
         mode: JitMode,
     ) -> Result<Self, &'static str> {
+        let num_slots = verified.num_slots;
         let (eager_unit, blocks_compiled) = match mode {
             JitMode::Eager => {
                 let asm = compile_program(&verified);
@@ -1148,19 +1333,54 @@ impl JitProgram {
             }
             JitMode::OnTheFly => (None, 0),
         };
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let (lazy_entry_addrs, lazy_body_addrs) = match mode {
+            JitMode::Eager => (Vec::new(), Vec::new()),
+            JitMode::OnTheFly => (vec![0u64; num_slots], vec![0u64; num_slots + 2]),
+        };
+        let _ = num_slots;
         Ok(Self {
             verified,
             rodata,
             rodata_vaddr,
             mode,
             eager_unit,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            lazy_arena: x64::NativeArena::new(),
+            #[cfg(all(target_arch = "x86_64", unix))]
+            lazy_entry_addrs,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            lazy_body_addrs,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            lazy_dirty_pcs: Vec::new(),
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
             lazy_blocks: HashMap::new(),
             blocks_compiled,
         })
     }
 
+    /// Discard all lazily compiled native blocks in O(blocks_compiled) while retaining the
+    /// reusable W^X arena backing pages (models a cacheless validator that keeps zero compiled
+    /// machine code across transactions).
+    pub fn clear_lazy_cache(&mut self) {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            for &pc in &self.lazy_dirty_pcs {
+                self.lazy_entry_addrs[pc] = 0;
+                self.lazy_body_addrs[pc] = 0;
+            }
+            self.lazy_dirty_pcs.clear();
+            self.lazy_arena.reset();
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.lazy_blocks.clear();
+        }
+        self.blocks_compiled = 0;
+    }
+
     /// Execute the program from `entry_pc` using either Eager native execution or
-    /// On-the-Fly lazy basic-block JIT compilation.
+    /// On-the-Fly direct block-chaining lazy basic-block JIT compilation.
     ///
     /// # Safety
     /// `ctx` must have valid stack, input, heap, and rodata host region pointers.
@@ -1176,24 +1396,82 @@ impl JitProgram {
                 Ok(ExitCode::from_u32(ctx.exit_code))
             }
             JitMode::OnTheFly => {
-                let mut cur_pc = self.verified.entry_pc;
-                loop {
-                    if cur_pc >= self.verified.num_slots {
-                        ctx.exit_code = ExitCode::ExecutionOverrun as u32;
-                        return Ok(ExitCode::ExecutionOverrun);
-                    }
-                    let Some(blk_idx) = self.verified.pc_to_block[cur_pc] else {
-                        // Target PC wasn't a block leader (e.g. dynamic `callx` into middle of block
-                        // or invalid LDDW slot 2). Compile an ad-hoc block starting at `cur_pc` if valid!
-                        if self.verified.insns[cur_pc].is_none() {
-                            ctx.exit_code = ExitCode::InvalidCallTarget as u32;
-                            return Ok(ExitCode::InvalidCallTarget);
+                #[cfg(all(target_arch = "x86_64", unix))]
+                {
+                    ctx.trampoline_ptr = trampoline as usize as u64;
+                    ctx.callx_table = self.lazy_body_addrs.as_ptr() as u64;
+                    ctx.num_slots = self.verified.num_slots as u64;
+
+                    let mut cur_pc = self.verified.entry_pc;
+                    loop {
+                        if cur_pc >= self.verified.num_slots {
+                            ctx.exit_code = ExitCode::ExecutionOverrun as u32;
+                            return Ok(ExitCode::ExecutionOverrun);
                         }
+                        let mut entry_addr = self.lazy_entry_addrs[cur_pc];
+                        if entry_addr == 0 {
+                            let blk = match self.verified.pc_to_block[cur_pc] {
+                                Some(blk_idx) => self.verified.blocks[blk_idx],
+                                None => {
+                                    if self.verified.insns[cur_pc].is_none() {
+                                        ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                                        return Ok(ExitCode::InvalidCallTarget);
+                                    }
+                                    self.build_adhoc_block(cur_pc)
+                                }
+                            };
+                            let (bytes, body_off) = compile_basic_block_fast(&self.verified, blk);
+                            entry_addr = self
+                                .lazy_arena
+                                .append(&bytes)
+                                .expect("lazy arena W^X append");
+                            self.lazy_entry_addrs[cur_pc] = entry_addr;
+                            self.lazy_body_addrs[cur_pc] = entry_addr + (body_off as u64);
+                            self.lazy_dirty_pcs.push(cur_pc);
+                            self.blocks_compiled += 1;
+                        }
+                        x64::NativeArena::call_addr(entry_addr, ctx as *mut JitContext as *mut u8);
+                        if ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
+                            cur_pc = ctx.next_pc as usize;
+                            continue;
+                        }
+                        return Ok(ExitCode::from_u32(ctx.exit_code));
+                    }
+                }
+                #[cfg(not(all(target_arch = "x86_64", unix)))]
+                {
+                    let mut cur_pc = self.verified.entry_pc;
+                    loop {
+                        if cur_pc >= self.verified.num_slots {
+                            ctx.exit_code = ExitCode::ExecutionOverrun as u32;
+                            return Ok(ExitCode::ExecutionOverrun);
+                        }
+                        let Some(blk_idx) = self.verified.pc_to_block[cur_pc] else {
+                            if self.verified.insns[cur_pc].is_none() {
+                                ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                                return Ok(ExitCode::InvalidCallTarget);
+                            }
+                            if !self.lazy_blocks.contains_key(&cur_pc) {
+                                let blk = self.build_adhoc_block(cur_pc);
+                                let asm = compile_basic_block(&self.verified, blk);
+                                let unit = CompiledUnit::from_assembled(asm)
+                                    .expect("lazy unit creation");
+                                self.lazy_blocks.insert(cur_pc, unit);
+                                self.blocks_compiled += 1;
+                            }
+                            let unit = self.lazy_blocks.get(&cur_pc).unwrap();
+                            unit.execute(ctx, trampoline)?;
+                            if ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
+                                cur_pc = ctx.next_pc as usize;
+                                continue;
+                            }
+                            return Ok(ExitCode::from_u32(ctx.exit_code));
+                        };
                         if !self.lazy_blocks.contains_key(&cur_pc) {
-                            let blk = self.build_adhoc_block(cur_pc);
+                            let blk = self.verified.blocks[blk_idx];
                             let asm = compile_basic_block(&self.verified, blk);
                             let unit = CompiledUnit::from_assembled(asm)
-                                .expect("lazy mmap allocation");
+                                .expect("lazy unit creation");
                             self.lazy_blocks.insert(cur_pc, unit);
                             self.blocks_compiled += 1;
                         }
@@ -1204,22 +1482,7 @@ impl JitProgram {
                             continue;
                         }
                         return Ok(ExitCode::from_u32(ctx.exit_code));
-                    };
-                    if !self.lazy_blocks.contains_key(&cur_pc) {
-                        let blk = self.verified.blocks[blk_idx];
-                        let asm = compile_basic_block(&self.verified, blk);
-                        let unit = CompiledUnit::from_assembled(asm)
-                            .expect("lazy mmap allocation");
-                        self.lazy_blocks.insert(cur_pc, unit);
-                        self.blocks_compiled += 1;
                     }
-                    let unit = self.lazy_blocks.get(&cur_pc).unwrap();
-                    unit.execute(ctx, trampoline)?;
-                    if ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
-                        cur_pc = ctx.next_pc as usize;
-                        continue;
-                    }
-                    return Ok(ExitCode::from_u32(ctx.exit_code));
                 }
             }
         }

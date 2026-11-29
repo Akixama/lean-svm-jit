@@ -5,10 +5,28 @@ All numbers below were measured on real `x86_64` Linux hardware (GitHub Actions 
 Reproduce locally on any `x86_64` Linux machine:
 ```bash
 cd crates/lean-svm-jit
+cargo test --release --test bench_batch_replay -- --nocapture
 cargo test --release --test bench_vs_agave -- --nocapture
+cargo test --release --no-default-features --test zero_alloc_batch_dos -- --nocapture
 cargo test --release --no-default-features --test zero_alloc_tx -- --nocapture
 cargo test --release --test conformance_and_safety -- --nocapture
 ```
+
+---
+
+## 0. Replay-Stage $N$-Tx Batch Optimizing Lazy JIT vs Agave (`tests/bench_batch_replay.rs`)
+
+Measured on real `x86_64` Linux hardware (**CI Run `46317740085`**, commit `960404d`, `ubuntu-latest` `x86_64`) with **ALL 6 classic JIT optimizations enabled** (static `r10` stack BCE + live `rcx`, intra-block contiguous base-pointer span RCE, input-first region probing, peepholes + power-of-2 `div`/`mod` → `shr`/`and`, compile-time `const` Murmur3 syscall table, and trace-batched direct `jmp/jcc rel32` TB backpatching with `0` warm `mprotect`s). Every single tx asserts **exact 0-CU delta** and **bit-for-bit identical post-state** vs Agave `litesvm = "0.18.2"` (`solana-sbpf 0.26.0`):
+
+| Real `x86_64` Batch Workload | Agave Eager Cached | Baseline Lazy | **Optimized Batch Lazy** | **vs Agave** | **vs Base Lazy** | Traces / Backpatches / Hits |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **DeFi/Anchor Loop** (300 txs × 60,028 CUs) | 162.6 µs/tx | 34.5 µs/tx (4.71×) | **5.6 µs/tx** | **28.78× faster** | **6.11× faster** | 2 traces / 1 patch / 299/300 hits |
+| **REAL Mainnet `spl_token-3.5.0.so`** (200× Transfer, 4,645 CUs) | 114.5 µs/tx | 45.6 µs/tx (2.51×) | **10.7 µs/tx** | **10.70× faster** | **4.26× faster** | 47 traces / 56 patches / 199/200 hits |
+| **REAL Mainnet `pinocchio_token_program.so`** (200× Transfer, 76 CUs) | 113.4 µs/tx | 32.7 µs/tx (3.47×) | **4.9 µs/tx** | **23.29× faster** | **6.71× faster** | 5 traces / 27 patches / 199/200 hits |
+| **REAL Mainnet `spl_token_2022-11.0.0.so`** (200× Transfer, 1,457 CUs) | 108.5 µs/tx | 43.7 µs/tx (2.48×) | **12.5 µs/tx** | **8.67× faster** | **3.49× faster** | 55 traces / 117 patches / 199/200 hits |
+
+- **Zero warm `mprotect`s** across tx #2..#N; **10.7 billion CUs/sec per single core** on the DeFi/Anchor loop and **~93k–204k real mainnet SPL/Pinocchio token transfers/sec per core**.
+- **Production DoS-Immune Caller-Preallocated Fixed Memory (`FixedBatchJitCache`, `tests/zero_alloc_batch_dos.rs`)**: non-growable `Box<[T]>` slot/PC/dirty/backpatch pools + 1 upfront W^X `FixedNativeArena` + `MAX_TRACE_INSNS = 512` giant-block anti-DoS chunking — verified under a custom `#[global_allocator]` with **`allocs = 0`, `reallocs = 0`, `alloc_bytes = 0`, `mmaps = 1`** across 64 programs thrashing an 8-slot cache (250 LRU evictions), mid-batch program upgrades, pool wraps, and a 20,000-instruction branchless single-basic-block DoS program!
 
 ---
 

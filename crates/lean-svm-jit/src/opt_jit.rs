@@ -45,6 +45,10 @@ use crate::sbpf::{
 use crate::x64::{self, Cond, Insn as X64Insn, Reg};
 
 const MAX_TRACE_BLOCKS: usize = 16;
+/// Hard anti-DoS cap on total sBPF instructions compiled per trace (even if an attacker crafts a
+/// single 100,000-instruction branchless basic block!). Guarantees every trace fits strictly inside
+/// the upfront pre-allocated `OptTraceScratch` buffers with ZERO heap reallocations (`≤ 512 * 66` items).
+pub const MAX_TRACE_INSNS: usize = 512;
 
 const LBL_EPILOGUE: usize = 0;
 const LBL_EPILOGUE_NOSTORE: usize = 1;
@@ -1370,17 +1374,20 @@ fn compile_block_opt(
     }
 }
 
-fn block_at(prog: &VerifiedProgram, pc: usize) -> Option<BasicBlock> {
-    if pc >= prog.num_slots {
+fn block_at_capped(prog: &VerifiedProgram, pc: usize, max_insns: usize) -> Option<BasicBlock> {
+    if pc >= prog.num_slots || max_insns == 0 {
         return None;
     }
     if let Some(idx) = prog.pc_to_block[pc] {
-        return Some(prog.blocks[idx]);
+        let blk = prog.blocks[idx];
+        if blk.insn_count <= max_insns {
+            return Some(blk);
+        }
     }
     prog.insns[pc]?;
     let mut cur = pc;
     let mut count = 0usize;
-    while cur < prog.num_slots {
+    while cur < prog.num_slots && count < max_insns {
         if let Some(insn) = prog.insns[cur] {
             count += 1;
             cur += insn.slots();
@@ -1416,22 +1423,25 @@ struct OptTraceScratch {
 }
 
 impl OptTraceScratch {
+    /// Pre-allocate hard-bounded scratch capacities guaranteed to fit any trace of
+    /// `≤ MAX_TRACE_INSNS` (512) sBPF instructions without EVER reallocating!
     fn new(max_items: usize, max_bytes: usize) -> Self {
         Self {
-            emitter: OptEmitter::with_capacity(max_items),
+            emitter: OptEmitter::with_capacity(max_items.max(40_960)),
             trace_pcs: Vec::with_capacity(MAX_TRACE_BLOCKS),
             trace_blks: Vec::with_capacity(MAX_TRACE_BLOCKS),
-            local_offs: Vec::with_capacity(4096),
+            local_offs: Vec::with_capacity(8_192),
             body_offs: Vec::with_capacity(MAX_TRACE_BLOCKS),
-            bytes: Vec::with_capacity(max_bytes),
-            self_patches: Vec::with_capacity(64),
-            new_backpatches: Vec::with_capacity(64),
-            incoming_patches: Vec::with_capacity(128),
+            bytes: Vec::with_capacity(max_bytes.max(512 * 1024)),
+            self_patches: Vec::with_capacity(128),
+            new_backpatches: Vec::with_capacity(128),
+            incoming_patches: Vec::with_capacity(1024),
         }
     }
 
     /// Greedily form a forward trace starting at `start_pc` (up to `MAX_TRACE_BLOCKS` uncompiled
-    /// blocks, following fallthroughs & unconditional `Ja` jumps) and compile it in ONE pass!
+    /// blocks AND strictly `≤ MAX_TRACE_INSNS` sBPF instructions total — anti-DoS!), following
+    /// fallthroughs & unconditional `Ja` jumps, and compile it in ONE pass with ZERO heap allocs!
     fn compile_trace(
         &mut self,
         prog: &VerifiedProgram,
@@ -1443,7 +1453,8 @@ impl OptTraceScratch {
         self.trace_blks.clear();
 
         let mut cur = start_pc;
-        while self.trace_pcs.len() < MAX_TRACE_BLOCKS {
+        let mut total_insns = 0usize;
+        while self.trace_pcs.len() < MAX_TRACE_BLOCKS && total_insns < MAX_TRACE_INSNS {
             if cur >= prog.num_slots {
                 break;
             }
@@ -1453,9 +1464,15 @@ impl OptTraceScratch {
             if self.trace_pcs.contains(&cur) {
                 break;
             }
-            let Some(blk) = block_at(prog, cur) else {
+            let budget = MAX_TRACE_INSNS - total_insns;
+            let Some(blk) = block_at_capped(prog, cur, budget) else {
                 break;
             };
+            // Don't split a small block awkwardly if we already have blocks in the trace
+            if !self.trace_pcs.is_empty() && total_insns + blk.insn_count > MAX_TRACE_INSNS {
+                break;
+            }
+            total_insns += blk.insn_count;
             self.trace_pcs.push(cur);
             self.trace_blks.push(blk);
 
@@ -1472,7 +1489,6 @@ impl OptTraceScratch {
                 }
                 Some(SbpfInsn::Exit) | Some(SbpfInsn::CallReg { .. }) => None,
                 Some(SbpfInsn::CallImm { .. }) => {
-                    // Stay in caller's fallthrough continuation OR don't jump blindly across calls
                     if blk.end_pc < prog.num_slots {
                         Some(blk.end_pc)
                     } else {
@@ -2127,6 +2143,667 @@ impl ReplayBatchCache {
                 }
                 let code = &self.emu_slab[range.0..range.0 + range.1];
                 x64::exec_x64_bytes(code, &mut self.ctx as *mut JitContext as u64, trampoline)?;
+            }
+
+            if self.ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
+                cur_pc = self.ctx.next_pc as usize;
+                continue;
+            }
+            break Ok(ExitCode::from_u32(self.ctx.exit_code));
+        };
+
+        self.stats.txs_executed += 1;
+        if hit_all {
+            self.stats.cache_hits += 1;
+        }
+        self.stats.mprotects = self.mprotect_count();
+        res
+    }
+}
+
+// ============================================================================
+// Production DoS-Immune Caller-Preallocated Fixed-Memory Batch JIT Cache
+// ============================================================================
+
+/// Error returned when a caller submits an input or program that exceeds the strictly fixed
+/// upfront memory budget of `FixedBatchJitCache` (fails cleanly instead of ever allocating!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedBatchError {
+    /// `input_len > cfg.input_bytes`.
+    InputExceedsFixedSlab,
+    /// `prog.num_slots + 2 > cfg.pc_table_pool_slots`.
+    ProgramExceedsPcPool,
+    /// Required stack (`64 * 4096` or `64 * 8192`) exceeds `cfg.stack_bytes`.
+    StackExceedsFixedSlab,
+    /// Underlying x86-64 hardware trap (never triggered on verified bytecode).
+    HardwareTrap(x64::HardwareTrap),
+}
+
+/// Strictly fixed upfront memory budget for a production validator replay-stage thread.
+///
+/// Every single buffer inside [`FixedBatchJitCache`] is allocated **ONCE** in
+/// `FixedBatchJitCache::new(cfg)` as a non-growable `Box<[T]>` slab (plus 1 upfront W^X
+/// `FixedNativeArena` `mmap`). After initialization, **ZERO** heap allocations and **ZERO**
+/// `mmap` syscalls can EVER occur — regardless of how many programs, upgrades, evictions,
+/// arena wraps, or adversarial giant basic blocks are executed!
+#[derive(Debug, Clone, Copy)]
+pub struct FixedBatchConfig {
+    /// Maximum number of distinct programs cached simultaneously before deterministic LRU eviction.
+    pub max_programs: usize,
+    /// Fixed pooled `u64` `body_addrs` table capacity shared across all cached programs.
+    pub pc_table_pool_slots: usize,
+    /// Fixed pooled `dirty_pcs` tracking capacity shared across all cached programs.
+    pub dirty_pool_cap: usize,
+    /// Fixed pooled pending `(arena_rel32_off, target_pc)` backpatch capacity.
+    pub backpatch_pool_cap: usize,
+    /// Single upfront W^X executable code arena (`FixedNativeArena`, 1 `mmap` total).
+    pub code_arena_bytes: usize,
+    /// Fixed guest stack slab (`64 * 8192 = 512 KiB` handles both sBPF v0 with gaps & v3).
+    pub stack_bytes: usize,
+    /// Fixed guest heap slab (`32 KiB` default, up to `256 KiB`).
+    pub heap_bytes: usize,
+    /// Fixed serialized input slab.
+    pub input_bytes: usize,
+}
+
+impl Default for FixedBatchConfig {
+    fn default() -> Self {
+        Self {
+            max_programs: 64,
+            pc_table_pool_slots: 524_288,       // 4 MiB fixed body_addrs pool
+            dirty_pool_cap: 65_536,             // 512 KiB fixed dirty-pc pool
+            backpatch_pool_cap: 32_768,         // 512 KiB fixed backpatch pool
+            code_arena_bytes: 16 * 1024 * 1024, // 16 MiB fixed W^X arena (1 mmap)
+            stack_bytes: 64 * 8192,             // 512 KiB
+            heap_bytes: 32 * 1024,              // 32 KiB
+            input_bytes: 128 * 1024,            // 128 KiB
+        }
+    }
+}
+
+impl FixedBatchConfig {
+    /// Exact deterministic total upfront memory budget (in bytes) allocated once at init.
+    pub const fn total_upfront_bytes(&self) -> usize {
+        self.code_arena_bytes
+            + self.stack_bytes
+            + self.heap_bytes
+            + self.input_bytes
+            + self.pc_table_pool_slots * core::mem::size_of::<u64>()
+            + self.dirty_pool_cap * core::mem::size_of::<usize>()
+            + self.backpatch_pool_cap * core::mem::size_of::<(usize, usize)>()
+            + self.max_programs * core::mem::size_of::<FixedCacheSlot>()
+            + 40_960 * core::mem::size_of::<OptItem>()
+            + 8_192 * core::mem::size_of::<usize>()
+            + 512 * 1024
+    }
+}
+
+/// Fixed-size cache slot descriptor (stored in a non-growable `Box<[FixedCacheSlot]>`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FixedCacheSlot {
+    pub occupied: bool,
+    pub program_id: [u8; 32],
+    pub program_epoch: u64,
+    pub cache_epoch: u64,
+    pub last_used: u64,
+    pub pc_base: usize,
+    pub pc_cap: usize,
+    pub dirty_base: usize,
+    pub dirty_len: usize,
+    pub dirty_cap: usize,
+    pub bp_base: usize,
+    pub bp_len: usize,
+    pub bp_cap: usize,
+    pub traces_compiled: usize,
+    pub blocks_compiled: usize,
+    pub backpatches_applied: usize,
+}
+
+/// Telemetry counters for `FixedBatchJitCache`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FixedBatchStats {
+    pub txs_executed: usize,
+    pub traces_compiled: usize,
+    pub blocks_compiled: usize,
+    pub backpatches_applied: usize,
+    pub cache_hits: usize,
+    pub slot_evictions: usize,
+    pub upgrade_invalidations: usize,
+    pub pool_wraps: usize,
+    pub arena_wraps: usize,
+    pub mmaps: usize,
+    pub mprotects: usize,
+}
+
+/// **Production DoS-Immune Caller-Preallocated Fixed-Memory Batch JIT Cache (`FixedBatchJitCache`)**.
+///
+/// Mirrors `LeanSvmJit.BountyProofs.fixed_batch_cache_bounded_memory`:
+/// - Caller pre-allocates the ENTIRE cache + execution memory ONCE at thread startup via
+///   [`FixedBatchJitCache::new`].
+/// - Every internal pool is a non-growable `Box<[T]>` (ZERO `HashMap`, ZERO `Vec` growth!).
+/// - Borrows `&VerifiedProgram` and `rodata: &[u8]` directly from the validator's program store —
+///   binding new programs, upgrading programs (`program_epoch`), evicting LRU slots (`max_programs`),
+///   wrapping the fixed PC pool or fixed W^X arena (`cache_epoch`), and compiling adversarial
+///   100,000-instruction basic blocks (`MAX_TRACE_INSNS = 512` chunking) perform **LITERAL ZERO
+///   HEAP ALLOCATIONS AND ZERO `mmap` SYSCALLS**!
+pub struct FixedBatchJitCache {
+    pub ctx: JitContext,
+    pub stack_buf: Box<[u8]>,
+    pub heap_buf: Box<[u8]>,
+    pub input_buf: Box<[u8]>,
+    slots: Box<[FixedCacheSlot]>,
+    pc_table_pool: Box<[u64]>,
+    pc_pool_used: usize,
+    dirty_pool: Box<[usize]>,
+    dirty_pool_used: usize,
+    backpatch_pool: Box<[(usize, usize)]>,
+    bp_pool_used: usize,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    arena: x64::FixedNativeArena,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    trampoline_addr: u64,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    trampoline_bytes: Box<[u8]>,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_slab: Box<[u8]>,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_used: usize,
+    #[cfg(not(all(target_arch = "x86_64", unix)))]
+    emu_trace_ranges: Box<[(usize, usize)]>,
+    scratch: OptTraceScratch,
+    cache_epoch: u64,
+    lru_tick: u64,
+    pub stats: FixedBatchStats,
+}
+
+impl FixedBatchJitCache {
+    /// Pre-allocate the ENTIRE batch JIT cache & execution workspace ONCE upfront.
+    pub fn new(cfg: FixedBatchConfig) -> Result<Self, &'static str> {
+        if cfg.max_programs == 0 || cfg.pc_table_pool_slots < 4 {
+            return Err("invalid FixedBatchConfig");
+        }
+        #[cfg(all(target_arch = "x86_64", unix))]
+        let (arena, trampoline_addr, trampoline_bytes) = {
+            let mut arena = x64::FixedNativeArena::new(cfg.code_arena_bytes)?;
+            let tb = build_shared_entry_trampoline().into_boxed_slice();
+            let (addr, _) = arena.append_or_wrap(&tb)?;
+            (arena, addr, tb)
+        };
+        Ok(Self {
+            ctx: JitContext::default(),
+            stack_buf: vec![0u8; cfg.stack_bytes].into_boxed_slice(),
+            heap_buf: vec![0u8; cfg.heap_bytes].into_boxed_slice(),
+            input_buf: vec![0u8; cfg.input_bytes].into_boxed_slice(),
+            slots: vec![FixedCacheSlot::default(); cfg.max_programs].into_boxed_slice(),
+            pc_table_pool: vec![0u64; cfg.pc_table_pool_slots].into_boxed_slice(),
+            pc_pool_used: 0,
+            dirty_pool: vec![0usize; cfg.dirty_pool_cap].into_boxed_slice(),
+            dirty_pool_used: 0,
+            backpatch_pool: vec![(0usize, 0usize); cfg.backpatch_pool_cap].into_boxed_slice(),
+            bp_pool_used: 0,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            arena,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            trampoline_addr,
+            #[cfg(all(target_arch = "x86_64", unix))]
+            trampoline_bytes,
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_slab: vec![0u8; cfg.code_arena_bytes].into_boxed_slice(),
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_used: 0,
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            emu_trace_ranges: vec![(0usize, 0usize); cfg.pc_table_pool_slots].into_boxed_slice(),
+            scratch: OptTraceScratch::new(40_960, 512 * 1024),
+            cache_epoch: 1,
+            lru_tick: 0,
+            stats: FixedBatchStats {
+                mmaps: 1,
+                ..FixedBatchStats::default()
+            },
+        })
+    }
+
+    #[inline]
+    pub fn cache_epoch(&self) -> u64 {
+        self.cache_epoch
+    }
+
+    #[inline]
+    pub fn mprotect_count(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.mprotect_count()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn arena_used(&self) -> usize {
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.used()
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_used
+        }
+    }
+
+    #[inline]
+    pub fn pc_pool_used(&self) -> usize {
+        self.pc_pool_used
+    }
+
+    /// Deterministically reset ALL fixed pools & the single upfront W^X arena in place
+    /// (bumps `cache_epoch`, ZERO heap allocations, ZERO `mmap` syscalls!).
+    pub fn reset_all(&mut self) {
+        self.cache_epoch = self.cache_epoch.wrapping_add(1);
+        if self.pc_pool_used > 0 {
+            self.pc_table_pool[..self.pc_pool_used].fill(0);
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            self.emu_trace_ranges[..self.pc_pool_used].fill((0, 0));
+        }
+        self.pc_pool_used = 0;
+        self.dirty_pool_used = 0;
+        self.bp_pool_used = 0;
+        for s in self.slots.iter_mut() {
+            s.occupied = false;
+            s.dirty_len = 0;
+            s.bp_len = 0;
+        }
+        #[cfg(all(target_arch = "x86_64", unix))]
+        {
+            self.arena.reset();
+            let (addr, _) = self
+                .arena
+                .append_or_wrap(&self.trampoline_bytes)
+                .expect("reinstall shared entry trampoline");
+            self.trampoline_addr = addr;
+        }
+        #[cfg(not(all(target_arch = "x86_64", unix)))]
+        {
+            self.emu_used = 0;
+        }
+    }
+
+    fn zero_slot_pcs(&mut self, slot_idx: usize) {
+        let s = self.slots[slot_idx];
+        for i in 0..s.dirty_len {
+            let pc = self.dirty_pool[s.dirty_base + i];
+            self.pc_table_pool[s.pc_base + pc] = 0;
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            {
+                self.emu_trace_ranges[s.pc_base + pc] = (0, 0);
+            }
+        }
+        self.slots[slot_idx].dirty_len = 0;
+        self.slots[slot_idx].bp_len = 0;
+    }
+
+    /// Look up or bind `(program_id, program_epoch)` into a fixed cache slot with ZERO heap
+    /// allocations (handling cache hit, program upgrade invalidation, LRU eviction, or
+    /// deterministic fixed-pool wrap cleanly!).
+    fn bind_slot(
+        &mut self,
+        program_id: &[u8; 32],
+        program_epoch: u64,
+        num_slots: usize,
+    ) -> Result<usize, FixedBatchError> {
+        let needed_pcs = num_slots + 2;
+        if needed_pcs > self.pc_table_pool.len() {
+            return Err(FixedBatchError::ProgramExceedsPcPool);
+        }
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        let tick = self.lru_tick;
+
+        // 1. Scan fixed L1-hot slot array for existing `program_id`
+        for idx in 0..self.slots.len() {
+            let s = self.slots[idx];
+            if s.occupied && s.cache_epoch == self.cache_epoch && s.program_id == *program_id {
+                if s.program_epoch == program_epoch && needed_pcs <= s.pc_cap {
+                    self.slots[idx].last_used = tick;
+                    return Ok(idx);
+                }
+                // Program upgraded! Immediately invalidate stale compiled traces in place.
+                self.stats.upgrade_invalidations += 1;
+                self.zero_slot_pcs(idx);
+                if needed_pcs <= s.pc_cap {
+                    self.slots[idx].program_epoch = program_epoch;
+                    self.slots[idx].last_used = tick;
+                    return Ok(idx);
+                }
+                // Upgraded program grew past previous slice: free slot and allocate fresh slice below.
+                self.slots[idx].occupied = false;
+                break;
+            }
+        }
+
+        // 2. Pick an unoccupied slot OR evict the LRU slot (0 heap allocs!)
+        let mut chosen = None;
+        let mut lru_idx = 0usize;
+        let mut lru_val = u64::MAX;
+        for idx in 0..self.slots.len() {
+            let s = self.slots[idx];
+            if !s.occupied || s.cache_epoch != self.cache_epoch {
+                chosen = Some(idx);
+                break;
+            }
+            if s.last_used < lru_val {
+                lru_val = s.last_used;
+                lru_idx = idx;
+            }
+        }
+        let slot_idx = match chosen {
+            Some(i) => i,
+            None => {
+                self.stats.slot_evictions += 1;
+                self.zero_slot_pcs(lru_idx);
+                // Fast reuse if victim's existing PC slice already fits!
+                if needed_pcs <= self.slots[lru_idx].pc_cap {
+                    self.slots[lru_idx].program_id = *program_id;
+                    self.slots[lru_idx].program_epoch = program_epoch;
+                    self.slots[lru_idx].cache_epoch = self.cache_epoch;
+                    self.slots[lru_idx].last_used = tick;
+                    return Ok(lru_idx);
+                }
+                lru_idx
+            }
+        };
+
+        // 3. Bump-allocate slices from the fixed upfront pools; wrap deterministically if full!
+        let max_progs = self.slots.len();
+        let dirty_cap = (self.dirty_pool.len() / max_progs).max(1).min(num_slots.max(1));
+        let bp_cap = (self.backpatch_pool.len() / max_progs).max(1);
+
+        if self.pc_pool_used + needed_pcs > self.pc_table_pool.len()
+            || self.dirty_pool_used + dirty_cap > self.dirty_pool.len()
+            || self.bp_pool_used + bp_cap > self.backpatch_pool.len()
+        {
+            self.stats.pool_wraps += 1;
+            self.reset_all();
+        }
+
+        let pc_base = self.pc_pool_used;
+        self.pc_pool_used += needed_pcs;
+        let dirty_base = self.dirty_pool_used;
+        self.dirty_pool_used += dirty_cap;
+        let bp_base = self.bp_pool_used;
+        self.bp_pool_used += bp_cap;
+
+        self.slots[slot_idx] = FixedCacheSlot {
+            occupied: true,
+            program_id: *program_id,
+            program_epoch,
+            cache_epoch: self.cache_epoch,
+            last_used: tick,
+            pc_base,
+            pc_cap: needed_pcs,
+            dirty_base,
+            dirty_len: 0,
+            dirty_cap,
+            bp_base,
+            bp_len: 0,
+            bp_cap,
+            traces_compiled: 0,
+            blocks_compiled: 0,
+            backpatches_applied: 0,
+        };
+        Ok(slot_idx)
+    }
+
+    /// Execute one transaction against a borrowed `VerifiedProgram` inside this strictly fixed,
+    /// caller-preallocated batch cache (**LITERAL ZERO HEAP ALLOCATIONS & ZERO `mmap`s**!).
+    ///
+    /// Caller writes serialized input into `self.input_buf[..input_len]` before calling.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_borrowed_tx(
+        &mut self,
+        program_id: &[u8; 32],
+        program_epoch: u64,
+        prog: &VerifiedProgram,
+        rodata: &[u8],
+        rodata_vaddr: u64,
+        cu_limit: i64,
+        input_len: usize,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+        user_data: *mut std::ffi::c_void,
+    ) -> Result<ExitCode, FixedBatchError> {
+        if input_len > self.input_buf.len() {
+            return Err(FixedBatchError::InputExceedsFixedSlab);
+        }
+        let frame_mult = if prog.version.stack_frame_gaps() { 2 } else { 1 };
+        let req_stack = (MAX_CALL_DEPTH as usize) * STACK_FRAME_SIZE * frame_mult;
+        if req_stack > self.stack_buf.len() {
+            return Err(FixedBatchError::StackExceedsFixedSlab);
+        }
+
+        let mut slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+
+        self.stack_buf[..req_stack].fill(0);
+        self.heap_buf.fill(0);
+
+        self.ctx.cu_remaining = cu_limit;
+        self.ctx.exit_code = 0;
+        self.ctx.call_depth = 0;
+        self.ctx.next_pc = 0;
+        self.ctx.syscall_hash = 0;
+        self.ctx.trampoline_ptr = trampoline as usize as u64;
+        self.ctx.num_slots = prog.num_slots as u64;
+        self.ctx.regs = [0u64; 11];
+        self.ctx.regs[1] = MM_INPUT_START;
+        self.ctx.regs[10] = if prog.version.manual_stack_frame_bump() {
+            MM_STACK_START + req_stack as u64
+        } else {
+            MM_STACK_START + STACK_FRAME_SIZE as u64
+        };
+        self.ctx.regions = [
+            JitRegion {
+                vaddr: MM_STACK_START,
+                len: req_stack as u64,
+                host_ptr: self.stack_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_INPUT_START,
+                len: input_len as u64,
+                host_ptr: self.input_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: MM_HEAP_START,
+                len: self.heap_buf.len() as u64,
+                host_ptr: self.heap_buf.as_mut_ptr() as u64,
+                writable: 1,
+            },
+            JitRegion {
+                vaddr: rodata_vaddr,
+                len: rodata.len() as u64,
+                host_ptr: if rodata.is_empty() { 0 } else { rodata.as_ptr() as u64 },
+                writable: 0,
+            },
+        ];
+        self.ctx.user_data = user_data;
+        self.ctx.stack_bias = self.ctx.regions[0]
+            .host_ptr
+            .wrapping_sub(self.ctx.regions[0].vaddr);
+
+        let mut cur_pc = prog.entry_pc;
+        let mut hit_all = true;
+
+        let res = loop {
+            if cur_pc >= prog.num_slots {
+                self.ctx.exit_code = ExitCode::ExecutionOverrun as u32;
+                break Ok(ExitCode::ExecutionOverrun);
+            }
+
+            #[cfg(all(target_arch = "x86_64", unix))]
+            {
+                let pc_base = self.slots[slot_idx].pc_base;
+                let pc_cap = self.slots[slot_idx].pc_cap;
+                let mut body_addr = self.pc_table_pool[pc_base + cur_pc];
+                if body_addr == 0 {
+                    hit_all = false;
+                    let ok = self.scratch.compile_trace(
+                        prog,
+                        cur_pc,
+                        &self.pc_table_pool[pc_base..pc_base + pc_cap],
+                        true,
+                    );
+                    if !ok {
+                        self.ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                        break Ok(ExitCode::InvalidCallTarget);
+                    }
+
+                    // Check if fixed arena would wrap -> reset cleanly (0 allocs, 0 mmaps!)
+                    let aligned_next = (self.arena.used() + 15) & !15;
+                    if aligned_next + self.scratch.bytes.len().max(1) > self.arena.capacity() {
+                        self.stats.arena_wraps += 1;
+                        self.reset_all();
+                        slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+                        let nb = self.slots[slot_idx].pc_base;
+                        let nc = self.slots[slot_idx].pc_cap;
+                        self.scratch.compile_trace(
+                            prog,
+                            cur_pc,
+                            &self.pc_table_pool[nb..nb + nc],
+                            true,
+                        );
+                    }
+
+                    // Collect incoming backpatches for this slot (hard-capped -> 0 heap allocs!)
+                    self.scratch.incoming_patches.clear();
+                    let bp_base = self.slots[slot_idx].bp_base;
+                    let mut bp_len = self.slots[slot_idx].bp_len;
+                    let mut i = 0usize;
+                    while i < bp_len {
+                        let (arena_rel_off, tgt_pc) = self.backpatch_pool[bp_base + i];
+                        if let Some(t_idx) = self.scratch.trace_pcs.iter().position(|&x| x == tgt_pc)
+                        {
+                            if self.scratch.incoming_patches.len()
+                                < self.scratch.incoming_patches.capacity()
+                            {
+                                self.scratch
+                                    .incoming_patches
+                                    .push((arena_rel_off, self.scratch.body_offs[t_idx]));
+                            }
+                            bp_len -= 1;
+                            self.backpatch_pool[bp_base + i] = self.backpatch_pool[bp_base + bp_len];
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    self.slots[slot_idx].bp_len = bp_len;
+
+                    let (base_addr, _) = self
+                        .arena
+                        .append_and_patch(
+                            &self.scratch.bytes,
+                            &self.scratch.self_patches,
+                            &self.scratch.incoming_patches,
+                        )
+                        .expect("capped trace fits in fixed upfront arena");
+
+                    let trace_arena_off = (base_addr - self.arena.base_addr()) as usize;
+                    let backpatched_now = self.scratch.incoming_patches.len();
+                    let s_pc_base = self.slots[slot_idx].pc_base;
+                    let s_dirty_base = self.slots[slot_idx].dirty_base;
+                    let s_dirty_cap = self.slots[slot_idx].dirty_cap;
+                    let s_bp_base = self.slots[slot_idx].bp_base;
+                    let s_bp_cap = self.slots[slot_idx].bp_cap;
+
+                    for (t_idx, &t_pc) in self.scratch.trace_pcs.iter().enumerate() {
+                        let b_addr = base_addr + (self.scratch.body_offs[t_idx] as u64);
+                        if self.pc_table_pool[s_pc_base + t_pc] == 0
+                            && self.slots[slot_idx].dirty_len < s_dirty_cap
+                        {
+                            let dl = self.slots[slot_idx].dirty_len;
+                            self.dirty_pool[s_dirty_base + dl] = t_pc;
+                            self.slots[slot_idx].dirty_len = dl + 1;
+                        }
+                        self.pc_table_pool[s_pc_base + t_pc] = b_addr;
+                    }
+                    body_addr = self.pc_table_pool[s_pc_base + cur_pc];
+
+                    for &(rel_off, tgt_pc) in &self.scratch.new_backpatches {
+                        let bl = self.slots[slot_idx].bp_len;
+                        if bl < s_bp_cap {
+                            self.backpatch_pool[s_bp_base + bl] = (trace_arena_off + rel_off, tgt_pc);
+                            self.slots[slot_idx].bp_len = bl + 1;
+                        }
+                    }
+                    let n_blks = self.scratch.trace_pcs.len();
+                    self.slots[slot_idx].traces_compiled += 1;
+                    self.slots[slot_idx].blocks_compiled += n_blks;
+                    self.slots[slot_idx].backpatches_applied += backpatched_now;
+                    self.stats.traces_compiled += 1;
+                    self.stats.blocks_compiled += n_blks;
+                    self.stats.backpatches_applied += backpatched_now;
+                }
+
+                let cur_pc_base = self.slots[slot_idx].pc_base;
+                self.ctx.callx_table = self.pc_table_pool[cur_pc_base..].as_ptr() as u64;
+                x64::FixedNativeArena::call_trampoline(
+                    self.trampoline_addr,
+                    &mut self.ctx as *mut JitContext as *mut u8,
+                    body_addr,
+                );
+            }
+
+            #[cfg(not(all(target_arch = "x86_64", unix)))]
+            {
+                self.ctx.callx_table = 0;
+                let pc_base = self.slots[slot_idx].pc_base;
+                let pc_cap = self.slots[slot_idx].pc_cap;
+                let mut range = self.emu_trace_ranges[pc_base + cur_pc];
+                if range.1 == 0 {
+                    hit_all = false;
+                    let ok = self.scratch.compile_trace(
+                        prog,
+                        cur_pc,
+                        &self.pc_table_pool[pc_base..pc_base + pc_cap],
+                        false,
+                    );
+                    if !ok {
+                        self.ctx.exit_code = ExitCode::InvalidCallTarget as u32;
+                        break Ok(ExitCode::InvalidCallTarget);
+                    }
+                    let len = self.scratch.bytes.len();
+                    let aligned = (self.emu_used + 15) & !15;
+                    let off = if aligned + len <= self.emu_slab.len() {
+                        aligned
+                    } else {
+                        self.stats.arena_wraps += 1;
+                        self.reset_all();
+                        slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+                        0
+                    };
+                    self.emu_slab[off..off + len].copy_from_slice(&self.scratch.bytes);
+                    self.emu_used = off + len;
+                    let s_pc_base = self.slots[slot_idx].pc_base;
+                    let s_dirty_base = self.slots[slot_idx].dirty_base;
+                    let s_dirty_cap = self.slots[slot_idx].dirty_cap;
+                    range = (off, len);
+                    self.emu_trace_ranges[s_pc_base + cur_pc] = range;
+                    if self.pc_table_pool[s_pc_base + cur_pc] == 0 {
+                        self.pc_table_pool[s_pc_base + cur_pc] = 1;
+                        let dl = self.slots[slot_idx].dirty_len;
+                        if dl < s_dirty_cap {
+                            self.dirty_pool[s_dirty_base + dl] = cur_pc;
+                            self.slots[slot_idx].dirty_len = dl + 1;
+                        }
+                    }
+                    let n_blks = self.scratch.trace_pcs.len();
+                    self.slots[slot_idx].traces_compiled += 1;
+                    self.slots[slot_idx].blocks_compiled += n_blks;
+                    self.stats.traces_compiled += 1;
+                    self.stats.blocks_compiled += n_blks;
+                }
+                let code = &self.emu_slab[range.0..range.0 + range.1];
+                x64::exec_x64_bytes(code, &mut self.ctx as *mut JitContext as u64, trampoline)
+                    .map_err(FixedBatchError::HardwareTrap)?;
             }
 
             if self.ctx.exit_code as i32 == EXIT_CODE_CONTINUE {

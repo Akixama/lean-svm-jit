@@ -67,6 +67,7 @@ jobs:
           #print axioms LeanSvmJit.BountyProofs.coalesced_span_bounds_iff
           #print axioms LeanSvmJit.BountyProofs.peephole_pow2_udiv_mod_exact
           #print axioms LeanSvmJit.BountyProofs.batch_cache_epoch_safe_reuse
+          #print axioms LeanSvmJit.BountyProofs.fixed_batch_cache_bounded_memory
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_readonly_immutable
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_owner_only_debit_and_data
           #print axioms LeanSvmJit.BoundaryProofs.ix_deserialize_realloc_bounded

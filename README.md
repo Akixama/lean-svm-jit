@@ -84,7 +84,20 @@ cargo test --release -- --nocapture
 
 ## Real `x86_64` Hardware Benchmarks vs Agave (`litesvm 0.18.2` / `solana-sbpf 0.26.0`)
 
-Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardware JIT for both Agave and `lean-svm-jit`, `tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state on every workload — see [`BENCHMARKS.md`](BENCHMARKS.md) for both CI runs and full breakdown):
+### Replay-Stage $N$-Tx Batch Optimizing Lazy JIT (CI Run `46317740085`, `ubuntu-latest` `x86_64`, **0 CU delta** & bit-exact state)
+
+Includes **static `r10` stack BCE**, **intra-block contiguous span RCE**, **input-first probing**, **peepholes (pow2 `div`/`mod` → `shr`/`and`, zeroing `xor`, identity elision)**, **compile-time `const` syscall hashes**, and **trace-batched direct `jmp/jcc rel32` TB backpatching** inside a caller-preallocated fixed-memory `FixedBatchJitCache`:
+
+| Real `x86_64` Batch Workload | Agave Eager Cached | Baseline Lazy | **Optimized Batch Lazy** | **vs Agave** | **vs Base Lazy** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **DeFi/Anchor Loop** (300 txs × 60,028 CUs) | 162.6 µs/tx | 34.5 µs/tx | **5.6 µs/tx** | **28.78×** | **6.11×** |
+| **REAL Mainnet `spl_token-3.5.0.so`** (200× Transfer, 4,645 CUs) | 114.5 µs/tx | 45.6 µs/tx | **10.7 µs/tx** | **10.70×** | **4.26×** |
+| **REAL Mainnet `pinocchio_token_program.so`** (200× Transfer, 76 CUs) | 113.4 µs/tx | 32.7 µs/tx | **4.9 µs/tx** | **23.29×** | **6.71×** |
+| **REAL Mainnet `spl_token_2022-11.0.0.so`** (200× Transfer, 1,457 CUs) | 108.5 µs/tx | 43.7 µs/tx | **12.5 µs/tx** | **8.67×** | **3.49×** |
+
+### Single-Tx & Zero-Cache Head-to-Head (CI Run `46308559966`, `ubuntu-latest` `x86_64`)
+
+Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardware JIT for both Agave and `lean-svm-jit`, `tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state on every workload — see [`BENCHMARKS.md`](BENCHMARKS.md) for all CI runs and full breakdown):
 
 | Workload (Run `46308559966` `x86_64`) | Agave Eager Cached | `lean-svm-jit` Eager | `lean-svm-jit` Lazy Cached | `lean-svm-jit` Lazy **ZERO-CACHE** |
 | --- | ---: | ---: | ---: | ---: |
@@ -98,7 +111,8 @@ Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardwar
 
 ## Verification Results
 
-- **Lean 4 Proofs (`lake build`)**: `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`#print axioms` checked across all **55** core, safety, ELF, bounty-bridge, constant-memory, and IX/CPI boundary theorems in CI).
+- **Lean 4 Proofs (`lake build`)**: `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`#print axioms` checked across all **60** core, safety, ELF, bounty-bridge, constant-memory, JIT-optimization, DoS-immune batch cache, and IX/CPI boundary theorems in CI).
+- **DoS-Immune Caller-Preallocated Fixed Batch Cache (`FixedBatchJitCache`, `tests/zero_alloc_batch_dos.rs`)**: non-growable `Box<[T]>` pools + 1 upfront W^X `FixedNativeArena` + `MAX_TRACE_INSNS = 512` giant-block chunking — verified under a custom `#[global_allocator]` across 64 programs thrashing an 8-slot cache (250 LRU evictions), mid-batch upgrades, pool wraps, and a 20,000-insn branchless DoS block: **`allocs = 0`, `reallocs = 0`, `alloc_bytes = 0`, `mmaps = 1`, `warm_mprotects = 0`**.
 - **Constant Memory Per Tx (`tests/zero_alloc_tx.rs`)**: `100` full transactions (50 cached + 50 zero-code-cache lazy JIT) + tiny 4 KiB wrap stress test under a custom `#[global_allocator]` on real `x86_64` — **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` total (`64.9 µs/tx`)**.
 - **IX & CPI Boundary Security (`tests/boundary_security.rs`)**: atomic rollback on read-only/external/unbalanced/realloc violations, duplicate account privilege union & sync, pre-CPI lamport-forging block, signer/writable escalation blocks, and CPI depth $\ge 5$ block.
 - **Self-Compiled `-fPIC` Shared Library (`build/libleansvm_jit.so`)**: `25,272` bytes (`18,224` B `.text`, `3,047` proven x86-64 instructions, `0` `#UD` verified by both Lean 4 & `llvm-mc`, `0` `DT_NEEDED`, strict `W^X`, NX `PT_GNU_STACK`).

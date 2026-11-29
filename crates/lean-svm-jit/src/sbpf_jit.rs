@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::jit::{
     CTX_CALLX_TBL_OFF, CTX_CALL_DEPTH_OFF, CTX_CU_OFF, CTX_EXIT_CODE_OFF, CTX_NEXT_PC_OFF,
-    CTX_NUM_SLOTS_OFF, CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF,
-    EXIT_CODE_CONTINUE, JitCallFrame, JitRegion, REGION_STRIDE, map_reg,
+    CTX_NUM_SLOTS_OFF, CTX_REGS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF, EXIT_CODE_CONTINUE,
+    JitCallFrame, JitRegion, map_reg,
 };
 use crate::sbpf::{AluOp, EndianKind, JmpCond, MemWidth, Version};
 use crate::x64::{self, Cond, Insn as X64Insn, Reg};
@@ -35,6 +35,32 @@ pub const CTX_SLOW_MEM_VAL_OFF: i32 = 3360;
 pub const CTX_CB_KIND_OFF: i32 = 3368;
 pub const CTX_SLOW_MEM_TAIL_OFF: i32 = 3372;
 pub const CTX_FRAMES_PTR_OFF: i32 = 3376;
+pub const CTX_TLB_OFF: i32 = 3384;
+
+pub const TLB_SIZE: usize = 64;
+pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
+
+/// 32-byte inline software TLB entry (`write_len = 0` for read-only regions so stores need
+/// zero extra writable check/branch on the hot path!).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TlbEntry {
+    pub vaddr: u64,     // +0
+    pub read_len: u64,  // +8
+    pub write_len: u64, // +16 (== read_len if writable, else 0)
+    pub host_ptr: u64,  // +24
+}
+
+/// Exact bucket index used by both inline x86-64 JIT code and host TLB refill:
+/// `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
+///
+/// Maps `rodata` (0x1_0000_0000 -> 16), `stack` (0x2_0000_0000 -> 32), `heap` (0x3_0000_0000 -> 48),
+/// and up to 16 distinct 1 MiB direct-mapped accounts (0x4_0000_0000 + k*1MiB -> 0..15) to
+/// completely disjoint buckets simultaneously with zero collisions.
+#[inline]
+pub const fn tlb_bucket(vm_addr: u64) -> usize {
+    (((vm_addr >> 20) ^ (vm_addr >> 28)) as usize) & (TLB_SIZE - 1)
+}
 
 pub const CB_KIND_SYSCALL: i32 = 0;
 pub const CB_KIND_SLOW_MEM: i32 = 1;
@@ -100,6 +126,9 @@ pub struct SbpfJitContext {
     pub cb_kind: u32,                 // offset 3368 (0 = syscall, 1 = slow_mem)
     pub slow_mem_tail: u32,           // offset 3372 (remaining instructions in block after this mem op)
     pub frames_ptr: u64,              // offset 3376 (pointer to active JitCallFrame array)
+    /// 64-entry direct-mapped inline software TLB (2 KiB, L1-resident) for O(1) zero-FFI
+    /// address translation across arbitrary direct-mapped `MemoryRegion`s (e.g. 10 × 1 MiB accounts).
+    pub tlb: [TlbEntry; TLB_SIZE],    // offset 3384..5432
 }
 
 impl Default for SbpfJitContext {
@@ -122,6 +151,7 @@ impl Default for SbpfJitContext {
             cb_kind: 0,
             slow_mem_tail: 0,
             frames_ptr: 0,
+            tlb: [TlbEntry::default(); TLB_SIZE],
         }
     }
 }
@@ -855,89 +885,90 @@ fn emit_mem_access(
 ) {
     let is_store = store_val.is_some();
     let done_lbl = e.fresh_label();
+    let slow_restore_lbl = e.fresh_label();
     let width_i32 = w.bytes() as i32;
+    let len_field_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
 
-    // Fast path: probe inline 4-region table (stack/input/heap/rodata).
-    // All 4 regions are checked with `writable` flag enforced on stores.
-    for r_idx in 0..4usize {
-        let next_lbl = e.fresh_label();
-        let r_off = CTX_REGIONS_OFF + (r_idx as i32) * REGION_STRIDE;
-        e.emit_all(&[
-            X64Insn::Load64(Reg::Rcx, Reg::R15, r_off),
-            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-            X64Insn::SubRR64(Reg::Rdx, Reg::Rcx),
-        ]);
-        e.jcc(Cond::B, next_lbl);
-        e.emit_all(&[
-            X64Insn::Load64(Reg::Rcx, Reg::R15, r_off + 8),
-            X64Insn::CmpImm64(Reg::Rcx, width_i32),
-        ]);
-        e.jcc(Cond::B, next_lbl);
-        e.emit_all(&[
-            X64Insn::SubImm64(Reg::Rcx, width_i32),
-            X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
-        ]);
-        e.jcc(Cond::A, next_lbl);
-        if is_store {
-            e.emit_all(&[
-                X64Insn::Load64(Reg::Rcx, Reg::R15, r_off + 24),
-                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
-            ]);
-            e.jcc(Cond::E, next_lbl);
+    // Fast path: single O(1) probe into the 64-entry direct-mapped software TLB (`ctx.tlb`).
+    // Bucket index: `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
+    // Zero loops, zero FFI calls, zero register spills, zero extra writable branch on stores!
+    e.emit_all(&[
+        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rcx, 20),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 28),
+        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
+        X64Insn::AndImm64(Reg::Rcx, TLB_MASK),
+        X64Insn::ShlImm64(Reg::Rcx, 5), // * 32 (sizeof TlbEntry)
+        X64Insn::AddRR64(Reg::Rcx, Reg::R15),
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF), // rdx = entry.vaddr
+        X64Insn::SubRR64(Reg::Rax, Reg::Rdx),             // rax = off = vm_addr - vaddr
+    ]);
+    e.jcc(Cond::B, slow_restore_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, len_field_off), // read_len or write_len
+        X64Insn::CmpImm64(Reg::Rdx, width_i32),
+    ]);
+    e.jcc(Cond::B, slow_restore_lbl);
+    e.emit_all(&[
+        X64Insn::SubImm64(Reg::Rdx, width_i32), // rdx = len - width
+        X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),   // off <= len - width
+    ]);
+    e.jcc(Cond::A, slow_restore_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rcx, Reg::Rcx, CTX_TLB_OFF + 24), // rcx = entry.host_ptr
+        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),                  // rcx = host_ptr + off
+    ]);
+    match (load_dst, store_val) {
+        (Some(dst), None) => {
+            let xd = map_reg(dst);
+            let insn = match w {
+                MemWidth::B1 => X64Insn::Load8z(xd, Reg::Rcx, 0),
+                MemWidth::B2 => X64Insn::Load16z(xd, Reg::Rcx, 0),
+                MemWidth::B4 => X64Insn::Load32(xd, Reg::Rcx, 0),
+                MemWidth::B8 => X64Insn::Load64(xd, Reg::Rcx, 0),
+            };
+            e.emit(insn);
         }
-        e.emit_all(&[
-            X64Insn::Load64(Reg::Rcx, Reg::R15, r_off + 16),
-            X64Insn::AddRR64(Reg::Rcx, Reg::Rdx),
-        ]);
-        match (load_dst, store_val) {
-            (Some(dst), None) => {
-                let xd = map_reg(dst);
-                let insn = match w {
-                    MemWidth::B1 => X64Insn::Load8z(xd, Reg::Rcx, 0),
-                    MemWidth::B2 => X64Insn::Load16z(xd, Reg::Rcx, 0),
-                    MemWidth::B4 => X64Insn::Load32(xd, Reg::Rcx, 0),
-                    MemWidth::B8 => X64Insn::Load64(xd, Reg::Rcx, 0),
-                };
-                e.emit(insn);
-            }
-            (None, Some(StoreVal::Reg(xs))) => {
-                let insn = match w {
-                    MemWidth::B1 => X64Insn::Store8(Reg::Rcx, xs, 0),
-                    MemWidth::B2 => X64Insn::Store16(Reg::Rcx, xs, 0),
-                    MemWidth::B4 => X64Insn::Store32(Reg::Rcx, xs, 0),
-                    MemWidth::B8 => X64Insn::Store64(Reg::Rcx, xs, 0),
-                };
-                e.emit(insn);
-            }
-            (None, Some(StoreVal::Imm(imm))) => {
-                match w {
-                    MemWidth::B1 => e.emit_all(&[
-                        X64Insn::MovImm32(Reg::Rax, imm as u32),
-                        X64Insn::Store8(Reg::Rcx, Reg::Rax, 0),
-                    ]),
-                    MemWidth::B2 => e.emit_all(&[
-                        X64Insn::MovImm32(Reg::Rax, imm as u32),
-                        X64Insn::Store16(Reg::Rcx, Reg::Rax, 0),
-                    ]),
-                    MemWidth::B4 => e.emit_all(&[
-                        X64Insn::MovImm32(Reg::Rax, imm as u32),
-                        X64Insn::Store32(Reg::Rcx, Reg::Rax, 0),
-                    ]),
-                    MemWidth::B8 => e.emit_all(&[
-                        X64Insn::MovImm64(Reg::Rax, sext32_to_64(imm)),
-                        X64Insn::Store64(Reg::Rcx, Reg::Rax, 0),
-                    ]),
-                }
-            }
-            _ => unreachable!(),
+        (None, Some(StoreVal::Reg(xs))) => {
+            let insn = match w {
+                MemWidth::B1 => X64Insn::Store8(Reg::Rcx, xs, 0),
+                MemWidth::B2 => X64Insn::Store16(Reg::Rcx, xs, 0),
+                MemWidth::B4 => X64Insn::Store32(Reg::Rcx, xs, 0),
+                MemWidth::B8 => X64Insn::Store64(Reg::Rcx, xs, 0),
+            };
+            e.emit(insn);
         }
-        e.jmp(done_lbl);
-        e.label(next_lbl);
+        (None, Some(StoreVal::Imm(imm))) => match w {
+            MemWidth::B1 => e.emit_all(&[
+                X64Insn::MovImm32(Reg::Rax, imm as u32),
+                X64Insn::Store8(Reg::Rcx, Reg::Rax, 0),
+            ]),
+            MemWidth::B2 => e.emit_all(&[
+                X64Insn::MovImm32(Reg::Rax, imm as u32),
+                X64Insn::Store16(Reg::Rcx, Reg::Rax, 0),
+            ]),
+            MemWidth::B4 => e.emit_all(&[
+                X64Insn::MovImm32(Reg::Rax, imm as u32),
+                X64Insn::Store32(Reg::Rcx, Reg::Rax, 0),
+            ]),
+            MemWidth::B8 => e.emit_all(&[
+                X64Insn::MovImm64(Reg::Rax, sext32_to_64(imm)),
+                X64Insn::Store64(Reg::Rcx, Reg::Rax, 0),
+            ]),
+        },
+        _ => unreachable!(),
     }
+    e.jmp(done_lbl);
 
-    // Slow path: invoke host `MemoryMapping` (`load_first_attempt`/`second_attempt` or store).
-    // `Rax` still holds `vm_addr`!
-    e.emit(X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_ADDR_OFF));
+    // Cold slow path: restore `Rax = vm_addr = off + entry.vaddr`, then invoke host
+    // `MemoryMapping` (`load_first_attempt`/`second_attempt` or store) + refill `ctx.tlb[idx]`.
+    e.label(slow_restore_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_TLB_OFF),
+        X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
+        X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_ADDR_OFF),
+    ]);
     match store_val {
         Some(StoreVal::Reg(xs)) => {
             e.emit(X64Insn::Store64(Reg::R15, xs, CTX_SLOW_MEM_VAL_OFF));
@@ -1938,6 +1969,7 @@ impl SbpfCompiledProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jit::CTX_REGIONS_OFF;
 
     #[test]
     fn sbpf_jit_ctx_offsets_match_lean() {
@@ -1957,5 +1989,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SbpfJitContext, cb_kind) as i32, CTX_CB_KIND_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, slow_mem_tail) as i32, CTX_SLOW_MEM_TAIL_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, frames_ptr) as i32, CTX_FRAMES_PTR_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, tlb) as i32, CTX_TLB_OFF);
+        assert_eq!(std::mem::size_of::<TlbEntry>(), 32);
     }
 }

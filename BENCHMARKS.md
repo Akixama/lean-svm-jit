@@ -14,6 +14,22 @@ cargo test --release --test conformance_and_safety -- --nocapture
 
 ---
 
+## 0A. Apples-to-Apples Direct Mapping (`UnalignedMemoryMapping`, 10 Accounts × 1 MiB) inside `solana-sbpf 0.28.0`
+
+Measured on real `x86_64` Linux hardware inside [`aeyakovenko/sbpf`](https://github.com/aeyakovenko/sbpf) (**CI Run [`46325098688`](https://github.com/aeyakovenko/sbpf/actions/runs/46325098688/job/141541938021)**, commit `a6235c3`, `ubuntu-latest` `x86_64`) on the **exact same `EbpfVm` and exact same 24-region `UnalignedMemoryMapping`** (`aligned_memory_mapping = false`, 10 separate host buffers placed at odd prime unaligned byte offsets `[137, 149, 163, 173, 181, 191, 197, 211, 223, 229]`, plus RO→RW Copy-On-Write `AccessViolationHandler`). Uses `lean-svm-jit`'s **2-level inline O(1) software TLB** (`64 × 32B` L1 + `64 × 32B` L2, zero alignment assumptions, exact `MemoryMapping` slow-path fallback & refill):
+
+| Workload (`UnalignedMemoryMapping`, 24 regions, unaligned prime offsets) | CUs | `lean-jit` Slow Fallbacks | Inline Hit Rate | Stock Agave JIT (`src/jit.rs`) | `lean-svm-jit` (Inline 2-Level TLB) | **Real `x86_64` Speedup** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10 × 1 MiB unaligned ping-pong** (4,096 iters × 10 accts) | 253,976 | `10 / 122,900` | **99.99%** | 706.9 µs | **123.2 µs** | **5.74× faster** |
+| **10 × 1 MiB unaligned sequential scan+write** (10 MiB) | 1,310,784 | `20 / 327,690` | **99.99%** | 1,096.2 µs | **350.0 µs** | **3.13× faster** |
+| **10 × 1 MiB unaligned random load+store** (20k random) | 520,006 | `24 / 60,000` | **99.96%** | 527.7 µs | **172.0 µs** | **3.07× faster** |
+| **10 × 165 B unaligned small-acct ping-pong** (same 1 MiB page) | 104,024 | `6 / 60,020` | **99.99%** | 348.6 µs | **99.7 µs** | **3.50× faster** |
+| **10 × 1 MiB unaligned ping-pong + RO→RW COW handler** | 254,976 | `20 / 122,900` | **99.98%** | bit-exact PASS | bit-exact PASS | 10 COW redirects verified |
+
+- **436/436 official `solana-sbpf` tests** (including all 149 `tests/execution.rs` tests with 2,000,000-program `test_total_chaos` + `tests/exercise_instructions.rs`) pass on real `x86_64` CI across all 3 selectable backends (`SBPF_JIT_BACKEND=lean`, `lean-lazy`, `agave`).
+
+---
+
 ## 0. Replay-Stage $N$-Tx Batch Optimizing Lazy JIT vs Agave (`tests/bench_batch_replay.rs`)
 
 Measured on real `x86_64` Linux hardware (**CI Run `46317740085`**, commit `960404d`, `ubuntu-latest` `x86_64`) with **ALL 6 classic JIT optimizations enabled** (static `r10` stack BCE + live `rcx`, intra-block contiguous base-pointer span RCE, input-first region probing, peepholes + power-of-2 `div`/`mod` → `shr`/`and`, compile-time `const` Murmur3 syscall table, and trace-batched direct `jmp/jcc rel32` TB backpatching with `0` warm `mprotect`s). Every single tx asserts **exact 0-CU delta** and **bit-for-bit identical post-state** vs Agave `litesvm = "0.18.2"` (`solana-sbpf 0.26.0`):

@@ -7,8 +7,8 @@ on:
 
 jobs:
   lean-proofs-and-native-x86-64-jit:
-    name: Lean 4 Proofs + Native x86-64 JIT + LiteSVM Diff Fuzzer
-    runs-on: ubuntu-latest # Real x86_64 hardware (executes native mmap W^X x86-64 JIT!)
+    name: Lean 4 Proofs + Self-Compiled -fPIC x86-64 ELF .so + LiteSVM Diff Fuzzer
+    runs-on: ubuntu-latest # Real x86_64 Linux hardware!
     steps:
       - uses: actions/checkout@v4
 
@@ -23,6 +23,9 @@ jobs:
           lake env lean --stdin <<'EOF' | tee /tmp/axioms.txt
           import LeanSvmJit
           #print axioms LeanSvmJit.X64.x64_decode_encode_roundtrip
+          #print axioms LeanSvmJit.ElfX64.elf64_x64_text_no_ud
+          #print axioms LeanSvmJit.ElfX64.elf64_x64_zero_needed
+          #print axioms LeanSvmJit.ElfX64.elf64_x64_strict_wx
           #print axioms LeanSvmJit.SafetyProofs.jit_assembled_no_ud
           #print axioms LeanSvmJit.SafetyProofs.x64_div64_no_de
           #print axioms LeanSvmJit.SafetyProofs.x64_div32_no_de
@@ -38,6 +41,19 @@ jobs:
           EOF
           ! grep -q "sorryAx" /tmp/axioms.txt
 
+      - name: Self-compile zero-dep -fPIC x86-64 shared library & test natively on x86_64
+        run: |
+          ./.lake/build/bin/lean-svm-jit-build build/libleansvm_jit.so
+          readelf -h -l -d --dyn-syms build/libleansvm_jit.so
+          # Confirm ZERO DT_NEEDED dependencies (not even libc.so.6!)
+          ! readelf -d build/libleansvm_jit.so | grep -q "(NEEDED)"
+          ldd build/libleansvm_jit.so || true
+          # Execute directly as a standalone static-PIE executable on real x86_64 silicon!
+          ./build/libleansvm_jit.so
+          # Link and dlopen from a real C program on x86_64 hardware!
+          gcc -O2 -Wall -Wextra tests_c/test_libleansvm_jit.c -Iinclude -Lbuild -lleansvm_jit -Wl,-rpath,'$ORIGIN/build' -ldl -o test_c_so
+          ./test_c_so
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -45,10 +61,9 @@ jobs:
         working-directory: crates/lean-svm-jit
         run: |
           cargo check --no-default-features --all-targets
-          # Confirm zero external crates in zero-dep build
           cargo tree --no-default-features -e normal --depth 1
 
-      - name: Run Lean↔Rust bit-for-bit conformance & native x86-64 LiteSVM differential fuzzer
+      - name: Run Lean↔Rust conformance, native x86-64 .so dlopen & 600-program LiteSVM diff fuzzer
         working-directory: crates/lean-svm-jit
         run: |
           uname -m

@@ -22,6 +22,7 @@
 
 pub mod builtins;
 pub mod crypto;
+pub mod elf_so;
 pub mod jit;
 pub mod memory;
 pub mod runtime;

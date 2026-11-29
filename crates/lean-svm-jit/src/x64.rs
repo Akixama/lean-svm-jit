@@ -193,6 +193,9 @@ pub enum Insn {
     StoreMemImm32(Reg, i32, i32),
     JmpRel32(i32),
     JccRel32(Cond, i32),
+    CallRel32(i32),
+    LeaRip(Reg, i32),
+    Syscall,
     JmpReg(Reg),
     CallReg(Reg),
     Ret,
@@ -272,8 +275,10 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::ShlImm32(..)
         | Insn::ShrImm32(..)
         | Insn::SarImm32(..) => 4,
-        Insn::Rol16Imm(..) | Insn::JmpRel32(_) => 5,
+        Insn::Rol16Imm(..) | Insn::JmpRel32(_) | Insn::CallRel32(_) => 5,
         Insn::MovImm32(..) | Insn::JccRel32(..) => 6,
+        Insn::Syscall => 2,
+        Insn::LeaRip(..) => 7,
         Insn::AddImm64(..)
         | Insn::AddImm32(..)
         | Insn::SubImm64(..)
@@ -464,6 +469,15 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
             out.extend_from_slice(&[0x0F, cc.opcode()]);
             out.extend_from_slice(&rel.to_le_bytes());
         }
+        Insn::CallRel32(rel) => {
+            out.push(0xE8);
+            out.extend_from_slice(&rel.to_le_bytes());
+        }
+        Insn::LeaRip(dst, rel) => {
+            out.extend_from_slice(&[rex(1, dst.hi1(), 0, 0), 0x8D, modrm(0, dst.lo3(), 5)]);
+            out.extend_from_slice(&rel.to_le_bytes());
+        }
+        Insn::Syscall => out.extend_from_slice(&[0x0F, 0x05]),
         Insn::JmpReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0xFF, modrm(3, 4, r.lo3())]),
         Insn::CallReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0xFF, modrm(3, 2, r.lo3())]),
         Insn::Ret => out.push(0xC3),
@@ -531,12 +545,20 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
     match b0 {
         0xC3 => return Some((Insn::Ret, 1)),
         0x99 => return Some((Insn::Cdq, 1)),
+        0xE8 => {
+            let (rel, n) = dec_i32(&bs[1..])?;
+            return Some((Insn::CallRel32(rel), 1 + n));
+        }
         0xE9 => {
             let (rel, n) = dec_i32(&bs[1..])?;
             return Some((Insn::JmpRel32(rel), 1 + n));
         }
         0x0F => {
-            let cc = Cond::of_opcode(*bs.get(1)?)?;
+            let b1 = *bs.get(1)?;
+            if b1 == 0x05 {
+                return Some((Insn::Syscall, 2));
+            }
+            let cc = Cond::of_opcode(b1)?;
             let (rel, n) = dec_i32(&bs[2..])?;
             return Some((Insn::JccRel32(cc, rel), 2 + n));
         }
@@ -635,6 +657,15 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
             let d = dec_reg(rx_r, rf)?;
             Some((if rx_w == 1 { Insn::Load64(d, base, disp) } else { Insn::Load32(d, base, disp) }, 2 + n))
+        }
+        0x8D if rx_w == 1 && rx_b == 0 => {
+            let m = *bs.get(2)?;
+            if ((m >> 6) & 3) != 0 || (m & 7) != 5 {
+                return None;
+            }
+            let d = dec_reg(rx_r, (m >> 3) & 7)?;
+            let (rel, n) = dec_i32(&bs[3..])?;
+            Some((Insn::LeaRip(d, rel), 3 + n))
         }
         0x88 if rx_w == 0 => {
             let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
@@ -816,10 +847,11 @@ pub enum HardwareTrap {
     DivideError(usize),
     GeneralProtection(usize, u64),
     StackFault(usize),
+    StepLimitExceeded,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-struct Flags {
+pub(crate) struct Flags {
     zf: bool,
     sf: bool,
     cf: bool,
@@ -828,7 +860,35 @@ struct Flags {
 
 impl Flags {
     #[inline]
-    fn sub64(a: u64, b: u64) -> Self {
+    pub(crate) fn add64(a: u64, b: u64) -> Self {
+        let (r, cf) = a.overflowing_add(b);
+        let sa = (a >> 63) != 0;
+        let sb = (b >> 63) != 0;
+        let sr = (r >> 63) != 0;
+        Self {
+            zf: r == 0,
+            sf: sr,
+            cf,
+            of: (sa == sb) && (sr != sa),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add32(a: u32, b: u32) -> Self {
+        let (r, cf) = a.overflowing_add(b);
+        let sa = (a >> 31) != 0;
+        let sb = (b >> 31) != 0;
+        let sr = (r >> 31) != 0;
+        Self {
+            zf: r == 0,
+            sf: sr,
+            cf,
+            of: (sa == sb) && (sr != sa),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sub64(a: u64, b: u64) -> Self {
         let r = a.wrapping_sub(b);
         let sa = (a >> 63) != 0;
         let sb = (b >> 63) != 0;
@@ -842,7 +902,7 @@ impl Flags {
     }
 
     #[inline]
-    fn sub32(a: u32, b: u32) -> Self {
+    pub(crate) fn sub32(a: u32, b: u32) -> Self {
         let r = a.wrapping_sub(b);
         let sa = (a >> 31) != 0;
         let sb = (b >> 31) != 0;
@@ -856,7 +916,7 @@ impl Flags {
     }
 
     #[inline]
-    fn logic64(r: u64) -> Self {
+    pub(crate) fn logic64(r: u64) -> Self {
         Self {
             zf: r == 0,
             sf: (r >> 63) != 0,
@@ -866,7 +926,7 @@ impl Flags {
     }
 
     #[inline]
-    fn logic32(r: u32) -> Self {
+    pub(crate) fn logic32(r: u32) -> Self {
         Self {
             zf: r == 0,
             sf: (r >> 31) != 0,
@@ -876,7 +936,7 @@ impl Flags {
     }
 
     #[inline]
-    fn eval(self, cc: Cond) -> bool {
+    pub(crate) fn eval(self, cc: Cond) -> bool {
         match cc {
             Cond::E => self.zf,
             Cond::Ne => !self.zf,
@@ -1189,6 +1249,21 @@ pub unsafe fn exec_x64_bytes(
                 if flags.eval(cc) {
                     rip = ((next_rip as isize) + (rel as isize)) as usize;
                 }
+            }
+            Insn::CallRel32(rel) => {
+                if sp_idx == 0 {
+                    return Err(HardwareTrap::StackFault(pc));
+                }
+                sp_idx -= 1;
+                host_stack[sp_idx] = code_base + next_rip as u64;
+                regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
+                rip = ((next_rip as isize) + (rel as isize)) as usize;
+            }
+            Insn::LeaRip(dst, rel) => {
+                regs[dst as usize] = (code_base + next_rip as u64).wrapping_add(rel as i64 as u64);
+            }
+            Insn::Syscall => {
+                return Err(HardwareTrap::GeneralProtection(pc, regs[Reg::Rax as usize]));
             }
             Insn::JmpReg(r) => {
                 let target = regs[r as usize];

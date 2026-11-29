@@ -4,4 +4,6 @@ import LeanSvmJit.X64
 import LeanSvmJit.X64Proofs
 import LeanSvmJit.Jit
 import LeanSvmJit.SafetyProofs
+import LeanSvmJit.ElfX64
+import LeanSvmJit.SelfCompile
 import LeanSvmJit.Conformance

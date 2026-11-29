@@ -32,3 +32,7 @@ solana-transaction = { version = "4", optional = true }
 
 [dev-dependencies]
 litesvm = "0.18.2"
+
+[[test]]
+name = "diff_fuzz_litesvm"
+required-features = ["litesvm-compat"]

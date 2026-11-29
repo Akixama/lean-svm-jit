@@ -134,9 +134,12 @@ inductive Insn where
   | store8        (base src : Reg) (disp : Int32)
   | subMemImm64   (base : Reg) (disp : Int32) (imm : Int32)
   | storeMemImm32 (base : Reg) (disp : Int32) (imm : Int32)
-  -- Control flow & host stack
+  -- Control flow, PIC addressing, Linux syscall & host stack
   | jmpRel32      (rel : Int32)
   | jccRel32      (cc : Cond) (rel : Int32)
+  | callRel32     (rel : Int32)
+  | leaRip        (dst : Reg) (rel : Int32)
+  | syscall
   | jmpReg        (r : Reg)
   | callReg       (r : Reg)
   | ret
@@ -282,9 +285,12 @@ def encodeInsn : Insn → List UInt8
     [rex 1 0 0 base.hi1, 0x81] ++ encodeMemDisp32 5 base disp ++ le32i imm
   | .storeMemImm32 base disp imm =>
     [rex 0 0 0 base.hi1, 0xC7] ++ encodeMemDisp32 0 base disp ++ le32i imm
-  -- Control flow & host stack
+  -- Control flow, PIC addressing, Linux syscall & host stack
   | .jmpRel32 rel     => [0xE9] ++ le32i rel
   | .jccRel32 cc rel  => [0x0F, cc.opcode] ++ le32i rel
+  | .callRel32 rel    => [0xE8] ++ le32i rel
+  | .leaRip dst rel   => [rex 1 dst.hi1 0 0, 0x8D, modrm 0 dst.lo3 5] ++ le32i rel
+  | .syscall          => [0x0F, 0x05]
   | .jmpReg r         => [rex 0 0 0 r.hi1, 0xFF, modrm 3 4 r.lo3]
   | .callReg r        => [rex 0 0 0 r.hi1, 0xFF, modrm 3 2 r.lo3]
   | .ret              => [0xC3]
@@ -331,9 +337,11 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
   | 0x99 :: rest => some (.cdq, rest)
   | 0xE9 :: rest => (parseI32LE rest).map fun (rel, t) => (.jmpRel32 rel, t)
   | 0x0F :: ccB :: rest =>
-    match Cond.ofOpcode ccB, parseI32LE rest with
-    | some cc, some (rel, t) => some (.jccRel32 cc rel, t)
-    | _, _ => none
+    if ccB == 0x05 then some (.syscall, rest)
+    else
+      match Cond.ofOpcode ccB, parseI32LE rest with
+      | some cc, some (rel, t) => some (.jccRel32 cc rel, t)
+      | _, _ => none
   | 0x66 :: rx :: opc :: rest =>
     if (rx &&& 0xF0) != 0x40 then none
     else
@@ -355,7 +363,9 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
         | none => none
       else none
   | rx :: opc :: rest =>
-    if (rx &&& 0xF0) != 0x40 then none
+    if (rx &&& 0xF0) != 0x40 then
+      if rx == 0xE8 then (parseI32LE (opc :: rest)).map fun (rel, t) => (.callRel32 rel, t)
+      else none
     else
       let rxW := (rx >>> 3) &&& 1
       let rxR := (rx >>> 2) &&& 1
@@ -413,6 +423,17 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
           (decodeReg rxR regF).map fun dst =>
             (if rxW == 1 then .load64 dst base disp else .load32 dst base disp, t)
         | none => none
+      else if opc == 0x8D then
+        if rxW != 1 || rxB != 0 then none
+        else
+          match rest with
+          | m :: r2 =>
+            if ((m >>> 6) &&& 3) != 0 || (m &&& 7) != 5 then none
+            else
+              match decodeReg rxR ((m >>> 3) &&& 7), parseI32LE r2 with
+              | some dst, some (rel, t) => some (.leaRip dst rel, t)
+              | _, _ => none
+          | _ => none
       else if opc == 0x88 then
         if rxW != 0 then none
         else
@@ -932,6 +953,17 @@ def execInsn (st : MachineState) (ilen : UInt64) (i : Insn) : ExecResult :=
   | .jccRel32 cc rel =>
     if evalCond st.flags cc then .ok { st with rip := nextRip + sext32 rel }
     else .ok { st with rip := nextRip }
+  | .callRel32 rel =>
+    let sp := st.regs .rsp - 8
+    match st.mem.writeN sp nextRip 8 with
+    | none => .trap .ss
+    | some m' => .ok { st.setReg .rsp sp with mem := m', rip := nextRip + sext32 rel }
+  | .leaRip dst rel =>
+    adv (st.setReg dst (nextRip + sext32 rel))
+  | .syscall =>
+    -- Linux x86-64 `syscall` transitions to kernel ABI (`rax` = nr, `rdi,rsi,rdx,r10,r8,r9`).
+    -- Modeled as a clean host boundary step (never `#UD`).
+    adv st
   | .jmpReg r => .ok { st with rip := st.regs r }
   | .callReg r =>
     let sp := st.regs .rsp - 8

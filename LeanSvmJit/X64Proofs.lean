@@ -137,6 +137,25 @@ theorem x64_decode_encode_roundtrip (i : Insn) (rest : List UInt8) :
     simp [encodeInsn, decodeInsn, parseI32LE_le32i]
   | jccRel32 cc rel =>
     cases cc <;> simp [encodeInsn, decodeInsn, Cond.opcode, Cond.ofOpcode, parseI32LE_le32i]
+  | callRel32 rel =>
+    have h := parseI32LE_le32i rel rest
+    simp only [le32i, le32, List.cons_append, List.nil_append] at h
+    simp only [encodeInsn, le32i, le32, List.cons_append, List.nil_append]
+    rw [decodeInsn]
+    · simp only [show ((0xE8 : UInt8) &&& 0xF0 != 0x40) = true from by decide,
+        show ((0xE8 : UInt8) == 0xE8) = true from by decide, ↓reduceIte, h, Option.map_some]
+    · decide
+    · decide
+    · decide
+    · decide
+    · intro _ _ hEq _; exact absurd hEq (by decide)
+  | leaRip dst rel =>
+    have ⟨h1, h2, h3, h4, h5⟩ := rex_fields 1 dst.hi1 0 (by decide) (reg_hi1_le dst) (by decide)
+    have ⟨m1, m2, m3⟩ := modrm_fields 0 dst.lo3 5 (by decide) (reg_lo3_lt dst) (by decide)
+    have ⟨s1, s2, s3, s4, s5⟩ := rex_is_not_leading_opc 1 dst.hi1 0 (by decide) (reg_hi1_le dst) (by decide)
+    simp [encodeInsn, decodeInsn, s1, s2, s3, s4, s5, h1, h2, h3, h4, h5, m1, m2, m3,
+      reg_hi1_lo3_roundtrip, parseI32LE_le32i]
+  | syscall => rfl
   | pushReg r => cases r <;> rfl
   | popReg r => cases r <;> rfl
   | movImm64 dst imm =>

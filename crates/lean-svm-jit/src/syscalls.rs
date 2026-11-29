@@ -3,7 +3,7 @@
 //! Invoked directly from JIT-compiled x86-64 machine code via `ctx.trampoline_ptr`
 //! (`extern "C" fn(*mut JitContext) -> u32`, returning `0` to continue or `1` to halt).
 
-use crate::crypto::{create_program_address, find_program_address, murmur3_32, Sha256};
+use crate::crypto::{create_program_address, murmur3_32, Keccak256, Sha256};
 use crate::jit::{ExitCode, JitContext};
 use crate::memory::{
     translate_guest_slice, translate_guest_slice_mut, InvokeAccount, SerializedInput,
@@ -66,9 +66,10 @@ pub struct RentData {
 
 impl Default for RentData {
     fn default() -> Self {
+        // Exact Agave 4.x / SIMD-0194 + SIMD-0437 (`set_lamports_per_byte_to_5080`) defaults
         Self {
-            lamports_per_byte_year: 3480,
-            exemption_threshold: 2.0,
+            lamports_per_byte_year: 5080,
+            exemption_threshold: 1.0,
             burn_percent: 50,
         }
     }
@@ -114,6 +115,7 @@ pub struct SyscallState<'a> {
     pub ser_input: &'a mut SerializedInput,
     pub cpi_cb: CpiCallback<'a>,
     pub custom_error: Option<u64>,
+    pub heap_pos: usize,
 }
 
 // Precomputed Solana Murmur3-32 syscall hashes
@@ -130,14 +132,21 @@ pub struct SyscallHashes {
     pub sol_memset: u32,
     pub sol_memcmp: u32,
     pub sol_sha256: u32,
+    pub sol_keccak256: u32,
     pub sol_get_clock: u32,
     pub sol_get_rent: u32,
+    pub sol_get_epoch_schedule: u32,
+    pub sol_get_epoch_rewards: u32,
+    pub sol_get_last_restart_slot: u32,
     pub sol_get_sysvar: u32,
+    pub sol_get_processed_sibling_ix: u32,
     pub sol_create_pda: u32,
     pub sol_try_find_pda: u32,
     pub sol_set_return_data: u32,
     pub sol_get_return_data: u32,
     pub sol_get_stack_height: u32,
+    pub sol_remaining_cu: u32,
+    pub sol_alloc_free: u32,
     pub sol_invoke_signed_c: u32,
     pub sol_invoke_signed_rust: u32,
 }
@@ -157,14 +166,21 @@ impl SyscallHashes {
             sol_memset: murmur3_32(b"sol_memset_"),
             sol_memcmp: murmur3_32(b"sol_memcmp_"),
             sol_sha256: murmur3_32(b"sol_sha256"),
+            sol_keccak256: murmur3_32(b"sol_keccak256"),
             sol_get_clock: murmur3_32(b"sol_get_clock_sysvar"),
             sol_get_rent: murmur3_32(b"sol_get_rent_sysvar"),
+            sol_get_epoch_schedule: murmur3_32(b"sol_get_epoch_schedule_sysvar"),
+            sol_get_epoch_rewards: murmur3_32(b"sol_get_epoch_rewards_sysvar"),
+            sol_get_last_restart_slot: murmur3_32(b"sol_get_last_restart_slot"),
             sol_get_sysvar: murmur3_32(b"sol_get_sysvar"),
+            sol_get_processed_sibling_ix: murmur3_32(b"sol_get_processed_sibling_instruction"),
             sol_create_pda: murmur3_32(b"sol_create_program_address"),
             sol_try_find_pda: murmur3_32(b"sol_try_find_program_address"),
             sol_set_return_data: murmur3_32(b"sol_set_return_data"),
             sol_get_return_data: murmur3_32(b"sol_get_return_data"),
             sol_get_stack_height: murmur3_32(b"sol_get_stack_height"),
+            sol_remaining_cu: murmur3_32(b"sol_remaining_compute_units"),
+            sol_alloc_free: murmur3_32(b"sol_alloc_free_"),
             sol_invoke_signed_c: murmur3_32(b"sol_invoke_signed_c"),
             sol_invoke_signed_rust: murmur3_32(b"sol_invoke_signed_rust"),
         }
@@ -214,6 +230,10 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.abort || hash == h.sol_panic {
         if hash == h.sol_panic {
+            // Exact Agave 4.x `SyscallPanic`: charges `len` CUs before aborting!
+            if !consume_cu(ctx, r2 as i64) {
+                return 1;
+            }
             if let Some(msg) = translate_guest_slice(&ctx.regions, r1, r2 as usize, false) {
                 let s = String::from_utf8_lossy(msg);
                 state.logs.push(format!("Program panicked: {s}"));
@@ -225,7 +245,8 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.sol_log {
         let len = r2 as usize;
-        if !consume_cu(ctx, (100 + len as i64).max(100)) {
+        // Exact Agave 4.x: `max(syscall_base_cost (100), len)`
+        if !consume_cu(ctx, 100i64.max(len as i64)) {
             return 1;
         }
         let Some(bytes) = translate_guest_slice(&ctx.regions, r1, len, false) else {
@@ -277,7 +298,24 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_log_data {
+        // Exact Agave 4.x: `100 + 100 * fields.len + sum(field.len)`
         if !consume_cu(ctx, 100) {
+            return 1;
+        }
+        let count = r2 as usize;
+        let Some(fields_bytes) = translate_guest_slice(&ctx.regions, r1, count.saturating_mul(16), false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        if !consume_cu(ctx, (count as i64).saturating_mul(100)) {
+            return 1;
+        }
+        let mut total_bytes: i64 = 0;
+        for i in 0..count {
+            let len = u64::from_le_bytes(fields_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as i64;
+            total_bytes = total_bytes.saturating_add(len);
+        }
+        if !consume_cu(ctx, total_bytes) {
             return 1;
         }
         ctx.regs[0] = 0;
@@ -286,7 +324,8 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.sol_memcpy || hash == h.sol_memmove {
         let len = r3 as usize;
-        if !consume_cu(ctx, (10 + (len as i64) / 8).max(10)) {
+        // Exact Agave 4.x `mem_op_consume`: `max(mem_op_base_cost (10), len / cpi_bytes_per_unit (250))`
+        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
             return 1;
         }
         let Some(src_bytes) = translate_guest_slice(&ctx.regions, r2, len, false) else {
@@ -305,7 +344,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.sol_memset {
         let len = r3 as usize;
-        if !consume_cu(ctx, (10 + (len as i64) / 8).max(10)) {
+        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
             return 1;
         }
         let Some(dst_bytes) = translate_guest_slice_mut(&ctx.regions, r1, len) else {
@@ -319,7 +358,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.sol_memcmp {
         let len = r3 as usize;
-        if !consume_cu(ctx, (10 + (len as i64) / 8).max(10)) {
+        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
             return 1;
         }
         let Some(s1) = translate_guest_slice(&ctx.regions, r1, len, false) else {
@@ -346,16 +385,23 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 0;
     }
 
-    if hash == h.sol_sha256 {
+    if hash == h.sol_sha256 || hash == h.sol_keccak256 {
         let count = r2 as usize;
-        if !consume_cu(ctx, 85 + (count as i64) * 10) {
+        if count > 20_000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
-        let Some(vecs) = translate_guest_slice(&ctx.regions, r1, count * 16, false) else {
+        // Exact Agave 4.x `SyscallHash`: `85 + sum_i max(10, slice_i.len / 2)`
+        if !consume_cu(ctx, 85) {
+            return 1;
+        }
+        let Some(vecs) = translate_guest_slice(&ctx.regions, r1, count.saturating_mul(16), false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let mut hasher = Sha256::new();
+        let mut sha = Sha256::new();
+        let mut kec = Keccak256::new();
+        let is_keccak = hash == h.sol_keccak256;
         for i in 0..count {
             let ptr = u64::from_le_bytes(vecs[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
@@ -363,9 +409,16 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            hasher.update(chunk);
+            if !consume_cu(ctx, 10i64.max((len as i64) / 2)) {
+                return 1;
+            }
+            if is_keccak {
+                kec.update(chunk);
+            } else {
+                sha.update(chunk);
+            }
         }
-        let digest = hasher.finalize();
+        let digest = if is_keccak { kec.finalize() } else { sha.finalize() };
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -376,7 +429,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_get_clock {
-        if !consume_cu(ctx, 100) {
+        // Exact Agave 4.x: `sysvar_base_cost (100) + size_of::<Clock>() (40) = 140`
+        if !consume_cu(ctx, 140) {
+            return 1;
+        }
+        if r1 >= 0x4_0000_0000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
         let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
@@ -389,20 +447,99 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_get_rent {
-        if !consume_cu(ctx, 100) {
+        // Exact Agave 4.x: `sysvar_base_cost (100) + size_of::<Rent>() (24) = 124`
+        if !consume_cu(ctx, 124) {
             return 1;
         }
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 17) else {
+        if r1 >= 0x4_0000_0000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 24) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        out.copy_from_slice(&state.rent.to_bytes());
+        out[0..17].copy_from_slice(&state.rent.to_bytes());
+        out[17..24].fill(0);
+        ctx.regs[0] = 0;
+        return 0;
+    }
+
+    if hash == h.sol_get_epoch_schedule {
+        // Exact Agave 4.x: `sysvar_base_cost (100) + size_of::<EpochSchedule>() (40) = 140`
+        if !consume_cu(ctx, 140) {
+            return 1;
+        }
+        if r1 >= 0x4_0000_0000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 40) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        // Exact Solana `EpochSchedule::default()`: 432,000 slots/epoch, warmup=true, first_normal_epoch=14, first_normal_slot=524,256
+        let mut buf = [0u8; 40];
+        buf[0..8].copy_from_slice(&432_000u64.to_le_bytes());
+        buf[8..16].copy_from_slice(&432_000u64.to_le_bytes());
+        buf[16] = 1; // warmup = true
+        buf[24..32].copy_from_slice(&14u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&524_256u64.to_le_bytes());
+        out.copy_from_slice(&buf);
+        ctx.regs[0] = 0;
+        return 0;
+    }
+
+    if hash == h.sol_get_last_restart_slot {
+        // Exact Agave 4.x: `sysvar_base_cost (100) + size_of::<LastRestartSlot>() (8) = 108`
+        if !consume_cu(ctx, 108) {
+            return 1;
+        }
+        if r1 >= 0x4_0000_0000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 8) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        out.copy_from_slice(&0u64.to_le_bytes());
+        ctx.regs[0] = 0;
+        return 0;
+    }
+
+    if hash == h.sol_get_epoch_rewards {
+        // Exact Agave 4.x: `sysvar_base_cost (100) + size_of::<EpochRewards>() (96) = 196`
+        if !consume_cu(ctx, 196) {
+            return 1;
+        }
+        if r1 >= 0x4_0000_0000 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, 96) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        out.fill(0);
+        ctx.regs[0] = 0;
+        return 0;
+    }
+
+    if hash == h.sol_get_processed_sibling_ix {
+        // Exact Agave 4.x: `syscall_base_cost = 100`, returns 0 if no sibling at index
+        if !consume_cu(ctx, 100) {
+            return 1;
+        }
         ctx.regs[0] = 0;
         return 0;
     }
 
     if hash == h.sol_get_sysvar {
-        if !consume_cu(ctx, 100) {
+        let len = r4 as usize;
+        // Exact Agave 4.x: `sysvar_base_cost (100) + (32 / 250) + max(len / 250, 10)`
+        let cost = 100i64 + 10i64.max((len as i64) / 250);
+        if !consume_cu(ctx, cost) {
             return 1;
         }
         let Some(id_bytes) = translate_guest_slice(&ctx.regions, r1, 32, false) else {
@@ -420,7 +557,6 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 0;
         };
         let off = r3 as usize;
-        let len = r4 as usize;
         if off.saturating_add(len) > data.len() {
             ctx.regs[0] = 1; // OffsetLengthOutOfBounds
             return 0;
@@ -482,7 +618,26 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 None => ctx.regs[0] = 1,
             }
         } else {
-            match find_program_address(&refs, &prog_id) {
+            // Exact Agave 4.x: charges `1500` CUs per bump iteration tried (255 down to `bump`)!
+            let mut bump = 255u8;
+            let mut found = None;
+            loop {
+                let bump_slice = [bump];
+                let mut all_refs = refs.clone();
+                all_refs.push(&bump_slice);
+                if let Some(pda) = create_program_address(&all_refs, &prog_id) {
+                    found = Some((pda, bump));
+                    break;
+                }
+                if bump == 0 {
+                    break;
+                }
+                bump -= 1;
+                if !consume_cu(ctx, 1500) {
+                    return 1;
+                }
+            }
+            match found {
                 Some((pda, bump)) => {
                     let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 32) else {
                         ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -504,7 +659,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
 
     if hash == h.sol_set_return_data {
         let len = r2 as usize;
-        if len > 1024 || !consume_cu(ctx, 100) {
+        // Exact Agave 4.x: `100 + len / 250`
+        let cost = 100i64 + (len as i64) / 250;
+        if !consume_cu(ctx, cost) {
+            return 1;
+        }
+        if len > 1024 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
@@ -524,18 +684,22 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         let total_len = state.return_data.1.len();
         let copy_len = total_len.min(r2 as usize);
         if copy_len > 0 {
+            // Exact Agave 4.x: `(copy_len + 32) / 250`
+            if !consume_cu(ctx, ((copy_len + 32) as i64) / 250) {
+                return 1;
+            }
             let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, copy_len) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
             out.copy_from_slice(&state.return_data.1[..copy_len]);
-        }
-        if r3 != 0 {
-            let Some(pid_out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
-                ctx.exit_code = ExitCode::AccessViolation as u32;
-                return 1;
-            };
-            pid_out.copy_from_slice(&state.return_data.0);
+            if r3 != 0 {
+                let Some(pid_out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                pid_out.copy_from_slice(&state.return_data.0);
+            }
         }
         ctx.regs[0] = total_len as u64;
         return 0;
@@ -549,71 +713,157 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 0;
     }
 
-    if hash == h.sol_invoke_signed_c {
-        if !consume_cu(ctx, 1000) {
+    if hash == h.sol_remaining_cu {
+        if !consume_cu(ctx, 100) {
+            return 1;
+        }
+        ctx.regs[0] = ctx.cu_remaining.max(0) as u64;
+        return 0;
+    }
+
+    if hash == h.sol_alloc_free {
+        // Legacy sBPF v0 bump allocator in heap Region 2 (zero extra CU in Agave!)
+        let size = r1 as usize;
+        let free_addr = r2;
+        if free_addr != 0 {
+            ctx.regs[0] = 0;
+            return 0;
+        }
+        let heap = ctx.regions[2];
+        let aligned_pos = (state.heap_pos + 7) & !7;
+        if aligned_pos.saturating_add(size) > heap.len as usize {
+            ctx.regs[0] = 0;
+        } else {
+            ctx.regs[0] = heap.vaddr + aligned_pos as u64;
+            state.heap_pos = aligned_pos + size;
+        }
+        return 0;
+    }
+
+    if hash == h.sol_invoke_signed_c || hash == h.sol_invoke_signed_rust {
+        // Exact Agave 4.x CPI base cost: `DEFAULT_INVOCATION_COST = 946`
+        if !consume_cu(ctx, 946) {
             return 1;
         }
         if state.stack_height >= 5 {
             ctx.exit_code = ExitCode::CallDepthExceeded as u32;
             return 1;
         }
-        // SolInstruction (C ABI, 40 bytes):
-        //   0..8: program_id_addr, 8..16: accounts_addr, 16..24: accounts_len,
-        //   24..32: data_addr, 32..40: data_len
-        let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 40, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let pid_addr = u64::from_le_bytes(ix_hdr[0..8].try_into().unwrap());
-        let accs_addr = u64::from_le_bytes(ix_hdr[8..16].try_into().unwrap());
-        let accs_len_u64 = u64::from_le_bytes(ix_hdr[16..24].try_into().unwrap());
-        let data_addr = u64::from_le_bytes(ix_hdr[24..32].try_into().unwrap());
-        let data_len_u64 = u64::from_le_bytes(ix_hdr[32..40].try_into().unwrap());
-
-        // Enforce Agave CPI limits with overflow-proof checked arithmetic!
-        if accs_len_u64 > 255 || data_len_u64 > 10 * 1024 {
-            ctx.exit_code = ExitCode::SyscallAbort as u32;
-            return 1;
-        }
-        let accs_len = accs_len_u64 as usize;
-        let data_len = data_len_u64 as usize;
-
-        let Some(pid_slice) = translate_guest_slice(&ctx.regions, pid_addr, 32, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let mut callee_pid = [0u8; 32];
-        callee_pid.copy_from_slice(pid_slice);
-
-        let Some(ix_data_slice) = translate_guest_slice(&ctx.regions, data_addr, data_len, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let ix_data = ix_data_slice.to_vec();
-
-        // SolAccountMeta (C ABI, 16 bytes): pubkey_addr (8), is_writable (1), is_signer (1), pad (6)
-        let Some(meta_bytes_len) = accs_len.checked_mul(16) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        let mut cpi_metas = Vec::with_capacity(accs_len);
-        for i in 0..accs_len {
-            let base = i * 16;
-            let pk_addr = u64::from_le_bytes(meta_bytes[base..base + 8].try_into().unwrap());
-            let is_writable = meta_bytes[base + 8] != 0;
-            let is_signer = meta_bytes[base + 9] != 0;
-            let Some(pk_slice) = translate_guest_slice(&ctx.regions, pk_addr, 32, false) else {
+        let (callee_pid, ix_data, cpi_metas) = if hash == h.sol_invoke_signed_c {
+            // SolInstruction (C ABI, 40 bytes):
+            //   0..8: program_id_addr, 8..16: accounts_addr, 16..24: accounts_len,
+            //   24..32: data_addr, 32..40: data_len
+            let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 40, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(pk_slice);
-            cpi_metas.push((pk, is_signer, is_writable));
-        }
+            let pid_addr = u64::from_le_bytes(ix_hdr[0..8].try_into().unwrap());
+            let accs_addr = u64::from_le_bytes(ix_hdr[8..16].try_into().unwrap());
+            let accs_len_u64 = u64::from_le_bytes(ix_hdr[16..24].try_into().unwrap());
+            let data_addr = u64::from_le_bytes(ix_hdr[24..32].try_into().unwrap());
+            let data_len_u64 = u64::from_le_bytes(ix_hdr[32..40].try_into().unwrap());
+
+            if accs_len_u64 > 255 || data_len_u64 > 10 * 1024 {
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+            let accs_len = accs_len_u64 as usize;
+            let data_len = data_len_u64 as usize;
+            // Exact Agave 4.x translation cost: data_len / 250 + (accs_len * 34) / 250
+            let trans_cost = (data_len as i64) / 250 + ((accs_len as i64) * 34) / 250;
+            if !consume_cu(ctx, trans_cost) {
+                return 1;
+            }
+
+            let Some(pid_slice) = translate_guest_slice(&ctx.regions, pid_addr, 32, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let mut callee_pid = [0u8; 32];
+            callee_pid.copy_from_slice(pid_slice);
+
+            let Some(ix_data_slice) = translate_guest_slice(&ctx.regions, data_addr, data_len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let ix_data = ix_data_slice.to_vec();
+
+            // SolAccountMeta (C ABI, 16 bytes): pubkey_addr (8), is_writable (1), is_signer (1), pad (6)
+            let Some(meta_bytes_len) = accs_len.checked_mul(16) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let mut cpi_metas = Vec::with_capacity(accs_len);
+            for i in 0..accs_len {
+                let base = i * 16;
+                let pk_addr = u64::from_le_bytes(meta_bytes[base..base + 8].try_into().unwrap());
+                let is_writable = meta_bytes[base + 8] != 0;
+                let is_signer = meta_bytes[base + 9] != 0;
+                let Some(pk_slice) = translate_guest_slice(&ctx.regions, pk_addr, 32, false) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(pk_slice);
+                cpi_metas.push((pk, is_signer, is_writable));
+            }
+            (callee_pid, ix_data, cpi_metas)
+        } else {
+            // `sol_invoke_signed_rust`: StableInstruction (80 bytes):
+            //   0..24: accounts StableVec (addr, cap, len)
+            //   24..48: data StableVec (addr, cap, len)
+            //   48..80: program_id (32 bytes)
+            let Some(ix_hdr) = translate_guest_slice(&ctx.regions, r1, 80, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let accs_addr = u64::from_le_bytes(ix_hdr[0..8].try_into().unwrap());
+            let accs_len_u64 = u64::from_le_bytes(ix_hdr[16..24].try_into().unwrap());
+            let data_addr = u64::from_le_bytes(ix_hdr[24..32].try_into().unwrap());
+            let data_len_u64 = u64::from_le_bytes(ix_hdr[40..48].try_into().unwrap());
+            let mut callee_pid = [0u8; 32];
+            callee_pid.copy_from_slice(&ix_hdr[48..80]);
+
+            if accs_len_u64 > 255 || data_len_u64 > 10 * 1024 {
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+            let accs_len = accs_len_u64 as usize;
+            let data_len = data_len_u64 as usize;
+            let trans_cost = (data_len as i64) / 250 + ((accs_len as i64) * 34) / 250;
+            if !consume_cu(ctx, trans_cost) {
+                return 1;
+            }
+            let Some(ix_data_slice) = translate_guest_slice(&ctx.regions, data_addr, data_len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let ix_data = ix_data_slice.to_vec();
+
+            // Rust AccountMeta (34 bytes): pubkey (32), is_signer (1), is_writable (1)
+            let Some(meta_bytes_len) = accs_len.checked_mul(34) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let Some(meta_bytes) = translate_guest_slice(&ctx.regions, accs_addr, meta_bytes_len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let mut cpi_metas = Vec::with_capacity(accs_len);
+            for i in 0..accs_len {
+                let base = i * 34;
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&meta_bytes[base..base + 32]);
+                let is_signer = meta_bytes[base + 32] != 0;
+                let is_writable = meta_bytes[base + 33] != 0;
+                cpi_metas.push((pk, is_signer, is_writable));
+            }
+            (callee_pid, ix_data, cpi_metas)
+        };
 
         // Derive PDA signers from r4 (signers_seeds_addr), r5 (signers_seeds_len)
         let mut pda_signers = Vec::new();
@@ -662,6 +912,16 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 };
                 pda_signers.push(pda);
             }
+        }
+
+        // Exact Agave 4.x CPI `account_infos` translation cost: `(account_infos_len * 80) / 250`
+        let account_infos_len = r3;
+        if account_infos_len > 255 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        if !consume_cu(ctx, ((account_infos_len as i64) * 80) / 250) {
+            return 1;
         }
 
         // Enforce ALL Solana account security rules (readonly immutability, owner-only

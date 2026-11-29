@@ -65,6 +65,9 @@ impl Version {
     pub const fn lower_rodata_vaddr(self) -> bool {
         matches!(self, Self::V3)
     }
+    pub const fn enable_stricter_elf_headers(self) -> bool {
+        matches!(self, Self::V3)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +546,7 @@ pub struct BasicBlock {
 pub struct VerifiedProgram {
     pub version: Version,
     pub entry_pc: usize,
+    pub text_vaddr: u64,
     pub num_slots: usize,
     pub insns: Vec<Option<Insn>>,
     pub is_leader: Vec<bool>,
@@ -651,12 +655,21 @@ pub fn verify_program(
     Ok(VerifiedProgram {
         version: ver,
         entry_pc,
+        text_vaddr: 0x1_0000_0000,
         num_slots,
         insns,
         is_leader,
         blocks,
         pc_to_block,
     })
+}
+
+/// Verify an already-loaded `LoadedElf`, preserving its exact `text_vaddr` (needed for v0..v2
+/// function pointers in `.data.rel.ro` resolved via `callx`).
+pub fn verify_loaded_elf(elf: &LoadedElf) -> Result<VerifiedProgram, VerifyError> {
+    let mut prog = verify_program(elf.version, &elf.text, elf.entry_pc)?;
+    prog.text_vaddr = elf.text_vaddr;
+    Ok(prog)
 }
 
 /// Parsed sBPF ELF64 `.so` image.
@@ -692,7 +705,24 @@ fn read_u64_le(b: &[u8], i: usize) -> u64 {
     ])
 }
 
-/// Strict ELF64 little-endian `.so` parser matching `LeanSvmJit.Sbpf.parseElf` 1:1.
+fn read_cstr(buf: &[u8], off: usize) -> Option<&[u8]> {
+    if off >= buf.len() {
+        return None;
+    }
+    let rest = &buf[off..];
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Full sBPF v0..v3 ELF64 little-endian `.so` parser & dynamic relocator:
+/// - Strict SIMD-0189 sBPF v3 ELFs (`e_flags == 3` / no section headers): pure `PT_LOAD` loader
+///   matching `LeanSvmJit.Sbpf.parseElf` 1:1.
+/// - Legacy sBPF v0..v2 ELFs (`e_flags < 3`, compiled by `cargo-build-sbf` — e.g. SPL Token,
+///   Token-2022, Pinocchio Token, ATA, Stake, ALT, Memo, Jupiter, Raydium, Anchor):
+///   parses section headers (`.text`, `.rodata`, `.data.rel.ro`, `.eh_frame`, `.dynsym`,
+///   `.dynstr`, `.rel.dyn`), applies `R_BPF_64_64`, `R_BPF_64_RELATIVE`, and `R_BPF_64_32`
+///   relocations, resolves v0 PC-relative internal `call`s, and maps the contiguous read-only
+///   section image at `0x1_0000_0000 + lowest_ro_addr` (matching `solana-sbpf 0.26.0` 1:1).
 pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
     if elf.len() < 64 {
         return Err(VerifyError::InvalidElf("ELF header < 64 bytes".into()));
@@ -711,11 +741,271 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
     }
     let e_entry = read_u64_le(elf, 24);
     let e_phoff = read_u64_le(elf, 32) as usize;
+    let e_shoff = read_u64_le(elf, 40) as usize;
     let e_flags = read_u32_le(elf, 48);
     let e_phentsize = read_u16_le(elf, 54) as usize;
     let e_phnum = read_u16_le(elf, 56) as usize;
+    let e_shentsize = read_u16_le(elf, 58) as usize;
+    let e_shnum = read_u16_le(elf, 60) as usize;
+    let e_shstrndx = read_u16_le(elf, 62) as usize;
     let ver = Version::of_flags(e_flags)
         .ok_or_else(|| VerifyError::InvalidElf(format!("unsupported sBPF e_flags {e_flags}")))?;
+
+    // Section-based sBPF v0..v2 loader with full `.rel.dyn` relocation support
+    if !ver.enable_stricter_elf_headers() && e_shnum > 0 && e_shoff > 0 {
+        if e_shentsize < 64
+            || e_shoff.saturating_add(e_shnum.saturating_mul(e_shentsize)) > elf.len()
+            || e_shstrndx >= e_shnum
+        {
+            return Err(VerifyError::InvalidElf("invalid section header table".into()));
+        }
+        #[derive(Clone, Copy)]
+        struct Shdr {
+            name_off: usize,
+            sh_type: u32,
+            sh_addr: u64,
+            sh_offset: usize,
+            sh_size: usize,
+        }
+        let mut shdrs = Vec::with_capacity(e_shnum);
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_offset = read_u64_le(elf, off + 24) as usize;
+            let sh_size = read_u64_le(elf, off + 32) as usize;
+            let sh_type = read_u32_le(elf, off + 4);
+            if sh_type != 8 && sh_offset.saturating_add(sh_size) > elf.len() {
+                return Err(VerifyError::InvalidElf("section out of file bounds".into()));
+            }
+            shdrs.push(Shdr {
+                name_off: read_u32_le(elf, off) as usize,
+                sh_type,
+                sh_addr: read_u64_le(elf, off + 16),
+                sh_offset,
+                sh_size,
+            });
+        }
+        let shstr = shdrs[e_shstrndx];
+        let shstr_bytes = &elf[shstr.sh_offset..shstr.sh_offset + shstr.sh_size];
+
+        let mut text_sh: Option<Shdr> = None;
+        let mut dynsym_sh: Option<Shdr> = None;
+        let mut dynstr_sh: Option<Shdr> = None;
+        let mut reldyn_sh: Option<Shdr> = None;
+        let mut ro_sections: Vec<Shdr> = Vec::new();
+
+        for &sh in &shdrs {
+            let name = read_cstr(shstr_bytes, sh.name_off).unwrap_or(b"");
+            match name {
+                b".text" => {
+                    text_sh = Some(sh);
+                    ro_sections.push(sh);
+                }
+                b".rodata" | b".data.rel.ro" | b".eh_frame" => {
+                    ro_sections.push(sh);
+                }
+                b".dynsym" => dynsym_sh = Some(sh),
+                b".dynstr" => dynstr_sh = Some(sh),
+                b".rel.dyn" => reldyn_sh = Some(sh),
+                _ => {
+                    if sh.sh_type == 11 && dynsym_sh.is_none() {
+                        dynsym_sh = Some(sh);
+                    } else if sh.sh_type == 9 && reldyn_sh.is_none() {
+                        reldyn_sh = Some(sh);
+                    }
+                }
+            }
+        }
+        let text_sh = text_sh.ok_or_else(|| VerifyError::InvalidElf("missing .text section".into()))?;
+        if text_sh.sh_size == 0 || text_sh.sh_size % 8 != 0 {
+            return Err(VerifyError::InvalidElf("invalid .text section size".into()));
+        }
+
+        let mut img = elf.to_vec();
+        let text_off = text_sh.sh_offset;
+        let text_end = text_off + text_sh.sh_size;
+        let num_slots = text_sh.sh_size / 8;
+
+        // Collect all offsets patched by R_BPF_64_32 so we don't treat relocated syscall slots as PC-relative calls
+        let mut rel32_offsets: Vec<usize> = Vec::new();
+        if let Some(rel) = reldyn_sh {
+            let n_rel = rel.sh_size / 16;
+            for i in 0..n_rel {
+                let p = rel.sh_offset + i * 16;
+                let r_offset = read_u64_le(elf, p) as usize;
+                let r_info = read_u64_le(elf, p + 8);
+                if (r_info as u32) == 10 {
+                    rel32_offsets.push(r_offset);
+                }
+            }
+        }
+        rel32_offsets.sort_unstable();
+
+        // 1. Pre-pass: resolve v0..v2 PC-relative internal calls (`opc == 0x85, src == 0, imm != -1`,
+        //    not an R_BPF_64_32 syscall reloc) by tagging `src = 1` so our decoder produces `CallImm`!
+        if !ver.static_syscalls() {
+            for pc in 0..num_slots {
+                let off = text_off + pc * 8;
+                let opc = img[off];
+                let regs = img[off + 1];
+                let src = (regs >> 4) & 0x0F;
+                let imm = read_u32_le(&img, off + 4) as i32;
+                if opc == 0x85 && src == 0 && imm != -1 && rel32_offsets.binary_search(&off).is_err() {
+                    let tgt = (pc as isize) + 1 + (imm as isize);
+                    if tgt < 0 || (tgt as usize) >= num_slots {
+                        return Err(VerifyError::CallOutOfBounds(pc, tgt));
+                    }
+                    img[off + 1] = (regs & 0x0F) | 0x10; // tag as resolved internal CallImm
+                }
+            }
+        }
+
+        // 2. Apply all `.rel.dyn` dynamic relocations (exact `solana-sbpf 0.26.0` semantics!)
+        if let Some(rel) = reldyn_sh {
+            let n_rel = rel.sh_size / 16;
+            for i in 0..n_rel {
+                let p = rel.sh_offset + i * 16;
+                let r_offset = read_u64_le(elf, p) as usize;
+                let r_info = read_u64_le(elf, p + 8);
+                let r_sym = (r_info >> 32) as usize;
+                let r_type = (r_info & 0xFFFF_FFFF) as u32;
+
+                match r_type {
+                    0 => {} // R_BPF_NONE
+                    1 => {
+                        // R_BPF_64_64: LDDW symbol + implicit addend
+                        let Some(ds) = dynsym_sh else {
+                            return Err(VerifyError::InvalidElf("R_BPF_64_64 without .dynsym".into()));
+                        };
+                        let sym_off = ds.sh_offset + r_sym * 24;
+                        if sym_off + 24 > elf.len() || r_offset + 16 > img.len() {
+                            return Err(VerifyError::InvalidElf("R_BPF_64_64 out of bounds".into()));
+                        }
+                        let st_value = read_u64_le(elf, sym_off + 8);
+                        let refd_addr = read_u32_le(&img, r_offset + 4) as u64;
+                        let mut addr = st_value.saturating_add(refd_addr);
+                        if addr < 0x1_0000_0000 {
+                            addr = addr.saturating_add(0x1_0000_0000);
+                        }
+                        img[r_offset + 4..r_offset + 8]
+                            .copy_from_slice(&((addr & 0xFFFF_FFFF) as u32).to_le_bytes());
+                        img[r_offset + 12..r_offset + 16]
+                            .copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
+                    }
+                    8 => {
+                        // R_BPF_64_RELATIVE: inside `.text` (split LDDW) or `.rodata`/`.data.rel.ro` (64-bit ptr)
+                        if r_offset >= text_off && r_offset < text_end {
+                            if r_offset + 16 > img.len() {
+                                return Err(VerifyError::InvalidElf("R_BPF_64_RELATIVE text OOB".into()));
+                            }
+                            let va_low = read_u32_le(&img, r_offset + 4) as u64;
+                            let va_high = read_u32_le(&img, r_offset + 12) as u64;
+                            let mut refd = (va_high << 32) | va_low;
+                            if refd < 0x1_0000_0000 {
+                                refd = refd.saturating_add(0x1_0000_0000);
+                            }
+                            img[r_offset + 4..r_offset + 8]
+                                .copy_from_slice(&((refd & 0xFFFF_FFFF) as u32).to_le_bytes());
+                            img[r_offset + 12..r_offset + 16]
+                                .copy_from_slice(&((refd >> 32) as u32).to_le_bytes());
+                        } else {
+                            if r_offset + 8 > img.len() {
+                                return Err(VerifyError::InvalidElf("R_BPF_64_RELATIVE data OOB".into()));
+                            }
+                            let refd_lo = read_u32_le(&img, r_offset + 4) as u64;
+                            let addr = 0x1_0000_0000u64.saturating_add(refd_lo);
+                            img[r_offset..r_offset + 8].copy_from_slice(&addr.to_le_bytes());
+                        }
+                    }
+                    10 => {
+                        // R_BPF_64_32: call target (defined function in `.text` OR external syscall hash)
+                        let (Some(ds), Some(dstr)) = (dynsym_sh, dynstr_sh) else {
+                            return Err(VerifyError::InvalidElf("R_BPF_64_32 without .dynsym/.dynstr".into()));
+                        };
+                        let sym_off = ds.sh_offset + r_sym * 24;
+                        if sym_off + 24 > elf.len() || r_offset + 8 > img.len() {
+                            return Err(VerifyError::InvalidElf("R_BPF_64_32 out of bounds".into()));
+                        }
+                        let st_name = read_u32_le(elf, sym_off) as usize;
+                        let st_info = elf[sym_off + 4];
+                        let st_value = read_u64_le(elf, sym_off + 8);
+                        let dynstr_bytes = &elf[dstr.sh_offset..dstr.sh_offset + dstr.sh_size];
+                        let name = read_cstr(dynstr_bytes, st_name).unwrap_or(b"");
+
+                        let is_func = (st_info & 0x0F) == 2;
+                        if is_func && st_value != 0 && st_value >= text_sh.sh_addr
+                            && st_value < text_sh.sh_addr + text_sh.sh_size as u64
+                        {
+                            // Defined internal BPF-to-BPF function call
+                            let target_pc = ((st_value - text_sh.sh_addr) as usize) / 8;
+                            let pc = (r_offset - text_off) / 8;
+                            let rel_imm = (target_pc as isize - pc as isize - 1) as i32;
+                            img[r_offset + 1] = (img[r_offset + 1] & 0x0F) | 0x10; // src = 1 -> CallImm
+                            img[r_offset + 4..r_offset + 8].copy_from_slice(&rel_imm.to_le_bytes());
+                        } else {
+                            // External Solana syscall: write Murmur3-32(name)
+                            let hash = crate::crypto::murmur3_32(name);
+                            img[r_offset + 1] &= 0x0F; // src = 0 -> CallSyscall
+                            img[r_offset + 4..r_offset + 8].copy_from_slice(&hash.to_le_bytes());
+                        }
+                    }
+                    other => {
+                        return Err(VerifyError::InvalidElf(format!(
+                            "unsupported BPF relocation type {other}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 3. Build contiguous read-only image spanning `.text`, `.rodata`, `.data.rel.ro`, `.eh_frame`
+        let mut lowest_addr = usize::MAX;
+        let mut highest_addr = 0usize;
+        for sh in &ro_sections {
+            let a = sh.sh_addr as usize;
+            lowest_addr = lowest_addr.min(a);
+            highest_addr = highest_addr.max(a.saturating_add(sh.sh_size));
+        }
+        let ro_len = highest_addr.saturating_sub(lowest_addr);
+        let mut rodata = vec![0u8; ro_len];
+        for sh in &ro_sections {
+            if sh.sh_size > 0 {
+                let dst = (sh.sh_addr as usize) - lowest_addr;
+                rodata[dst..dst + sh.sh_size]
+                    .copy_from_slice(&img[sh.sh_offset..sh.sh_offset + sh.sh_size]);
+            }
+        }
+        let rodata_vaddr = if (lowest_addr as u64) >= 0x1_0000_0000 {
+            lowest_addr as u64
+        } else {
+            0x1_0000_0000u64.saturating_add(lowest_addr as u64)
+        };
+        let text = img[text_off..text_end].to_vec();
+        let text_vaddr = if text_sh.sh_addr >= 0x1_0000_0000 {
+            text_sh.sh_addr
+        } else {
+            0x1_0000_0000u64.saturating_add(text_sh.sh_addr)
+        };
+        let entry_off = if e_entry >= text_vaddr {
+            e_entry - text_vaddr
+        } else if e_entry.saturating_add(0x1_0000_0000) >= text_vaddr {
+            e_entry.saturating_add(0x1_0000_0000) - text_vaddr
+        } else {
+            return Err(VerifyError::InvalidElf("entry point below .text".into()));
+        };
+        if (entry_off as usize) % 8 != 0 || (entry_off as usize) >= text.len() {
+            return Err(VerifyError::InvalidElf("entry point out of .text bounds".into()));
+        }
+        return Ok(LoadedElf {
+            version: ver,
+            rodata,
+            rodata_vaddr,
+            text,
+            text_vaddr,
+            entry_pc: (entry_off as usize) / 8,
+        });
+    }
+
+    // Strict SIMD-0189 sBPF v3 (or sectionless) PT_LOAD loader
     if e_phentsize < 56 || e_phoff.saturating_add(e_phnum.saturating_mul(e_phentsize)) > elf.len() {
         return Err(VerifyError::InvalidElf("invalid program header table".into()));
     }

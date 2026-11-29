@@ -159,7 +159,12 @@ fn assert_diff_matches(name: &str, elf: &[u8], ix_data: &[u8], init_data: &[u8])
             "[{name} / {mode:?}] ok/err divergence!\njit={jit_res:?}\nref={ref_tx_res:?}"
         );
 
-        if ref_tx_res.is_ok() {
+        if let (Ok(jit_meta), Ok(ref_meta)) = (&jit_res, ref_tx_res) {
+            assert_eq!(
+                jit_meta.compute_units_consumed, ref_meta.compute_units_consumed,
+                "[{name} / {mode:?}] EXACT CU count diverged! jit={} vs agave={}",
+                jit_meta.compute_units_consumed, ref_meta.compute_units_consumed
+            );
             let ref_post = ref_svm.get_account(&state_pk).unwrap();
             let jit_post = jit_svm.get_account(&state_pk).unwrap();
             assert_eq!(
@@ -472,7 +477,7 @@ fn diff_syscalls_and_clock_against_litesvm() {
         VersionedMessage::Legacy(Message::new_with_blockhash(&[ix.clone()], Some(&payer_pk), &ref_svm.latest_blockhash())),
         &[&payer],
     ).unwrap();
-    ref_svm.send_transaction(rtx).unwrap();
+    let ref_meta = ref_svm.send_transaction(rtx).unwrap();
     let ref_data = ref_svm.get_account(&state_pk).unwrap().data;
 
     for mode in [JitMode::Eager, JitMode::OnTheFly] {
@@ -485,7 +490,11 @@ fn diff_syscalls_and_clock_against_litesvm() {
             VersionedMessage::Legacy(Message::new_with_blockhash(&[ix.clone()], Some(&payer_pk), &jit_svm.latest_blockhash())),
             &[&payer],
         ).unwrap();
-        jit_svm.send_transaction(jtx).unwrap();
+        let jit_meta = jit_svm.send_transaction(jtx).unwrap();
+        assert_eq!(
+            jit_meta.compute_units_consumed, ref_meta.compute_units_consumed,
+            "Clock sysvar exact CU mismatch in {mode:?}"
+        );
         let jit_data = jit_svm.get_account(&state_pk).unwrap().data;
         assert_eq!(jit_data, ref_data, "Clock sysvar mismatch in {mode:?}");
     }

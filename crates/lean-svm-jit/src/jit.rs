@@ -492,7 +492,7 @@ fn emit_push_call_frame(ver: Version, e: &mut Emitter, ret_pc: usize) {
     }
 }
 
-fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut Emitter) {
+fn compile_insn(ver: Version, mode: JitMode, text_vaddr: u64, pc: usize, insn: SbpfInsn, e: &mut Emitter) {
     let next_pc = pc + insn.slots();
     match insn {
         SbpfInsn::Alu64Imm { op, dst, imm } => {
@@ -901,7 +901,7 @@ fn compile_insn(ver: Version, mode: JitMode, pc: usize, insn: SbpfInsn, e: &mut 
             let xr = map_reg(reg);
             e.emit_all(&[
                 X64Insn::MovRR64(Reg::Rax, xr),
-                X64Insn::MovImm64(Reg::Rcx, 0x1_0000_0000),
+                X64Insn::MovImm64(Reg::Rcx, text_vaddr),
                 X64Insn::SubRR64(Reg::Rax, Reg::Rcx),
             ]);
             e.jcc(Cond::B, LBL_TRAP_CALLX);
@@ -1032,7 +1032,7 @@ fn compile_block_body(prog: &VerifiedProgram, mode: JitMode, blk: BasicBlock, e:
     let mut terminated = false;
     while pc < blk.end_pc {
         if let Some(insn) = prog.insns[pc] {
-            compile_insn(prog.version, mode, pc, insn, e);
+            compile_insn(prog.version, mode, prog.text_vaddr, pc, insn, e);
             terminated = insn.is_block_terminator();
             pc += insn.slots();
         } else {

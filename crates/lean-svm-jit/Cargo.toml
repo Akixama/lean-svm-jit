@@ -39,3 +39,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "bench_vs_agave"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "diff_1000_programs_cu"
+required-features = ["litesvm-compat"]

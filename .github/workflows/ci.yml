@@ -102,7 +102,7 @@ jobs:
           cargo check --no-default-features --all-targets
           cargo tree --no-default-features -e normal --depth 1
 
-      - name: Run Lean↔Rust conformance, native x86-64 .so dlopen & 600-program LiteSVM diff fuzzer
+      - name: Run Lean↔Rust conformance, native x86-64 .so dlopen & 1,600-program + real mainnet ELF exact-CU diff suite
         working-directory: crates/lean-svm-jit
         run: |
           uname -m

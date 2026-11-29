@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::builtins::{
     execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
+    SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -14,7 +14,7 @@ use crate::memory::{
     deserialize_parameters, serialize_parameters, InvokeAccount, RuntimeAccount, MAX_CALL_DEPTH,
     MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
 };
-use crate::sbpf::{parse_elf, verify_program, VerifyError, Version};
+use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{syscall_trampoline, ClockData, RentData, SyscallState};
 
 pub const DEFAULT_COMPUTE_BUDGET: u64 = 200_000;
@@ -92,6 +92,16 @@ impl SvmEngine {
 
     fn sync_sysvar_accounts(&mut self) {
         self.accounts.insert(
+            SYSTEM_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: 1,
+                data: b"system_program".to_vec(),
+                owner: [0xFFu8; 32],
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+        self.accounts.insert(
             SYSVAR_CLOCK_ID,
             RuntimeAccount {
                 lamports: 1,
@@ -130,16 +140,21 @@ impl SvmEngine {
     /// Verifies the ELF & bytecode statically; compiles eagerly or lazily according to `self.jit_mode`.
     pub fn add_program_bytes(&mut self, program_id: [u8; 32], elf_bytes: &[u8]) -> Result<(), ExecError> {
         let elf = parse_elf(elf_bytes).map_err(ExecError::InvalidProgram)?;
-        let verified = verify_program(elf.version, &elf.text, elf.entry_pc)
+        let verified = verify_loaded_elf(&elf)
             .map_err(ExecError::InvalidProgram)?;
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, self.jit_mode)
             .map_err(ExecError::RuntimeViolation)?;
         self.programs.insert(program_id, jit_prog);
+        // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &program_id]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
         self.accounts.insert(
             program_id,
             RuntimeAccount {
-                lamports: self.rent.minimum_balance(elf_bytes.len()).max(1),
-                data: elf_bytes.to_vec(),
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
                 owner: BPF_LOADER_UPGRADEABLE_ID,
                 executable: true,
                 rent_epoch: 0,
@@ -190,8 +205,10 @@ impl SvmEngine {
         return_data: &mut ([u8; 32], Vec<u8>),
         stack_height: usize,
     ) -> Result<(), ExecError> {
-        // Built-in programs (System, ComputeBudget, SPL Token, Token-2022, ATA)
-        if is_builtin_program(program_id) {
+        // Solana clears return data at the start of every instruction / CPI invocation
+        return_data.1.clear();
+        // Built-in programs (System, ComputeBudget, SPL Token, Token-2022, ATA) when no ELF is deployed
+        if !self.programs.contains_key(program_id) && is_builtin_program(program_id) {
             let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::Custom)?;
             *cu_remaining -= cost as i64;
             if *cu_remaining < 0 {
@@ -350,6 +367,19 @@ impl SvmEngine {
                 }
             }
 
+            // Exact Agave 4.x CPI per-unique-account data translation cost: `data.len() / 250`
+            let mut seen_pks: Vec<[u8; 32]> = Vec::with_capacity(callee_accs.len());
+            for acc in &callee_accs {
+                if !seen_pks.contains(&acc.key) {
+                    seen_pks.push(acc.key);
+                    let cost = (acc.account.data.len() as i64) / 250;
+                    *cu_rem -= cost;
+                    if *cu_rem < 0 {
+                        return Err(1);
+                    }
+                }
+            }
+
             let res = self.invoke_instruction(
                 callee_pid,
                 callee_data,
@@ -391,6 +421,7 @@ impl SvmEngine {
             ser_input: &mut ser,
             cpi_cb: &mut cpi_closure,
             custom_error: None,
+            heap_pos: 0,
         };
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
 
@@ -412,12 +443,30 @@ impl SvmEngine {
                     .map_err(ExecError::RuntimeViolation)?;
                 Ok(())
             }
-            ExitCode::OutOfCompute => Err(ExecError::OutOfCompute),
-            ExitCode::DivByZeroOrOverflow => Err(ExecError::DivByZeroOrOverflow),
-            ExitCode::AccessViolation => Err(ExecError::AccessViolation),
-            ExitCode::CallDepthExceeded => Err(ExecError::CallDepthExceeded),
-            ExitCode::InvalidCallTarget => Err(ExecError::InvalidCallTarget),
-            ExitCode::ExecutionOverrun => Err(ExecError::ExecutionOverrun),
+            ExitCode::OutOfCompute => {
+                *cu_remaining = 0;
+                Err(ExecError::OutOfCompute)
+            }
+            ExitCode::DivByZeroOrOverflow => {
+                *cu_remaining = 0;
+                Err(ExecError::DivByZeroOrOverflow)
+            }
+            ExitCode::AccessViolation => {
+                *cu_remaining = 0;
+                Err(ExecError::AccessViolation)
+            }
+            ExitCode::CallDepthExceeded => {
+                *cu_remaining = 0;
+                Err(ExecError::CallDepthExceeded)
+            }
+            ExitCode::InvalidCallTarget => {
+                *cu_remaining = 0;
+                Err(ExecError::InvalidCallTarget)
+            }
+            ExitCode::ExecutionOverrun => {
+                *cu_remaining = 0;
+                Err(ExecError::ExecutionOverrun)
+            }
             ExitCode::SyscallAbort => {
                 if let Some(c) = custom_err {
                     Err(ExecError::Custom(c))

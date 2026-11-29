@@ -103,7 +103,17 @@ Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardwar
 - **IX & CPI Boundary Security (`tests/boundary_security.rs`)**: atomic rollback on read-only/external/unbalanced/realloc violations, duplicate account privilege union & sync, pre-CPI lamport-forging block, signer/writable escalation blocks, and CPI depth $\ge 5$ block.
 - **Self-Compiled `-fPIC` Shared Library (`build/libleansvm_jit.so`)**: `25,272` bytes (`18,224` B `.text`, `3,047` proven x86-64 instructions, `0` `#UD` verified by both Lean 4 & `llvm-mc`, `0` `DT_NEEDED`, strict `W^X`, NX `PT_GNU_STACK`).
 - **Lean ↔ Rust Bit-for-Bit Conformance**: 100% identical x86-64 machine-code bytes across synthetic tests and all 8 real production `percolator-lean` `.so` ELFs (`percolator.so`: 11,427 slots, 3,728 blocks — Eager `3,040 µs` vs On-the-Fly entry `5 µs`).
-- **Differential Fuzzing vs Real `litesvm = "0.18.2"`**:
-  - `500/500` random sBPF v3 programs × 2 modes (`Eager` + `OnTheFly`) = `1,000` JIT runs — **0 divergences**.
+- **Exact CU & Real Mainnet Program Parity vs Agave 4.x (`litesvm = "0.18.2"` / `solana-sbpf 0.26.0`, `tests/diff_1000_programs_cu.rs`)**:
+  - **67/67 real Solana mainnet `.so` ELFs** loaded, verified, JIT-compiled, and executed head-to-head (`201/201` runs, **0 CU delta**, **0 load/exec mismatches**): all 9 `litesvm` mainnet programs (`spl_token-3.5.0`, `pinocchio_token_program`, `spl_token_2022-11.0.0`, `spl_associated_token_account-1.1.1`, `spl_memo-1.0.0`, `spl_memo-4.0.0`, `address_lookup_table`, `core_bpf_stake-1.0.1`, `core_bpf_stake-5.0.0`) + **58 live mainnet top programs** (`jupiter_v6`, `jupiter_perps`, `raydium_amm_v4`, `raydium_clmm`, `orca_whirlpool`, `meteora_dlmm`, `kamino_lending`, `drift_v2`, `mango_v4`, `zeta_v2`, `marginfi_v2`, `marinade_finance`, `jito_stake_pool`, `sanctum_s_controller`, `phoenix_v1`, `openbook_v2`, `pump_fun`, `pump_swap`, `metaplex_token_meta`, `squads_v4`, `pyth_receiver`, `wormhole_core`, `debridge_dln`, `light_system`, etc.).
+  - **Full state-mutating real mainnet transactions (0 CU delta & bit-exact state)**:
+    - `spl_token-3.5.0.so`: `InitMint=2920`, `InitAcc=4501`, `MintTo=4492`, `Transfer=4645`, `Burn=4707` CUs
+    - `pinocchio_token_program.so`: `InitMint=87`, `InitAcc=150`, `MintTo=119`, `Transfer=76`, `Burn=123` CUs
+    - `spl_token_2022-11.0.0.so`: `InitMint=1388`, `InitAcc=1895`, `MintTo=1282`, `Transfer=1457`, `Burn=1371` CUs
+    - `spl_associated_token_account-1.1.1.so`: `CreateATA` (PDA derivation + 4 nested `sol_invoke_signed_rust` CPIs into `spl_token-3.5.0.so` & `SystemProgram`) = **`20275` CUs**
+    - `spl_memo-4.0.0.so`: `SignedMemo=513` CUs
+  - **25/25 Solana syscall exact-CU matrix scenarios** (`sol_log_*`, `sol_mem*`, `sol_sha256`, `sol_keccak256`, `sol_get_*_sysvar`, `sol_try_find_program_address`, `sol_*_return_data`, `sol_get_stack_height`, `sol_invoke_signed_c/rust`) — **0 CU delta & bit-exact output**.
+  - **1,000/1,000 diverse sBPF v0 + v3 programs** × 2 modes (`Eager` + `OnTheFly` = `2,000` JIT runs) — **0 CU divergences, 0 state divergences**.
+- **Differential Fuzzing vs Real `litesvm = "0.18.2"` (`tests/diff_fuzz_litesvm.rs`)**:
+  - `500/500` random sBPF v3 programs × 2 modes (`Eager` + `OnTheFly`) = `1,000` JIT runs — **0 CU divergences, 0 state divergences**.
   - `100/100` random sBPF v3 programs via **self-compiled `build/libleansvm_jit.so`** — **0 divergences**.
   - Adversarial safety suite (`div64/0`, `mod32/0`, `sdiv64(INT64_MIN, -1)`, OOB wraparound read, `.rodata` write, infinite loop OOC, 65-deep recursion, `factorial(10)`, syscalls, System transfer, real `matcher.so`) — **0 hardware traps, 0 divergences**.

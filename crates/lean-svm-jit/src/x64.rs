@@ -100,6 +100,24 @@ impl Cond {
     }
 
     #[inline]
+    pub const fn invert(self) -> Self {
+        match self {
+            Self::E => Self::Ne,
+            Self::Ne => Self::E,
+            Self::B => Self::Ae,
+            Self::Ae => Self::B,
+            Self::Be => Self::A,
+            Self::A => Self::Be,
+            Self::S => Self::Ns,
+            Self::Ns => Self::S,
+            Self::L => Self::Ge,
+            Self::Ge => Self::L,
+            Self::Le => Self::G,
+            Self::G => Self::Le,
+        }
+    }
+
+    #[inline]
     pub const fn of_opcode(b: u8) -> Option<Self> {
         match b {
             0x84 => Some(Self::E),
@@ -2014,6 +2032,53 @@ impl MonotonicLazyArena {
         self.sealed_end
     }
 
+    #[inline]
+    pub fn next_rx_addr(&self) -> u64 {
+        (self.ptr as u64) + (self.sealed_end as u64)
+    }
+
+    /// Copy `hot` followed by `cold` into the fresh RW tail `[sealed_end .. sealed_end + page_span)`
+    /// (zero extra buffer concatenation!), poison trailing bytes with `0xCC` (`INT3`), and perform
+    /// a single monotonic `mprotect(RW -> RX)`.
+    pub fn seal_two_page_aligned(
+        &mut self,
+        hot: &[u8],
+        cold: &[u8],
+    ) -> Result<(u64, bool), &'static str> {
+        let total_len = hot.len() + cold.len();
+        let len = total_len.max(1);
+        let page_span = (len + 4095) & !4095;
+        let off = self.sealed_end;
+        if off + page_span > self.cap {
+            return Ok((0, true));
+        }
+        unsafe {
+            let dst = self.ptr.add(off);
+            let dst_addr = dst as u64;
+            if !hot.is_empty() {
+                std::ptr::copy_nonoverlapping(hot.as_ptr(), dst, hot.len());
+            }
+            if !cold.is_empty() {
+                std::ptr::copy_nonoverlapping(cold.as_ptr(), dst.add(hot.len()), cold.len());
+            }
+            let tail = page_span - total_len;
+            if tail > 0 {
+                std::ptr::write_bytes(dst.add(total_len), 0xCC, tail);
+            }
+            if raw_mmap::mprotect(
+                dst as *mut std::ffi::c_void,
+                page_span,
+                raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+            ) != 0
+            {
+                return Err("MonotonicLazyArena mprotect RX failed");
+            }
+            self.sealed_end = off + page_span;
+            self.code_bytes += total_len;
+            Ok((dst_addr, false))
+        }
+    }
+
     /// Copy `code` into the fresh RW tail `[sealed_end .. sealed_end + page_span)`, apply
     /// `self_patches`, poison trailing bytes with `0xCC` (`INT3`), and perform a single
     /// monotonic `mprotect(RW -> RX)`. Returns `(dst_addr, false)` on success or `(0, true)`
@@ -2275,6 +2340,104 @@ impl DualMappedLazyArena {
             #[cfg(target_os = "linux")]
             LazyArenaBacking::Dual { used, .. } => (*used + 4095) & !4095,
             LazyArenaBacking::Monotonic(m) => m.sealed_end(),
+        }
+    }
+
+    #[inline]
+    pub fn next_rx_addr(&self) -> u64 {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { rx_ptr, used, .. } => {
+                let off = (*used + 15) & !15;
+                (*rx_ptr as u64) + (off as u64)
+            }
+            LazyArenaBacking::Monotonic(m) => m.next_rx_addr(),
+        }
+    }
+
+    /// Append pre-resolved `hot` + `cold` slices directly into the RW alias (zero `hot.extend(cold)`,
+    /// zero `self_patches`) and apply `incoming_patches` `(caller_arena_rel_off, local_target_off)`
+    /// with **0 `mprotect` syscalls**. Returns `(dst_rx_addr, wrapped)`.
+    pub fn append_two_and_patch(
+        &mut self,
+        hot: &[u8],
+        cold: &[u8],
+        incoming_patches: &[(usize, usize)],
+    ) -> Result<(u64, bool), &'static str> {
+        match &mut self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual {
+                rw_ptr,
+                rx_ptr,
+                used,
+                code_bytes,
+                cap,
+            } => {
+                let off = (*used + 15) & !15;
+                let total_len = hot.len() + cold.len();
+                let len = total_len.max(1);
+                if off + len > *cap {
+                    return Ok((0, true));
+                }
+                unsafe {
+                    let dst_rw = rw_ptr.add(off);
+                    let rx_base = *rx_ptr as u64;
+                    let dst_rx = rx_base + (off as u64);
+                    if !hot.is_empty() {
+                        std::ptr::copy_nonoverlapping(hot.as_ptr(), dst_rw, hot.len());
+                    }
+                    if !cold.is_empty() {
+                        std::ptr::copy_nonoverlapping(
+                            cold.as_ptr(),
+                            dst_rw.add(hot.len()),
+                            cold.len(),
+                        );
+                    }
+                    for &(caller_rel_off, local_tgt_off) in incoming_patches {
+                        debug_assert!(caller_rel_off + 4 <= off);
+                        let tgt_rx = dst_rx + (local_tgt_off as u64);
+                        let caller_next_ip = rx_base + (caller_rel_off as u64) + 4;
+                        let disp = ((tgt_rx as i64) - (caller_next_ip as i64)) as i32;
+                        std::ptr::write_unaligned(
+                            rw_ptr.add(caller_rel_off) as *mut u32,
+                            (disp as u32).to_le(),
+                        );
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    *used = off + len;
+                    *code_bytes += total_len;
+                    Ok((dst_rx, false))
+                }
+            }
+            LazyArenaBacking::Monotonic(m) => m.seal_two_page_aligned(hot, cold),
+        }
+    }
+
+    /// Reset cursor back to `prefix_len` on `Dual` backing so a pooled arena can reuse its
+    /// already-emitted shared preamble `[0..prefix_len)` across ELFs with identical config!
+    pub fn reset_keeping_prefix(&mut self, prefix_len: usize) -> Result<bool, &'static str> {
+        match &mut self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual {
+                used,
+                code_bytes,
+                cap,
+                ..
+            } => {
+                if prefix_len > 0 && prefix_len <= *cap {
+                    *used = prefix_len;
+                    *code_bytes = prefix_len;
+                    Ok(true)
+                } else {
+                    *used = 0;
+                    *code_bytes = 0;
+                    Ok(false)
+                }
+            }
+            LazyArenaBacking::Monotonic(m) => {
+                m.reset_to_rw()?;
+                Ok(false)
+            }
         }
     }
 

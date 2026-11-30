@@ -522,21 +522,29 @@ fn dec_u64(bs: &[u8]) -> Option<(u64, usize)> {
 #[inline]
 fn dec_mem_disp32(rx_b: u8, bs: &[u8]) -> Option<(u8, Reg, i32, usize)> {
     let m = *bs.first()?;
-    if ((m >> 6) & 3) != 2 {
-        return None;
-    }
+    let md = (m >> 6) & 3;
     let reg_f = (m >> 3) & 7;
     let rm_f = m & 7;
     let base = dec_reg(rx_b, rm_f)?;
-    if rm_f == 4 {
+    let (sib_len, disp_off) = if rm_f == 4 {
         if *bs.get(1)? != 0x24 {
             return None;
         }
-        let (disp, _) = dec_i32(&bs[2..])?;
-        Some((reg_f, base, disp, 6))
+        (1usize, 2usize)
     } else {
-        let (disp, _) = dec_i32(&bs[1..])?;
-        Some((reg_f, base, disp, 5))
+        (0usize, 1usize)
+    };
+    match md {
+        0 if rm_f != 5 => Some((reg_f, base, 0, 1 + sib_len)),
+        1 => {
+            let d = (*bs.get(disp_off)? as i8) as i32;
+            Some((reg_f, base, d, 2 + sib_len))
+        }
+        2 => {
+            let (disp, _) = dec_i32(&bs[disp_off..])?;
+            Some((reg_f, base, disp, 5 + sib_len))
+        }
+        _ => None,
     }
 }
 
@@ -553,6 +561,11 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         0xE9 => {
             let (rel, n) = dec_i32(&bs[1..])?;
             return Some((Insn::JmpRel32(rel), 1 + n));
+        }
+        0x70..=0x7F => {
+            let cc = Cond::of_opcode(0x80 | (b0 & 0x0F))?;
+            let rel = (*bs.get(1)? as i8) as i32;
+            return Some((Insn::JccRel32(cc, rel), 2));
         }
         0x0F => {
             let b1 = *bs.get(1)?;
@@ -697,7 +710,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 return None;
             }
             let m = *bs.get(2)?;
-            if ((m >> 6) & 3) == 2 {
+            if ((m >> 6) & 3) < 3 {
                 if rx_w != 1 {
                     return None;
                 }
@@ -707,7 +720,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 }
                 let (imm, n2) = dec_i32(&bs[2 + n..])?;
                 Some((Insn::SubMemImm64(base, disp, imm), 2 + n + n2))
-            } else if ((m >> 6) & 3) == 3 {
+            } else {
                 let d = dec_reg(rx_b, m & 7)?;
                 let (imm, n) = dec_i32(&bs[3..])?;
                 let insn = match ((m >> 3) & 7, rx_w == 1) {
@@ -726,8 +739,42 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     _ => return None,
                 };
                 Some((insn, 3 + n))
+            }
+        }
+        0x83 => {
+            if rx_r != 0 {
+                return None;
+            }
+            let m = *bs.get(2)?;
+            if ((m >> 6) & 3) < 3 {
+                if rx_w != 1 {
+                    return None;
+                }
+                let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
+                if rf != 5 {
+                    return None;
+                }
+                let imm = (*bs.get(2 + n)? as i8) as i32;
+                Some((Insn::SubMemImm64(base, disp, imm), 3 + n))
             } else {
-                None
+                let d = dec_reg(rx_b, m & 7)?;
+                let imm = (*bs.get(3)? as i8) as i32;
+                let insn = match ((m >> 3) & 7, rx_w == 1) {
+                    (0, true) => Insn::AddImm64(d, imm),
+                    (0, false) => Insn::AddImm32(d, imm),
+                    (1, true) => Insn::OrImm64(d, imm),
+                    (1, false) => Insn::OrImm32(d, imm),
+                    (4, true) => Insn::AndImm64(d, imm),
+                    (4, false) => Insn::AndImm32(d, imm),
+                    (5, true) => Insn::SubImm64(d, imm),
+                    (5, false) => Insn::SubImm32(d, imm),
+                    (6, true) => Insn::XorImm64(d, imm),
+                    (6, false) => Insn::XorImm32(d, imm),
+                    (7, true) => Insn::CmpImm64(d, imm),
+                    (7, false) => Insn::CmpImm32(d, imm),
+                    _ => return None,
+                };
+                Some((insn, 4))
             }
         }
         0xF7 => {
@@ -974,17 +1021,17 @@ pub unsafe fn exec_x64_bytes(
     let code_end = code_base + code.len() as u64;
 
     #[repr(align(16))]
-    struct AlignedHostStack([u64; 256]);
-    let mut host_stack_buf = AlignedHostStack([0u64; 256]);
+    struct AlignedHostStack([u64; 1024]);
+    let mut host_stack_buf = AlignedHostStack([0u64; 1024]);
     let host_stack = &mut host_stack_buf.0;
-    let mut sp_idx: usize = 255;
-    host_stack[sp_idx] = SENTINEL_RET;
+    let init_sp_idx: usize = 1023;
+    host_stack[init_sp_idx] = SENTINEL_RET;
     let stack_base = host_stack.as_ptr() as u64;
     let stack_end = stack_base + (host_stack.len() * 8) as u64;
 
     let mut regs = [0u64; 16];
     regs[Reg::Rdi as usize] = ctx_ptr;
-    regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
+    regs[Reg::Rsp as usize] = stack_base + (init_sp_idx * 8) as u64;
     let mut flags = Flags::default();
     let mut rip: usize = 0;
 
@@ -1255,12 +1302,12 @@ pub unsafe fn exec_x64_bytes(
                 }
             }
             Insn::CallRel32(rel) => {
-                if sp_idx == 0 {
+                let new_sp = regs[Reg::Rsp as usize].wrapping_sub(8);
+                if new_sp < stack_base || new_sp.wrapping_add(8) > stack_end {
                     return Err(HardwareTrap::StackFault(pc));
                 }
-                sp_idx -= 1;
-                host_stack[sp_idx] = code_base + next_rip as u64;
-                regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
+                write_host(new_sp, code_base + next_rip as u64, 8, pc)?;
+                regs[Reg::Rsp as usize] = new_sp;
                 rip = ((next_rip as isize) + (rel as isize)) as usize;
             }
             Insn::LeaRip(dst, rel) => {
@@ -1285,12 +1332,12 @@ pub unsafe fn exec_x64_bytes(
                 regs[Reg::Rax as usize] = res as u64;
             }
             Insn::Ret => {
-                if sp_idx >= host_stack.len() {
+                let sp = regs[Reg::Rsp as usize];
+                if sp < stack_base || sp.wrapping_add(8) > stack_end {
                     return Err(HardwareTrap::StackFault(pc));
                 }
-                let ret_addr = host_stack[sp_idx];
-                sp_idx += 1;
-                regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
+                let ret_addr = read_host(sp, 8, pc)?;
+                regs[Reg::Rsp as usize] = sp.wrapping_add(8);
                 if ret_addr == SENTINEL_RET {
                     return Ok(());
                 }
@@ -1300,21 +1347,21 @@ pub unsafe fn exec_x64_bytes(
                 rip = (ret_addr - code_base) as usize;
             }
             Insn::PushReg(r) => {
-                if sp_idx == 0 {
+                let new_sp = regs[Reg::Rsp as usize].wrapping_sub(8);
+                if new_sp < stack_base || new_sp.wrapping_add(8) > stack_end {
                     return Err(HardwareTrap::StackFault(pc));
                 }
-                sp_idx -= 1;
-                host_stack[sp_idx] = regs[r as usize];
-                regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
-                let _ = stack_end;
+                write_host(new_sp, regs[r as usize], 8, pc)?;
+                regs[Reg::Rsp as usize] = new_sp;
             }
             Insn::PopReg(r) => {
-                if sp_idx >= host_stack.len() {
+                let sp = regs[Reg::Rsp as usize];
+                if sp < stack_base || sp.wrapping_add(8) > stack_end {
                     return Err(HardwareTrap::StackFault(pc));
                 }
-                regs[r as usize] = host_stack[sp_idx];
-                sp_idx += 1;
-                regs[Reg::Rsp as usize] = stack_base + (sp_idx * 8) as u64;
+                let val = read_host(sp, 8, pc)?;
+                regs[Reg::Rsp as usize] = sp.wrapping_add(8);
+                regs[r as usize] = val;
             }
         }
     }
@@ -2043,6 +2090,288 @@ impl Drop for MonotonicLazyArena {
     fn drop(&mut self) {
         unsafe {
             code_pool::release(self.ptr, self.cap, self.sealed_end);
+        }
+    }
+}
+
+/// Pooled dual-mapped strict-W^X slab allocator (`memfd_create` RW + RX aliases of identical
+/// physical pages — standard SpiderMonkey / JSC / V8 / HotSpot W^X technique).
+///
+/// Guarantees:
+/// - **Strict W^X**: `rw_ptr` is strictly `PROT_READ | PROT_WRITE`, `rx_ptr` is strictly
+///   `PROT_READ | PROT_EXEC`; no page is ever simultaneously writable and executable.
+/// - **Zero `mprotect()` syscalls & zero TLB shootdowns** during trace emission, direct
+///   inline-cache branch/call backpatching, reset, and drop!
+/// - **Zero page-rounding waste**: traces pack tightly at 16-byte alignment for maximum L1i density.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod dual_code_pool {
+    use std::sync::Mutex;
+    use super::raw_mmap;
+
+    const SLOTS: usize = 8;
+    const SLAB_CAP: usize = 4 * 1024 * 1024;
+    const MAP_SHARED: i32 = 0x01;
+    const SYS_MEMFD_CREATE: std::ffi::c_long = 319; // x86_64 Linux
+    const MFD_CLOEXEC: u32 = 1;
+
+    extern "C" {
+        fn syscall(num: std::ffi::c_long, ...) -> std::ffi::c_long;
+        fn ftruncate(fd: i32, length: i64) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    #[derive(Clone, Copy)]
+    struct DualSlab {
+        rw_ptr: usize,
+        rx_ptr: usize,
+        cap: usize,
+    }
+
+    static POOL: Mutex<[Option<DualSlab>; SLOTS]> = Mutex::new([None; SLOTS]);
+
+    pub unsafe fn acquire(min_bytes: usize) -> Option<(*mut u8, *mut u8, usize)> {
+        let cap = min_bytes.max(SLAB_CAP);
+        if cap == SLAB_CAP {
+            if let Ok(mut guard) = POOL.lock() {
+                for slot in guard.iter_mut() {
+                    if let Some(s) = slot.take() {
+                        return Some((s.rw_ptr as *mut u8, s.rx_ptr as *mut u8, s.cap));
+                    }
+                }
+            }
+        }
+        let name = b"lean_svm_jit\0";
+        let fd = syscall(SYS_MEMFD_CREATE, name.as_ptr(), MFD_CLOEXEC) as i32;
+        if fd < 0 {
+            return None;
+        }
+        if ftruncate(fd, cap as i64) != 0 {
+            close(fd);
+            return None;
+        }
+        let rw = raw_mmap::mmap(
+            std::ptr::null_mut(),
+            cap,
+            raw_mmap::PROT_READ | raw_mmap::PROT_WRITE,
+            MAP_SHARED,
+            fd,
+            0,
+        );
+        if rw == raw_mmap::MAP_FAILED {
+            close(fd);
+            return None;
+        }
+        let rx = raw_mmap::mmap(
+            std::ptr::null_mut(),
+            cap,
+            raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+            MAP_SHARED,
+            fd,
+            0,
+        );
+        close(fd);
+        if rx == raw_mmap::MAP_FAILED {
+            raw_mmap::munmap(rw, cap);
+            return None;
+        }
+        Some((rw as *mut u8, rx as *mut u8, cap))
+    }
+
+    pub unsafe fn release(rw_ptr: *mut u8, rx_ptr: *mut u8, cap: usize) {
+        if cap == SLAB_CAP {
+            if let Ok(mut guard) = POOL.lock() {
+                for slot in guard.iter_mut() {
+                    if slot.is_none() {
+                        *slot = Some(DualSlab {
+                            rw_ptr: rw_ptr as usize,
+                            rx_ptr: rx_ptr as usize,
+                            cap,
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        raw_mmap::munmap(rx_ptr as *mut std::ffi::c_void, cap);
+        raw_mmap::munmap(rw_ptr as *mut std::ffi::c_void, cap);
+    }
+}
+
+/// Dual-mapped strict-W^X lazy trace arena (`memfd_create` RW+RX with automatic fallback to
+/// `MonotonicLazyArena` on non-Linux / restricted seccomp hosts).
+#[cfg(all(target_arch = "x86_64", unix))]
+pub struct DualMappedLazyArena {
+    backing: LazyArenaBacking,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+enum LazyArenaBacking {
+    #[cfg(target_os = "linux")]
+    Dual {
+        rw_ptr: *mut u8,
+        rx_ptr: *mut u8,
+        used: usize,
+        code_bytes: usize,
+        cap: usize,
+    },
+    Monotonic(MonotonicLazyArena),
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Send for DualMappedLazyArena {}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl DualMappedLazyArena {
+    pub fn new_pooled(cap_bytes: usize) -> Result<Self, &'static str> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some((rw_ptr, rx_ptr, cap)) = unsafe { dual_code_pool::acquire(cap_bytes) } {
+                return Ok(Self {
+                    backing: LazyArenaBacking::Dual {
+                        rw_ptr,
+                        rx_ptr,
+                        used: 0,
+                        code_bytes: 0,
+                        cap,
+                    },
+                });
+            }
+        }
+        Ok(Self {
+            backing: LazyArenaBacking::Monotonic(MonotonicLazyArena::new_pooled(cap_bytes)?),
+        })
+    }
+
+    #[inline]
+    pub fn is_dual_mapped(&self) -> bool {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { .. } => true,
+            LazyArenaBacking::Monotonic(_) => false,
+        }
+    }
+
+    #[inline]
+    pub fn base_addr(&self) -> u64 {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { rx_ptr, .. } => *rx_ptr as u64,
+            LazyArenaBacking::Monotonic(m) => m.base_addr(),
+        }
+    }
+
+    #[inline]
+    pub fn code_bytes(&self) -> usize {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { code_bytes, .. } => *code_bytes,
+            LazyArenaBacking::Monotonic(m) => m.code_bytes(),
+        }
+    }
+
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { used, .. } => (*used + 4095) & !4095,
+            LazyArenaBacking::Monotonic(m) => m.sealed_end(),
+        }
+    }
+
+    /// Append `code`, apply `self_patches` `(local_rel_off, target_rx_addr)`, and (in `Dual`
+    /// mode) apply `incoming_patches` `(caller_arena_rel_off, local_target_off)` directly via
+    /// the RW alias with **0 `mprotect` syscalls**. Returns `(dst_rx_addr, wrapped)`.
+    pub fn append_and_patch(
+        &mut self,
+        code: &[u8],
+        self_patches: &[(usize, u64)],
+        incoming_patches: &[(usize, usize)],
+    ) -> Result<(u64, bool), &'static str> {
+        match &mut self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual {
+                rw_ptr,
+                rx_ptr,
+                used,
+                code_bytes,
+                cap,
+            } => {
+                let off = (*used + 15) & !15;
+                let len = code.len().max(1);
+                if off + len > *cap {
+                    return Ok((0, true));
+                }
+                unsafe {
+                    let dst_rw = rw_ptr.add(off);
+                    let rx_base = *rx_ptr as u64;
+                    let dst_rx = rx_base + (off as u64);
+                    if !code.is_empty() {
+                        std::ptr::copy_nonoverlapping(code.as_ptr(), dst_rw, code.len());
+                    }
+                    for &(rel_off, tgt_addr) in self_patches {
+                        debug_assert!(rel_off + 4 <= code.len());
+                        let next_ip = dst_rx + (rel_off as u64) + 4;
+                        let disp = ((tgt_addr as i64) - (next_ip as i64)) as i32;
+                        std::ptr::write_unaligned(
+                            dst_rw.add(rel_off) as *mut u32,
+                            (disp as u32).to_le(),
+                        );
+                    }
+                    for &(caller_rel_off, local_tgt_off) in incoming_patches {
+                        debug_assert!(caller_rel_off + 4 <= off);
+                        let tgt_rx = dst_rx + (local_tgt_off as u64);
+                        let caller_next_ip = rx_base + (caller_rel_off as u64) + 4;
+                        let disp = ((tgt_rx as i64) - (caller_next_ip as i64)) as i32;
+                        std::ptr::write_unaligned(
+                            rw_ptr.add(caller_rel_off) as *mut u32,
+                            (disp as u32).to_le(),
+                        );
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    *used = off + len;
+                    *code_bytes += code.len();
+                    Ok((dst_rx, false))
+                }
+            }
+            LazyArenaBacking::Monotonic(m) => m.seal_page_aligned(code, self_patches),
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<(), &'static str> {
+        match &mut self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual {
+                used, code_bytes, ..
+            } => {
+                *used = 0;
+                *code_bytes = 0;
+                Ok(())
+            }
+            LazyArenaBacking::Monotonic(m) => m.reset_to_rw(),
+        }
+    }
+
+    #[inline]
+    pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
+        let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
+        f(ctx_ptr, body_addr);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Drop for DualMappedLazyArena {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let LazyArenaBacking::Dual {
+            rw_ptr,
+            rx_ptr,
+            cap,
+            ..
+        } = self.backing
+        {
+            unsafe {
+                dual_code_pool::release(rw_ptr, rx_ptr, cap);
+            }
         }
     }
 }

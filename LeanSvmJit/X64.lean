@@ -311,24 +311,25 @@ def decodeMemDisp32 (rxB : UInt8) (bs : List UInt8) : Option (UInt8 × Reg × In
     let modVal := (m >>> 6) &&& 3
     let regF   := (m >>> 3) &&& 7
     let rmF    := m &&& 7
-    if modVal != 2 then none
-    else
-      match decodeReg rxB rmF with
-      | none => none
-      | some base =>
-        if rmF == 4 then
-          match rest with
-          | sib :: rest2 =>
-            if sib != 0x24 then none
-            else
-              match parseI32LE rest2 with
-              | some (disp, tail) => some (regF, base, disp, tail)
-              | none => none
+    match decodeReg rxB rmF with
+    | none => none
+    | some base =>
+      let parseDisp (r : List UInt8) : Option (Int32 × List UInt8) :=
+        if modVal == 2 then parseI32LE r
+        else if modVal == 0 && rmF != 5 then some (0, r)
+        else if modVal == 1 then
+          match r with
+          | d :: t => some (Int8.toInt32 (Int8.ofBitVec d.toBitVec), t)
           | _ => none
-        else
-          match parseI32LE rest with
-          | some (disp, tail) => some (regF, base, disp, tail)
-          | none => none
+        else none
+      if rmF == 4 then
+        match rest with
+        | sib :: rest2 =>
+          if sib != 0x24 then none
+          else (parseDisp rest2).map fun (disp, tail) => (regF, base, disp, tail)
+        | _ => none
+      else
+        (parseDisp rest).map fun (disp, tail) => (regF, base, disp, tail)
   | _ => none
 
 /-- Decode one canonical x86-64 instruction from a byte stream (inverse of `encodeInsn`). -/
@@ -365,6 +366,9 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
   | rx :: opc :: rest =>
     if (rx &&& 0xF0) != 0x40 then
       if rx == 0xE8 then (parseI32LE (opc :: rest)).map fun (rel, t) => (.callRel32 rel, t)
+      else if rx ≥ 0x70 && rx ≤ 0x7F then
+        (Cond.ofOpcode (0x80 ||| (rx &&& 0x0F))).map fun cc =>
+          (.jccRel32 cc (Int8.toInt32 (Int8.ofBitVec opc.toBitVec)), rest)
       else none
     else
       let rxW := (rx >>> 3) &&& 1
@@ -468,14 +472,14 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
         match rest with
         | m :: r2 =>
           if rxR != 0 then none
-          else if ((m >>> 6) &&& 3) == 2 then
+          else if ((m >>> 6) &&& 3) < 3 then
             if rxW != 1 then none
             else
               match decodeMemDisp32 rxB rest with
               | some (5, base, disp, t1) =>
                 (parseI32LE t1).map fun (imm, t2) => (.subMemImm64 base disp imm, t2)
               | _ => none
-          else if ((m >>> 6) &&& 3) == 3 then
+          else
             match decodeReg rxB (m &&& 7), parseI32LE r2 with
             | some dst, some (imm, t) =>
               match (m >>> 3) &&& 7, rxW == 1 with
@@ -493,7 +497,37 @@ def decodeInsn : List UInt8 → Option (Insn × List UInt8)
               | 7, false => some (.cmpImm32 dst imm, t)
               | _, _ => none
             | _, _ => none
-          else none
+        | _ => none
+      else if opc == 0x83 then
+        match rest with
+        | m :: r2 =>
+          if rxR != 0 then none
+          else if ((m >>> 6) &&& 3) < 3 then
+            if rxW != 1 then none
+            else
+              match decodeMemDisp32 rxB rest with
+              | some (5, base, disp, imm8 :: t2) =>
+                some (.subMemImm64 base disp (Int8.toInt32 (Int8.ofBitVec imm8.toBitVec)), t2)
+              | _ => none
+          else
+            match decodeReg rxB (m &&& 7), r2 with
+            | some dst, imm8 :: t =>
+              let imm := Int8.toInt32 (Int8.ofBitVec imm8.toBitVec)
+              match (m >>> 3) &&& 7, rxW == 1 with
+              | 0, true  => some (.addImm64 dst imm, t)
+              | 0, false => some (.addImm32 dst imm, t)
+              | 1, true  => some (.orImm64  dst imm, t)
+              | 1, false => some (.orImm32  dst imm, t)
+              | 4, true  => some (.andImm64 dst imm, t)
+              | 4, false => some (.andImm32 dst imm, t)
+              | 5, true  => some (.subImm64 dst imm, t)
+              | 5, false => some (.subImm32 dst imm, t)
+              | 6, true  => some (.xorImm64 dst imm, t)
+              | 6, false => some (.xorImm32 dst imm, t)
+              | 7, true  => some (.cmpImm64 dst imm, t)
+              | 7, false => some (.cmpImm32 dst imm, t)
+              | _, _ => none
+            | _, _ => none
         | _ => none
       else if opc == 0xF7 then
         match rest with

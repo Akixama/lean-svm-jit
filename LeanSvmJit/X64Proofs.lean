@@ -75,14 +75,15 @@ theorem decodeMemDisp32_encodeMemDisp32 (regF : UInt8) (hRegF : regF < 8)
   split
   · rename_i hEq
     simp only [List.cons_append, decodeMemDisp32, hm1, hm2, hm3, reg_hi1_lo3_roundtrip,
-      hEq, parseI32LE_le32i, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      hEq, parseI32LE_le32i, BEq.rfl, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      Option.map_some]
   · rename_i hNe
     have hNe' : (base.lo3 == 4) = false := by
       cases h : (base.lo3 == 4)
       · rfl
       · exact absurd h hNe
     simp only [List.cons_append, decodeMemDisp32, hm1, hm2, hm3, reg_hi1_lo3_roundtrip,
-      hNe', parseI32LE_le32i, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      hNe', parseI32LE_le32i, BEq.rfl, Bool.false_eq_true, ↓reduceIte, Option.map_some]
 
 private theorem encodeMemDisp32_cons (regF : UInt8) (base : Reg) (disp : Int32) :
     ∃ tail, encodeMemDisp32 regF base disp = modrm 2 regF base.lo3 :: tail := by

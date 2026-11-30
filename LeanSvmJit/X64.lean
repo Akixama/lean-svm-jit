@@ -666,6 +666,28 @@ def evalCond (f : Flags) : Cond → Bool
   | .le => f.zf || (f.sf != f.of)
   | .g  => !f.zf && (f.sf == f.of)
 
+/-- Compute x86-64 `ADD` flags on 64-bit operands `(a + b)`. -/
+def addFlags64 (a b : UInt64) : Flags :=
+  let r := a + b
+  let sa := (a &&& 0x8000000000000000) != 0
+  let sb := (b &&& 0x8000000000000000) != 0
+  let sr := (r &&& 0x8000000000000000) != 0
+  { zf := r == 0
+  , sf := sr
+  , cf := r < a
+  , of := (sa == sb) && (sr != sa) }
+
+/-- Compute x86-64 `ADD` flags on 32-bit operands `(a + b)`. -/
+def addFlags32 (a b : UInt32) : Flags :=
+  let r := a + b
+  let sa := (a &&& 0x80000000) != 0
+  let sb := (b &&& 0x80000000) != 0
+  let sr := (r &&& 0x80000000) != 0
+  { zf := r == 0
+  , sf := sr
+  , cf := r < a
+  , of := (sa == sb) && (sr != sa) }
+
 /-- Compute x86-64 `SUB`/`CMP` flags on 64-bit operands `(a - b)`. -/
 def subFlags64 (a b : UInt64) : Flags :=
   let r := a - b
@@ -745,14 +767,18 @@ def execInsn (st : MachineState) (ilen : UInt64) (i : Insn) : ExecResult :=
   | .movsx64_32 dst src =>
     let v := sext32 (Int32.ofUInt32 (st.regs src).toUInt32)
     adv (st.setReg dst v)
-  | .addRR64 dst src => adv (st.setReg dst (st.regs dst + st.regs src))
+  | .addRR64 dst src =>
+    let a := st.regs dst; let b := st.regs src
+    adv { st.setReg dst (a + b) with flags := addFlags64 a b }
   | .addRR32 dst src =>
-    let r := (st.regs dst).toUInt32 + (st.regs src).toUInt32
-    adv (st.setReg dst r.toUInt64)
-  | .addImm64 dst imm => adv (st.setReg dst (st.regs dst + sext32 imm))
+    let a := (st.regs dst).toUInt32; let b := (st.regs src).toUInt32
+    adv { st.setReg dst (a + b).toUInt64 with flags := addFlags32 a b }
+  | .addImm64 dst imm =>
+    let a := st.regs dst; let b := sext32 imm
+    adv { st.setReg dst (a + b) with flags := addFlags64 a b }
   | .addImm32 dst imm =>
-    let r := (st.regs dst).toUInt32 + imm.toUInt32
-    adv (st.setReg dst r.toUInt64)
+    let a := (st.regs dst).toUInt32; let b := imm.toUInt32
+    adv { st.setReg dst (a + b).toUInt64 with flags := addFlags32 a b }
   | .subRR64 dst src =>
     let a := st.regs dst; let b := st.regs src
     adv { st.setReg dst (a - b) with flags := subFlags64 a b }

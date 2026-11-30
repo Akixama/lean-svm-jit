@@ -6372,6 +6372,54 @@ impl SbpfCompiledProgram {
     }
 }
 
+/// Emit standalone bytes of all 9 Direct Mapping helpers (`LBL_MEM_{LD,ST}_{1,2,4,8}` and
+/// `LBL_LOOP_RESOLVE_REGION`) with `LBL_MEM_MISS_HELPER` anchored at offset 0, for bit-for-bit
+/// Lean 4 ↔ Rust machine-code conformance testing (`tests/conformance_and_safety.rs`).
+#[doc(hidden)]
+pub fn debug_emit_direct_map_helpers() -> Vec<(&'static str, Vec<u8>)> {
+    let resolve = |mut e: FastEmitter| -> Vec<u8> {
+        let hot_ptr = e.hot.as_mut_ptr();
+        for &(patch_off, lbl) in &e.fixups_hot {
+            let tgt = if (lbl as usize) < NUM_GLOBAL_LBLS {
+                e.global_offs[lbl as usize]
+            } else if lbl >= LBL_LOCAL_BASE {
+                e.local_offs[(lbl - LBL_LOCAL_BASE) as usize]
+            } else {
+                0
+            };
+            let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    hot_ptr.add(patch_off as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
+        }
+        e.hot
+    };
+
+    let mut out = Vec::with_capacity(9);
+    for &(name, w, is_store) in &[
+        ("mem_ld_1", MemWidth::B1, false),
+        ("mem_ld_2", MemWidth::B2, false),
+        ("mem_ld_4", MemWidth::B4, false),
+        ("mem_ld_8", MemWidth::B8, false),
+        ("mem_st_1", MemWidth::B1, true),
+        ("mem_st_2", MemWidth::B2, true),
+        ("mem_st_4", MemWidth::B4, true),
+        ("mem_st_8", MemWidth::B8, true),
+    ] {
+        let mut e = FastEmitter::new_compact(0, true, false);
+        e.define_hot(LBL_MEM_MISS_HELPER);
+        emit_mem_resolve_helper_hot(&mut e, w, is_store);
+        out.push((name, resolve(e)));
+    }
+    let mut e = FastEmitter::new_compact(0, true, false);
+    emit_loop_resolve_region_helper_hot(&mut e);
+    out.push(("loop_resolve_region", resolve(e)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

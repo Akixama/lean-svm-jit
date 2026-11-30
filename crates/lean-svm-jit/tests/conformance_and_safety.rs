@@ -13,6 +13,13 @@ use lean_svm_jit::jit::{
     CTX_REGIONS_OFF, CTX_REGS_OFF, CTX_STACK_BIAS_OFF, CTX_SYSCALL_OFF, CTX_TRAMPOLINE_OFF,
 };
 use lean_svm_jit::sbpf::{parse_elf, verify_program, Version};
+use lean_svm_jit::sbpf_jit::{
+    debug_emit_direct_map_helpers, SbpfJitContext, TlbEntry, CTX_CB_KIND_OFF, CTX_COMPILE_CB_OFF,
+    CTX_COMPILE_DATA_OFF, CTX_FIXED_REGIONS_OFF, CTX_FRAMES_PTR_OFF, CTX_HOST_RSP_OFF,
+    CTX_SLOW_MEM_ADDR_OFF, CTX_SLOW_MEM_CALLS_OFF, CTX_SLOW_MEM_TAIL_OFF, CTX_SLOW_MEM_VAL_OFF,
+    CTX_SMALL_TLB_OFF, CTX_STACK_BIAS_OFF as SBPF_CTX_STACK_BIAS_OFF, CTX_TLB_OFF,
+    CTX_USER_DATA_OFF,
+};
 use lean_svm_jit::x64::{self, Cond, Insn, Reg};
 
 #[test]
@@ -245,5 +252,83 @@ fn lean_rust_bit_exact_x64_conformance() {
             checked += 1;
         }
         assert!(checked >= 8, "expected all 8 percolator-lean .so programs");
+    }
+}
+
+/// Verify every `SbpfJitContext` & `TlbEntry` field offset matches `LeanSvmJit/DirectMapJit.lean`.
+#[test]
+fn sbpf_jit_context_abi_offsets_match_lean() {
+    assert_eq!(offset_of!(SbpfJitContext, cu_remaining) as i32, CTX_CU_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, exit_code) as i32, CTX_EXIT_CODE_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, call_depth) as i32, CTX_CALL_DEPTH_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, next_pc) as i32, CTX_NEXT_PC_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, syscall_or_op) as i32, CTX_SYSCALL_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, trampoline_ptr) as i32, CTX_TRAMPOLINE_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, callx_table) as i32, CTX_CALLX_TBL_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, num_slots) as i32, CTX_NUM_SLOTS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, regs) as i32, CTX_REGS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, regions) as i32, CTX_REGIONS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, frames) as i32, CTX_FRAMES_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, user_data) as i32, CTX_USER_DATA_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, slow_mem_addr) as i32, CTX_SLOW_MEM_ADDR_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, slow_mem_val) as i32, CTX_SLOW_MEM_VAL_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, cb_kind) as i32, CTX_CB_KIND_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, slow_mem_tail) as i32, CTX_SLOW_MEM_TAIL_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, frames_ptr) as i32, CTX_FRAMES_PTR_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, tlb) as i32, CTX_TLB_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, small_tlb) as i32, CTX_SMALL_TLB_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, slow_mem_calls) as i32, CTX_SLOW_MEM_CALLS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, fixed_regions) as i32, CTX_FIXED_REGIONS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, stack_bias) as i32, SBPF_CTX_STACK_BIAS_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, host_rsp) as i32, CTX_HOST_RSP_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, compile_cb) as i32, CTX_COMPILE_CB_OFF);
+    assert_eq!(offset_of!(SbpfJitContext, compile_data) as i32, CTX_COMPILE_DATA_OFF);
+
+    // 32-byte TlbEntry stride & exact field offsets used by DirectMapJit.lean + DirectMapProofs.lean
+    assert_eq!(std::mem::size_of::<TlbEntry>(), 32);
+    assert_eq!(offset_of!(TlbEntry, vaddr), 0);
+    assert_eq!(offset_of!(TlbEntry, read_len), 8);
+    assert_eq!(offset_of!(TlbEntry, write_len), 16);
+    assert_eq!(offset_of!(TlbEntry, host_ptr), 24);
+}
+
+/// Bit-for-bit Lean 4 ↔ Rust x86-64 machine-code conformance test for all 9 Direct Mapping helpers
+/// (`LBL_MEM_{LD,ST}_{1,2,4,8}` and `LBL_LOOP_RESOLVE_REGION`) proven in `DirectMapProofs.lean`.
+#[test]
+fn lean_rust_direct_map_helpers_bit_exact() {
+    let lean_bin = Path::new("../../.lake/build/bin/lean-svm-jit-conformance");
+    if !lean_bin.exists() {
+        eprintln!("Skipping Lean CLI Direct Mapping conformance (binary not built at {lean_bin:?})");
+        return;
+    }
+
+    let out = Command::new(lean_bin)
+        .arg("--direct-map-helpers")
+        .output()
+        .expect("run lean-svm-jit-conformance --direct-map-helpers");
+    assert!(out.status.success(), "Lean CLI failed: {:?}", out);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+
+    let rust_helpers = debug_emit_direct_map_helpers();
+    assert_eq!(rust_helpers.len(), 9);
+    for (name, rust_bytes) in &rust_helpers {
+        let prefix = format!("{name}=");
+        let lean_hex = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing Lean helper output for {name}"));
+        let rust_hex = hex_encode(rust_bytes);
+        assert_eq!(
+            rust_hex, lean_hex,
+            "Lean↔Rust Direct Mapping helper `{name}` x86-64 bytes diverged!"
+        );
+
+        // Also validate every single emitted byte decodes cleanly with zero `#UD`!
+        let mut off = 0usize;
+        while off < rust_bytes.len() {
+            let (_insn, n) = x64::decode_insn(&rust_bytes[off..])
+                .unwrap_or_else(|| panic!("x64::decode_insn failed in {name} at offset {off}"));
+            off += n;
+        }
     }
 }

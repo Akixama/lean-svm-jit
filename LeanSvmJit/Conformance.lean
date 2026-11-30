@@ -9,11 +9,13 @@ import LeanSvmJit.Sbpf
 import LeanSvmJit.SbpfSem
 import LeanSvmJit.X64
 import LeanSvmJit.Jit
+import LeanSvmJit.DirectMapJit
 
 namespace LeanSvmJit.Conformance
 
 open LeanSvmJit.Sbpf
 open LeanSvmJit.Jit
+open LeanSvmJit.DirectMapJit
 
 def hexDigit (n : UInt8) : Char :=
   if n < 10 then Char.ofNat (48 + n.toNat)
@@ -100,6 +102,23 @@ def runRawHex (verStr : String) (hexText : String) : IO UInt32 := do
       IO.println s!"otf_hex={bytesToHex otf.bytes}"
       return 0
 
+def dumpDirectMapHelpers : IO UInt32 := do
+  let cases : List (String × List X64.Insn) := [
+    ("mem_ld_1", emitMemResolveHelper .b1 false 0),
+    ("mem_ld_2", emitMemResolveHelper .b2 false 0),
+    ("mem_ld_4", emitMemResolveHelper .b4 false 0),
+    ("mem_ld_8", emitMemResolveHelper .b8 false 0),
+    ("mem_st_1", emitMemResolveHelper .b1 true 0),
+    ("mem_st_2", emitMemResolveHelper .b2 true 0),
+    ("mem_st_4", emitMemResolveHelper .b4 true 0),
+    ("mem_st_8", emitMemResolveHelper .b8 true 0),
+    ("loop_resolve_region", emitLoopResolveRegionHelper)
+  ]
+  for (name, insns) in cases do
+    let bs := ByteArray.mk (X64.encodeInsns insns).toArray
+    IO.println s!"{name}={bytesToHex bs}"
+  return 0
+
 end LeanSvmJit.Conformance
 
 def main (args : List String) : IO UInt32 :=
@@ -107,6 +126,7 @@ def main (args : List String) : IO UInt32 :=
   | ["--elf", path] => LeanSvmJit.Conformance.dumpElfFile path false
   | ["--elf-hex", path] => LeanSvmJit.Conformance.dumpElfFile path true
   | ["--raw", ver, hex] => LeanSvmJit.Conformance.runRawHex ver hex
+  | ["--direct-map-helpers"] => LeanSvmJit.Conformance.dumpDirectMapHelpers
   | _ => do
-    IO.println "Usage: lean-svm-jit-conformance [--elf <path.so> | --elf-hex <path.so> | --raw <v0|v1|v2|v3> <hex>]"
+    IO.println "Usage: lean-svm-jit-conformance [--elf <path.so> | --elf-hex <path.so> | --raw <v0|v1|v2|v3> <hex> | --direct-map-helpers]"
     return 0

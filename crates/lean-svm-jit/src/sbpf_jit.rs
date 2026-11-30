@@ -49,6 +49,8 @@ pub const CTX_SLOW_MEM_CALLS_OFF: i32 = 7480;
 pub const CTX_FIXED_REGIONS_OFF: i32 = 7488;
 pub const CTX_STACK_BIAS_OFF: i32 = 7616;
 pub const CTX_HOST_RSP_OFF: i32 = 7624;
+pub const CTX_COMPILE_CB_OFF: i32 = 7632;
+pub const CTX_COMPILE_DATA_OFF: i32 = 7640;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -161,6 +163,10 @@ pub struct SbpfJitContext {
     pub stack_bias: u64,                  // offset 7616
     /// Saved host `rsp` from JIT prologue so `LBL_EPILOGUE` unwinds arbitrary native `CALL` depth in 1 insn.
     pub host_rsp: u64,                    // offset 7624
+    /// Optional in-JIT lazy compilation callback `extern "C" fn(ctx_ptr: u64, target_pc: u64) -> u64`.
+    pub compile_cb: u64,                  // offset 7632
+    /// Opaque stack-local pointer for `compile_cb`.
+    pub compile_data: u64,                // offset 7640
 }
 
 impl Default for SbpfJitContext {
@@ -189,6 +195,8 @@ impl Default for SbpfJitContext {
             fixed_regions: [TlbEntry::default(); 4],
             stack_bias: 0,
             host_rsp: 0,
+            compile_cb: 0,
+            compile_data: 0,
         }
     }
 }
@@ -264,6 +272,10 @@ const LBL_LOCAL_BASE: u32 = 0x4000_0000;
 const OFF_UNSET: u32 = u32::MAX;
 const MAX_BUF_BYTES: usize = 0x7FFF_0000;
 const MAX_SCRATCH_CAP: usize = 16 * 1024 * 1024;
+#[cfg(all(target_arch = "x86_64", unix))]
+const PENDING_TAG: u32 = 0x8000_0000;
+#[cfg(all(target_arch = "x86_64", unix))]
+const PENDING_MASK: u32 = 0x7FFF_FFFF;
 
 /// 256-byte lookup table: 1 iff opcode can affect basic-block boundaries
 /// (`cls == 5`, `cls == 6`, `0x18` LDDW, `0xd4`/`0xdc` Endian).
@@ -279,6 +291,36 @@ const CONTROL_OP_LUT: [u8; 256] = {
     }
     t
 };
+
+/// 256-byte LUT for local stack-base CSE (`rax_is_stack_host`):
+/// 0 = clobbers Rax, 1 = preserves Rax iff `dst != 10`, 2 = mem op (manages flag directly).
+const fn build_rax_preserve_lut(move_mem: bool) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let pure_alu: [usize; 37] = [
+        0x18, 0xbf, 0x0f, 0x1f, 0x4f, 0x5f, 0x6f, 0x7f, 0xaf, 0xcf,
+        0xb7, 0x07, 0x47, 0x57, 0x67, 0x77, 0xa7, 0xc7,
+        0xb4, 0x04, 0x44, 0x54, 0x64, 0x74, 0xa4, 0xc4,
+        0xbc, 0x0c, 0x1c, 0x4c, 0x5c, 0x6c, 0x7c, 0xac, 0xcc,
+        0x84, 0x87,
+    ];
+    let mut i = 0usize;
+    while i < pure_alu.len() {
+        t[pure_alu[i]] = 1;
+        i += 1;
+    }
+    let mem_v0: [usize; 12] = [0x71, 0x69, 0x61, 0x79, 0x73, 0x6b, 0x63, 0x7b, 0x72, 0x6a, 0x62, 0x7a];
+    let mem_v2: [usize; 12] = [0x2c, 0x3c, 0x8c, 0x9c, 0x2f, 0x3f, 0x8f, 0x9f, 0x27, 0x37, 0x87, 0x97];
+    let mem = if move_mem { mem_v2 } else { mem_v0 };
+    let mut j = 0usize;
+    while j < mem.len() {
+        t[mem[j]] = 2;
+        j += 1;
+    }
+    t
+}
+
+const RAX_PRESERVE_V0_LUT: [u8; 256] = build_rax_preserve_lut(false);
+const RAX_PRESERVE_V2_LUT: [u8; 256] = build_rax_preserve_lut(true);
 
 #[inline(always)]
 const fn mem_resolve_lbl(w: MemWidth, is_store: bool) -> u32 {
@@ -348,76 +390,103 @@ thread_local! {
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
-static PC_OFFSETS_POOL: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
+static LAZY_ARENA_POOL: Mutex<Vec<LazySbpfArena>> = Mutex::new(Vec::new());
 
 #[cfg(all(target_arch = "x86_64", unix))]
-fn acquire_zeroed_pc_offsets(num_slots: usize) -> Vec<u32> {
-    if let Ok(mut pool) = PC_OFFSETS_POOL.lock() {
-        // Prefer the smallest already-zeroed buffer with len >= num_slots (0 alloc, 0 zeroing!).
+fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfCompileError> {
+    if let Ok(mut pool) = LAZY_ARENA_POOL.lock() {
         let mut best_ge: Option<(usize, usize)> = None;
         let mut best_lt: Option<(usize, usize)> = None;
-        for (i, v) in pool.iter().enumerate() {
-            if v.len() >= num_slots {
-                if match best_ge { None => true, Some((_, blen)) => v.len() < blen } {
-                    best_ge = Some((i, v.len()));
+        for (i, a) in pool.iter().enumerate() {
+            let len = a.pc_offsets.len();
+            if len >= num_slots {
+                if match best_ge { None => true, Some((_, blen)) => len < blen } {
+                    best_ge = Some((i, len));
                 }
-            } else if match best_lt { None => true, Some((_, blen)) => v.len() > blen } {
-                best_lt = Some((i, v.len()));
+            } else if match best_lt { None => true, Some((_, blen)) => len > blen } {
+                best_lt = Some((i, len));
             }
         }
         if let Some((idx, _)) = best_ge {
-            return pool.swap_remove(idx);
+            let mut a = pool.swap_remove(idx);
+            a.num_slots = num_slots;
+            a.batch_count = 0;
+            return Ok(a);
         }
         if let Some((idx, _)) = best_lt {
-            let mut v = pool.swap_remove(idx);
-            v.resize(num_slots, 0);
-            return v;
+            let mut a = pool.swap_remove(idx);
+            a.pc_offsets.resize(num_slots, 0);
+            a.num_slots = num_slots;
+            a.batch_count = 0;
+            return Ok(a);
         }
     }
-    vec![0u32; num_slots]
+    let arena = x64::DualMappedLazyArena::new_pooled(LazySbpfArena::ARENA_CAP_BYTES)
+        .map_err(SbpfCompileError::AllocationFailed)?;
+    Ok(LazySbpfArena {
+        arena,
+        trampoline_addr: 0,
+        helper_addrs: [0u64; NUM_GLOBAL_LBLS],
+        num_slots,
+        pc_offsets: vec![0u32; num_slots],
+        dirty_pcs: Vec::with_capacity(512),
+        block_entries: Vec::with_capacity(512),
+        pending_nodes: Vec::with_capacity(1024),
+        batch_count: 0,
+    })
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
-fn release_zeroed_pc_offsets(v: Vec<u32>) {
+fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     const MAX_POOL_ENTRIES: usize = 8;
     const MAX_POOLED_SLOTS: usize = 4 * 1024 * 1024;
-    if v.is_empty() || v.capacity() > MAX_POOLED_SLOTS {
+    for &pc in &a.dirty_pcs {
+        a.pc_offsets[pc] = 0;
+    }
+    a.dirty_pcs.clear();
+    a.block_entries.clear();
+    a.pending_nodes.clear();
+    a.batch_count = 0;
+    if a.pc_offsets.capacity() > MAX_POOLED_SLOTS || a.arena.reset().is_err() {
         return;
     }
-    if let Ok(mut pool) = PC_OFFSETS_POOL.lock() {
+    if let Ok(mut pool) = LAZY_ARENA_POOL.lock() {
         if pool.len() < MAX_POOL_ENTRIES {
-            pool.push(v);
+            pool.push(a);
         }
     }
 }
 
-/// Thread-local reusable scratch buffers for monotonic lazy batch compilation
-/// (zero heap allocations and zero `HashSet` hashing per lazy miss).
+/// Thread-local reusable scratch state for zero-allocation, zero-move lazy trace compilation.
 #[cfg(all(target_arch = "x86_64", unix))]
-#[derive(Default)]
 struct LazyScratch {
     queue: std::collections::VecDeque<(usize, u8, bool)>,
     seen_gen: Vec<u32>,
     cur_gen: u32,
-    leaders: Vec<usize>,
     block_hot_offs: Vec<u32>,
     self_patches: Vec<(usize, u64)>,
-    hot: Vec<u8>,
-    cold: Vec<u8>,
-    fixups_hot: Vec<(u32, u32)>,
-    fixups_hot_to_cold: Vec<(u32, u32)>,
-    fixups_cold: Vec<(u32, u32)>,
-    block_entries: Vec<(u32, u32, u32)>,
-    local_offs: Vec<u32>,
-    internal_edges: Vec<(u32, usize)>,
-    direct_edges: Vec<(u32, usize)>,
-    pending_edges: Vec<(u32, usize)>,
     incoming_patches: Vec<(usize, usize)>,
+    emitter: FastEmitter,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl LazyScratch {
+    fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::with_capacity(64),
+            seen_gen: Vec::new(),
+            cur_gen: 0,
+            block_hot_offs: Vec::with_capacity(64),
+            self_patches: Vec::with_capacity(256),
+            incoming_patches: Vec::with_capacity(64),
+            emitter: FastEmitter::new_lazy_reusable(),
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
 thread_local! {
-    static LAZY_SCRATCH: RefCell<LazyScratch> = RefCell::new(LazyScratch::default());
+    static LAZY_SCRATCH: RefCell<LazyScratch> = RefCell::new(LazyScratch::new());
 }
 
 /// Single-buffer raw-pointer streaming x86-64 emitter.
@@ -522,64 +591,66 @@ impl FastEmitter {
     }
 
     #[cfg(all(target_arch = "x86_64", unix))]
-    fn new_lazy_batch_from_scratch(
+    fn new_lazy_reusable() -> Self {
+        let mut global_offs = [OFF_UNSET; NUM_GLOBAL_LBLS];
+        global_offs[LBL_CODE_BASE as usize] = 0;
+        Self {
+            hot: Vec::with_capacity(32 * 1024),
+            cold: Vec::with_capacity(2048),
+            fixups_hot: Vec::with_capacity(256),
+            fixups_hot_to_cold: Vec::with_capacity(128),
+            fixups_cold: Vec::with_capacity(128),
+            global_offs,
+            pc_offsets: Vec::new(),
+            block_entries: Vec::with_capacity(128),
+            local_offs: Vec::with_capacity(32),
+            lazy_batch_mode: true,
+            lazy_dual_patch: true,
+            lazy_batch_leaders: Vec::with_capacity(128),
+            lazy_batch_internal_edges: Vec::with_capacity(128),
+            lazy_batch_direct_edges: Vec::with_capacity(128),
+            lazy_batch_pending_edges: Vec::with_capacity(128),
+            lazy_existing_pc_offsets: std::ptr::null(),
+            eager: false,
+            use_stack_fast: true,
+            rax_is_stack_host: false,
+            num_slots: 0,
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    #[inline]
+    fn reset_lazy_batch(
+        &mut self,
         num_slots: usize,
         existing_pc_offsets: *const u32,
         est_insns: usize,
         include_preamble: bool,
         dual_patch: bool,
-        use_stack_fast: bool,
-        scratch: &mut LazyScratch,
-    ) -> Self {
-        let mut global_offs = [OFF_UNSET; NUM_GLOBAL_LBLS];
-        global_offs[LBL_CODE_BASE as usize] = 0;
-        let mut hot = std::mem::take(&mut scratch.hot);
-        hot.clear();
+    ) {
+        self.hot.clear();
         let target_hot = (est_insns * 16 + if include_preamble { 4096 } else { 256 }).min(131_072);
-        if hot.capacity() < target_hot {
-            hot.reserve(target_hot - hot.capacity());
+        if self.hot.capacity() < target_hot {
+            self.hot.reserve(target_hot - self.hot.capacity());
         }
-        let mut cold = std::mem::take(&mut scratch.cold);
-        cold.clear();
-        let mut fixups_hot = std::mem::take(&mut scratch.fixups_hot);
-        fixups_hot.clear();
-        let mut fixups_hot_to_cold = std::mem::take(&mut scratch.fixups_hot_to_cold);
-        fixups_hot_to_cold.clear();
-        let mut fixups_cold = std::mem::take(&mut scratch.fixups_cold);
-        fixups_cold.clear();
-        let mut block_entries = std::mem::take(&mut scratch.block_entries);
-        block_entries.clear();
-        let mut local_offs = std::mem::take(&mut scratch.local_offs);
-        local_offs.clear();
-        let leaders = std::mem::take(&mut scratch.leaders);
-        let mut internal_edges = std::mem::take(&mut scratch.internal_edges);
-        internal_edges.clear();
-        let mut direct_edges = std::mem::take(&mut scratch.direct_edges);
-        direct_edges.clear();
-        let mut pending_edges = std::mem::take(&mut scratch.pending_edges);
-        pending_edges.clear();
-        Self {
-            hot,
-            cold,
-            fixups_hot,
-            fixups_hot_to_cold,
-            fixups_cold,
-            global_offs,
-            pc_offsets: Vec::new(),
-            block_entries,
-            local_offs,
-            lazy_batch_mode: true,
-            lazy_dual_patch: dual_patch,
-            lazy_batch_leaders: leaders,
-            lazy_batch_internal_edges: internal_edges,
-            lazy_batch_direct_edges: direct_edges,
-            lazy_batch_pending_edges: pending_edges,
-            lazy_existing_pc_offsets: existing_pc_offsets,
-            eager: false,
-            use_stack_fast,
-            rax_is_stack_host: false,
-            num_slots,
-        }
+        self.cold.clear();
+        self.fixups_hot.clear();
+        self.fixups_hot_to_cold.clear();
+        self.fixups_cold.clear();
+        self.global_offs = [OFF_UNSET; NUM_GLOBAL_LBLS];
+        self.global_offs[LBL_CODE_BASE as usize] = 0;
+        self.block_entries.clear();
+        self.local_offs.clear();
+        self.lazy_batch_internal_edges.clear();
+        self.lazy_batch_direct_edges.clear();
+        self.lazy_batch_pending_edges.clear();
+        self.lazy_batch_mode = true;
+        self.lazy_dual_patch = dual_patch;
+        self.lazy_existing_pc_offsets = existing_pc_offsets;
+        self.eager = false;
+        self.use_stack_fast = true;
+        self.rax_is_stack_host = false;
+        self.num_slots = num_slots;
     }
 
     /// Ensure at least `extra` bytes of spare capacity in `self.hot` (1 branch per sBPF insn).
@@ -1529,10 +1600,15 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         }
     }
 
-    // Dynamic PC dispatch helper (expects Rax = in-bounds target_pc). Jumps directly to
-    // `code_base + pc_offsets[target_pc]` if already compiled, else exits `Continue(target_pc)`.
+    // Dynamic PC dispatch helper (expects Rax = in-bounds target_pc).
+    // 1. If `(pc_offsets[target_pc] as i32) > 0`: jumps directly to `code_base + off` (~3 L1 cycles).
+    // 2. Else if `ctx.compile_cb != 0`: invokes direct in-JIT lazy compiler (`Runtime_CompileLazy`)
+    //    preserving the hardware CALL/RET stack and saving only the 6 caller-saved guest regs, then
+    //    jumps straight into the newly compiled trace (ZERO epilogue/trampoline round-trip!).
+    // 3. Else (or on >4 MiB arena wrap): falls back to `Continue(target_pc)` via `LBL_EPILOGUE`.
     {
         let miss = e.fresh_local();
+        let fallback_continue = e.fresh_local();
         e.define_hot(LBL_DISPATCH_PC);
         if direct_dispatch {
             e.emit_hot_all(&[
@@ -1547,15 +1623,53 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Load32(Reg::Rdx, Reg::Rcx, 0),
                 X64Insn::TestRR32(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::E, miss);
+            // `0` = uncompiled, bit-31 set (`< 0` signed) = uncompiled with intrusive pending list!
+            e.jcc_hot(Cond::Le, miss);
             e.lea_code_base_hot(Reg::Rcx);
             e.emit_hot_all(&[X64Insn::AddRR64(Reg::Rcx, Reg::Rdx), X64Insn::JmpReg(Reg::Rcx)]);
         }
         e.define_hot(miss);
-        e.emit_hot_all(&[
-            X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
-            X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
-        ]);
+        e.emit_hot(X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF));
+        if direct_dispatch {
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_COMPILE_CB_OFF),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, fallback_continue);
+            // Save only System V caller-saved guest regs (`r0..r5`); `r6..r10` + `r15` are callee-saved!
+            e.emit_hot_all(&[
+                X64Insn::PushReg(Reg::R8),
+                X64Insn::PushReg(Reg::Rdi),
+                X64Insn::PushReg(Reg::Rsi),
+                X64Insn::PushReg(Reg::R9),
+                X64Insn::PushReg(Reg::R10),
+                X64Insn::PushReg(Reg::R11),
+                X64Insn::MovRR64(Reg::Rdx, Reg::Rsp),
+                X64Insn::AndImm64(Reg::Rsp, -16),
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rdi, Reg::R15),
+                X64Insn::MovRR64(Reg::Rsi, Reg::Rax),
+                X64Insn::CallReg(Reg::Rcx),
+                X64Insn::PopReg(Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rsp, Reg::Rdx),
+                X64Insn::PopReg(Reg::R11),
+                X64Insn::PopReg(Reg::R10),
+                X64Insn::PopReg(Reg::R9),
+                X64Insn::PopReg(Reg::Rsi),
+                X64Insn::PopReg(Reg::Rdi),
+                X64Insn::PopReg(Reg::R8),
+                X64Insn::TestRR64(Reg::Rax, Reg::Rax),
+            ]);
+            e.jcc_hot(Cond::E, fallback_continue);
+            e.emit_hot(X64Insn::JmpReg(Reg::Rax));
+        }
+        e.define_hot(fallback_continue);
+        e.emit_hot(X64Insn::StoreMemImm32(
+            Reg::R15,
+            CTX_EXIT_CODE_OFF,
+            EXIT_CODE_CONTINUE,
+        ));
         e.jmp_hot(LBL_EPILOGUE);
     }
 
@@ -1854,7 +1968,7 @@ fn emit_transfer(e: &mut FastEmitter, target_pc: isize, fallthrough_pc: Option<u
                 return;
             }
             if !e.lazy_existing_pc_offsets.is_null()
-                && unsafe { *e.lazy_existing_pc_offsets.add(t) } != 0
+                && unsafe { (*e.lazy_existing_pc_offsets.add(t) as i32) > 0 }
             {
                 e.reserve_hot(8);
                 let patch_off = (e.hot.len() + 1) as u32;
@@ -1911,7 +2025,7 @@ fn emit_native_call(
             unsafe { e.put1_u32(0xE8, 0); }
             e.lazy_batch_internal_edges.push((patch_off, target_pc));
         } else if !e.lazy_existing_pc_offsets.is_null()
-            && unsafe { *e.lazy_existing_pc_offsets.add(target_pc) } != 0
+            && unsafe { (*e.lazy_existing_pc_offsets.add(target_pc) as i32) > 0 }
         {
             e.reserve_hot(8);
             let patch_off = (e.hot.len() + 1) as u32;
@@ -1958,7 +2072,7 @@ fn emit_jcc(
                 unsafe { e.put2_u32(0x0F, xcc.opcode(), 0); }
                 e.lazy_batch_internal_edges.push((patch_off, t));
             } else if !e.lazy_existing_pc_offsets.is_null()
-                && unsafe { *e.lazy_existing_pc_offsets.add(t) } != 0
+                && unsafe { (*e.lazy_existing_pc_offsets.add(t) as i32) > 0 }
             {
                 e.reserve_hot(8);
                 let patch_off = (e.hot.len() + 2) as u32;
@@ -2022,22 +2136,14 @@ fn emit_sbpf_insn(
     e.reserve_hot(64);
     let need_sext = !ver.explicit_sign_ext();
 
-    // Maintain local basic-block stack-base CSE (`rax_is_stack_host`): only mem ops (which manage
-    // the flag themselves) and pure non-Rax/non-r10 ALU ops preserve `Rax = stack_bias + r10`.
-    let is_mem_op = if ver.move_mem_classes() {
-        matches!(opc, 0x2c | 0x3c | 0x8c | 0x9c | 0x2f | 0x3f | 0x8f | 0x9f | 0x27 | 0x37 | 0x87 | 0x97)
+    // 1-load LUT maintenance of local basic-block stack-base CSE (`rax_is_stack_host`):
+    // 0 = clobbers Rax, 1 = pure ALU (preserves iff dst != 10), 2 = mem op (managed in emit_*).
+    let rax_kind = if ver.move_mem_classes() {
+        RAX_PRESERVE_V2_LUT[opc as usize]
     } else {
-        matches!(opc, 0x71 | 0x69 | 0x61 | 0x79 | 0x73 | 0x6b | 0x63 | 0x7b | 0x72 | 0x6a | 0x62 | 0x7a)
+        RAX_PRESERVE_V0_LUT[opc as usize]
     };
-    let is_pure_alu = dst != 10
-        && matches!(
-            opc,
-            0x18 | 0xbf | 0x0f | 0x1f | 0x4f | 0x5f | 0x6f | 0x7f | 0xaf | 0xcf
-                | 0xb7 | 0x07 | 0x47 | 0x57 | 0x67 | 0x77 | 0xa7 | 0xc7
-                | 0xb4 | 0x04 | 0x44 | 0x54 | 0x64 | 0x74 | 0xa4 | 0xc4
-                | 0xbc | 0x0c | 0x1c | 0x4c | 0x5c | 0x6c | 0x7c | 0xac | 0xcc
-        );
-    if !is_mem_op && !is_pure_alu {
+    if rax_kind == 0 || (rax_kind == 1 && dst == 10) {
         e.rax_is_stack_host = false;
     }
 
@@ -2908,6 +3014,8 @@ impl AssembledUnit {
     ) -> Result<(), x64::HardwareTrap> {
         ctx.trampoline_ptr = trampoline as usize as u64;
         ctx.num_slots = self.num_slots as u64;
+        ctx.compile_cb = 0;
+        ctx.compile_data = 0;
         ctx.callx_table = if pass_callx && !self.pc_offsets.is_empty() {
             self.pc_offsets.as_ptr() as u64
         } else {
@@ -2925,54 +3033,100 @@ impl AssembledUnit {
     }
 }
 
+/// Ball-Larus (PLDI '93) static cold-block heuristic: returns `true` iff the short straight-line
+/// block at `start_pc` (at most 8 insns, following at most 1 unconditional `Ja`) unconditionally
+/// terminates in `sol_panic` or `abort`.
+#[cfg(all(target_arch = "x86_64", unix))]
+#[inline]
+fn is_cold_panic_block(
+    text: &[u8],
+    n: usize,
+    start_pc: usize,
+    disable_lddw: bool,
+    static_syscalls: bool,
+    lookup_syscall: &dyn Fn(u32) -> bool,
+    abort_hash: u32,
+    panic_hash: u32,
+) -> bool {
+    let mut cur = start_pc;
+    let mut steps = 0usize;
+    let mut hops = 0usize;
+    while cur < n && steps < 8 {
+        let off = cur * 8;
+        let opc = text[off];
+        if CONTROL_OP_LUT[opc as usize] == 0 {
+            cur += 1;
+            steps += 1;
+            continue;
+        }
+        if opc == 0x18 {
+            cur += if disable_lddw { 1 } else { 2 };
+            steps += 1;
+            continue;
+        }
+        if opc == 0x05 && hops == 0 {
+            let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
+            let tgt = (cur as isize) + 1 + (o16 as isize);
+            if tgt >= 0 && (tgt as usize) < n {
+                cur = tgt as usize;
+                hops += 1;
+                steps += 1;
+                continue;
+            }
+            return false;
+        }
+        if opc == 0x85 {
+            let src = text[off + 1] >> 4;
+            let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+            if (!static_syscalls || src == 0)
+                && (imm_u == abort_hash || imm_u == panic_hash)
+                && lookup_syscall(imm_u)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
 /// Dual-mapped strict-W^X demand-driven trace/superblock lazy arena for `SbpfCompiledProgram` on `x86_64`.
 ///
-/// Implements classic JIT literature techniques:
+/// Zero-allocation literature architecture:
 /// - **Dual-mapped W^X (`memfd_create` RW + RX aliases)**: 0 `mprotect` syscalls, 0 TLB shootdowns,
-///   16-byte tight packing, and 2 ns direct caller `jmp`/`jcc`/`call` `rel32` backpatching
-///   (Deutsch & Schiffman POPL '84 / Hölzle & Ungar OOPSLA '94 / V8 / SpiderMonkey).
-/// - **Demand-driven superblock/trace compilation** (Dynamo PLDI '00 / Gal et al. PLDI '09 /
-///   Pettis & Hansen PLDI '90): compiles ONLY the straight-line hot path + unconditional `Ja`/calls
-///   without eagerly compiling untaken `Jcc` arms (cold arms compile on demand if taken and
-///   immediately backpatch the caller's `jcc rel32`).
-/// - **Hardware RSB native `CALL`/`RET` + `LBL_DEOPT_RETURN` sentinel** (Ertl & Gregg PLDI '03).
-/// - Automatic transparent fallback to `MonotonicLazyArena` if `memfd_create` is unavailable.
+///   16-byte tight packing, and 2 ns direct caller `jmp`/`jcc`/`call` `rel32` backpatching.
+/// - **Intrusive bit-31 pending-patch chains inside `pc_offsets` + flat `pending_nodes`**: ZERO
+///   `HashMap`, ZERO per-target `Vec`, ZERO SipHash, ZERO `malloc`/`free`!
+/// - **Whole-arena pooling (`LAZY_ARENA_POOL`)**: ZERO allocations on uncached tx init or drop!
+/// - **Ball-Larus (PLDI '93) panic-skip + Demand-driven superblock/trace compilation**: skips dead
+///   `sol_panic`/`abort` guards and preserves `is_uncond` across bounds/overflow checks.
+/// - **Direct in-JIT `Runtime_CompileLazy` (`CTX_COMPILE_CB_OFF`)**: compiles misses without
+///   tearing down the hardware `CALL`/`RET` stack or bouncing through `LBL_EPILOGUE`/`call_trampoline`.
 #[cfg(all(target_arch = "x86_64", unix))]
 struct LazySbpfArena {
     arena: x64::DualMappedLazyArena,
     trampoline_addr: u64,
     helper_addrs: [u64; NUM_GLOBAL_LBLS],
     num_slots: usize,
+    /// `0` = uncompiled; `bit 31 == 1` = uncompiled with intrusive head into `pending_nodes`;
+    /// `(val as i32) > 0` = compiled arena-relative byte offset.
     pc_offsets: Vec<u32>,
     dirty_pcs: Vec<usize>,
     /// `(arena_rel_hot_off, start_pc, insn_count)` strictly increasing by `arena_rel_hot_off`.
     block_entries: Vec<(u32, u32, u32)>,
-    /// Caller `rel32` sites (arena-relative byte offsets) waiting for `target_pc` to compile
-    /// (used only in 0-`mprotect` dual-mapped mode for 2 ns direct backpatching!).
-    pending_patches: HashMap<usize, Vec<usize>>,
+    /// Flat intrusive linked-list nodes `(caller_arena_rel_off, next_tagged_head)`.
+    pending_nodes: Vec<(u32, u32)>,
     batch_count: usize,
-    active_depth: usize,
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
 unsafe impl Send for LazySbpfArena {}
 
 #[cfg(all(target_arch = "x86_64", unix))]
-impl Drop for LazySbpfArena {
-    fn drop(&mut self) {
-        for &pc in &self.dirty_pcs {
-            self.pc_offsets[pc] = 0;
-        }
-        release_zeroed_pc_offsets(std::mem::take(&mut self.pc_offsets));
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", unix))]
 impl LazySbpfArena {
     const ARENA_CAP_BYTES: usize = 4 * 1024 * 1024;
 
-    /// Initialize pooled dual-mapped arena + pooled `pc_offsets` AND compile preamble + Trace #1
-    /// (`start_pc`). Returns `(arena, entry_body_addr)`.
+    /// Acquire a pooled arena (0 allocs, 0 zeroing) AND compile preamble + Trace #1 (`start_pc`).
     fn init_and_compile_first(
         cfg: SbpfCompileConfig,
         num_slots: usize,
@@ -2981,22 +3135,8 @@ impl LazySbpfArena {
         lookup_syscall: &dyn Fn(u32) -> bool,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<(Self, u64), SbpfCompileError> {
-        let arena = x64::DualMappedLazyArena::new_pooled(Self::ARENA_CAP_BYTES)
-            .map_err(SbpfCompileError::AllocationFailed)?;
-        let pc_offsets = acquire_zeroed_pc_offsets(num_slots);
-        let mut this = Self {
-            arena,
-            trampoline_addr: 0,
-            helper_addrs: [0u64; NUM_GLOBAL_LBLS],
-            num_slots,
-            pc_offsets,
-            dirty_pcs: Vec::with_capacity(128),
-            block_entries: Vec::with_capacity(128),
-            pending_patches: HashMap::new(),
-            batch_count: 0,
-            active_depth: 0,
-        };
-        let body_addr = this.compile_region_batch(
+        let mut this = acquire_pooled_lazy_arena(num_slots)?;
+        match this.compile_region_batch(
             cfg,
             start_pc,
             text,
@@ -3004,8 +3144,14 @@ impl LazySbpfArena {
             lookup_internal,
             true,
             false,
-        )?;
-        Ok((this, body_addr))
+            true,
+        ) {
+            Ok(body_addr) => Ok((this, body_addr)),
+            Err(e) => {
+                release_pooled_lazy_arena(this);
+                Err(e)
+            }
+        }
     }
 
     fn emit_preamble_into(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
@@ -3058,6 +3204,7 @@ impl LazySbpfArena {
         lookup_syscall: &dyn Fn(u32) -> bool,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         allow_wrap: bool,
+        allow_patch: bool,
     ) -> Result<u64, SbpfCompileError> {
         self.compile_region_batch(
             cfg,
@@ -3067,6 +3214,7 @@ impl LazySbpfArena {
             lookup_internal,
             false,
             allow_wrap,
+            allow_patch,
         )
     }
 
@@ -3079,11 +3227,12 @@ impl LazySbpfArena {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         include_preamble: bool,
         allow_wrap: bool,
+        allow_patch: bool,
     ) -> Result<u64, SbpfCompileError> {
         let dual_mapped = self.arena.is_dual_mapped();
-        let max_batch_blocks: usize = if dual_mapped { 32 } else { 128 };
-        let max_batch_insns: usize = if dual_mapped { 512 } else { 1536 };
-        const MAX_INLINE_CALL_DEPTH: u8 = 2;
+        let max_batch_blocks: usize = if dual_mapped { 64 } else { 128 };
+        let max_batch_insns: usize = if dual_mapped { 768 } else { 1536 };
+        let max_inline_call_depth: u8 = if dual_mapped { 3 } else { 2 };
         let abort_hash = crate::syscalls::SYSCALL_HASHES.abort;
         let panic_hash = crate::syscalls::SYSCALL_HASHES.sol_panic;
 
@@ -3093,463 +3242,600 @@ impl LazySbpfArena {
         let disable_lddw = ver.disable_lddw();
         let static_syscalls = ver.static_syscalls();
 
-        // Take thread-local scratch out for the duration of this batch (0 heap allocs, 0 HashSet!).
-        let mut scratch = LAZY_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        // Borrow `LAZY_SCRATCH` in-place (ZERO struct/Vec moves, ZERO allocations!).
+        let wrap_needed: Result<Option<u64>, SbpfCompileError> = LAZY_SCRATCH.with(|cell| {
+            let mut scratch_ref = cell.borrow_mut();
+            let scratch = &mut *scratch_ref;
 
-        // Pass 1: Fast LUT-accelerated trace/CFG discovery using generation-stamped `seen_gen`.
-        // In `dual_mapped` (0-`mprotect`) mode, we use Demand-Driven Superblock/Trace Compilation
-        // (Dynamo / LuaJIT / Pettis-Hansen): follow fallthrough + `Ja` + unconditional `CallImm`,
-        // NEVER eagerly compiling untaken `Jcc` arms until taken!
-        if scratch.seen_gen.len() < n {
-            scratch.seen_gen.resize(n, 0);
-        }
-        scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
-        if scratch.cur_gen == 0 {
-            scratch.seen_gen.fill(0);
-            scratch.cur_gen = 1;
-        }
-        let cur_gen = scratch.cur_gen;
-        let seen_gen = &mut scratch.seen_gen;
-        let queue = &mut scratch.queue;
-        let leaders = &mut scratch.leaders;
-        queue.clear();
-        leaders.clear();
-
-        if start_pc < n {
-            seen_gen[start_pc] = cur_gen;
-            queue.push_back((start_pc, 0u8, true));
-        }
-        let mut total_insns = 0usize;
-
-        while let Some((b_start, call_depth, is_uncond)) = queue.pop_front() {
-            if b_start >= n || self.pc_offsets[b_start] != 0 {
-                continue;
+            if scratch.seen_gen.len() < n {
+                scratch.seen_gen.resize(n, 0);
             }
-            if leaders.len() >= max_batch_blocks
-                || (total_insns >= max_batch_insns && !leaders.is_empty())
-            {
-                break;
+            scratch.cur_gen = scratch.cur_gen.wrapping_add(1);
+            if scratch.cur_gen == 0 {
+                scratch.seen_gen.fill(0);
+                scratch.cur_gen = 1;
             }
-            leaders.push(b_start);
-            let mut cur = b_start;
-            let mut blk_insns = 0usize;
-            let mut terminated = false;
-            while cur < n
-                && blk_insns < MAX_LAZY_BLOCK_INSNS
-                && (total_insns < max_batch_insns || blk_insns == 0)
-            {
-                if cur != b_start && (self.pc_offsets[cur] != 0 || seen_gen[cur] == cur_gen) {
-                    break;
-                }
-                let off = cur * 8;
-                let opc = text[off];
-                if CONTROL_OP_LUT[opc as usize] == 0 {
-                    cur += 1;
-                    blk_insns += 1;
-                    total_insns += 1;
+            let cur_gen = scratch.cur_gen;
+            let seen_gen = &mut scratch.seen_gen;
+            let queue = &mut scratch.queue;
+            let e = &mut scratch.emitter;
+            let leaders = &mut e.lazy_batch_leaders;
+            queue.clear();
+            leaders.clear();
+
+            if start_pc < n {
+                seen_gen[start_pc] = cur_gen;
+                queue.push_back((start_pc, 0u8, true));
+            }
+            let mut total_insns = 0usize;
+
+            // Pass 1: Fast LUT-accelerated trace discovery + Ball-Larus panic-skip heuristic.
+            while let Some((b_start, call_depth, is_uncond)) = queue.pop_front() {
+                if b_start >= n || (self.pc_offsets[b_start] as i32) > 0 {
                     continue;
                 }
-                if opc == 0x18 {
-                    if !disable_lddw {
-                        if cur + 1 >= n {
+                if leaders.len() >= max_batch_blocks
+                    || (total_insns >= max_batch_insns && !leaders.is_empty())
+                {
+                    break;
+                }
+                leaders.push(b_start);
+                let mut cur = b_start;
+                let mut blk_insns = 0usize;
+                let mut terminated = false;
+                while cur < n
+                    && blk_insns < MAX_LAZY_BLOCK_INSNS
+                    && (total_insns < max_batch_insns || blk_insns == 0)
+                {
+                    if cur != b_start
+                        && ((self.pc_offsets[cur] as i32) > 0 || seen_gen[cur] == cur_gen)
+                    {
+                        break;
+                    }
+                    let off = cur * 8;
+                    let opc = text[off];
+                    if CONTROL_OP_LUT[opc as usize] == 0 {
+                        cur += 1;
+                        blk_insns += 1;
+                        total_insns += 1;
+                        continue;
+                    }
+                    if opc == 0x18 {
+                        if !disable_lddw {
+                            if cur + 1 >= n {
+                                terminated = true;
+                                break;
+                            }
+                            cur += 2;
+                        } else {
+                            cur += 1;
+                        }
+                        blk_insns += 1;
+                        total_insns += 1;
+                        continue;
+                    }
+                    if opc == 0xd4 || opc == 0xdc {
+                        let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+                        cur += 1;
+                        blk_insns += 1;
+                        total_insns += 1;
+                        if imm_u != 16 && imm_u != 32 && imm_u != 64 {
                             terminated = true;
                             break;
                         }
-                        cur += 2;
-                    } else {
-                        cur += 1;
+                        continue;
                     }
-                    blk_insns += 1;
-                    total_insns += 1;
-                    continue;
-                }
-                if opc == 0xd4 || opc == 0xdc {
-                    let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
-                    cur += 1;
-                    blk_insns += 1;
-                    total_insns += 1;
-                    if imm_u != 16 && imm_u != 32 && imm_u != 64 {
+                    let cls = opc & 0x07;
+                    if cls == 0x05 {
+                        blk_insns += 1;
+                        total_insns += 1;
                         terminated = true;
-                        break;
-                    }
-                    continue;
-                }
-                let cls = opc & 0x07;
-                if cls == 0x05 {
-                    blk_insns += 1;
-                    total_insns += 1;
-                    terminated = true;
-                    let next_pc = cur + 1;
-                    if opc == 0x05 {
-                        let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
-                        let tgt = (cur as isize) + 1 + (o16 as isize);
-                        if tgt >= 0 && (tgt as usize) < n {
-                            let t = tgt as usize;
-                            if self.pc_offsets[t] == 0 && seen_gen[t] != cur_gen {
-                                seen_gen[t] = cur_gen;
-                                queue.push_back((t, call_depth, is_uncond));
-                            }
-                        }
-                    } else if opc == 0x85 {
-                        let src = text[off + 1] >> 4;
-                        let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
-                        let is_sys = (!static_syscalls || src == 0) && lookup_syscall(imm_u);
-                        if is_sys {
-                            if imm_u != abort_hash
-                                && imm_u != panic_hash
-                                && next_pc < n
-                                && self.pc_offsets[next_pc] == 0
-                                && seen_gen[next_pc] != cur_gen
-                            {
-                                seen_gen[next_pc] = cur_gen;
-                                queue.push_back((next_pc, call_depth, is_uncond));
-                            }
-                        } else {
-                            if next_pc < n
-                                && self.pc_offsets[next_pc] == 0
-                                && seen_gen[next_pc] != cur_gen
-                            {
-                                seen_gen[next_pc] = cur_gen;
-                                queue.push_back((next_pc, call_depth, is_uncond));
-                            }
-                            if is_uncond && call_depth < MAX_INLINE_CALL_DEPTH {
-                                let call_tgt = if static_syscalls {
-                                    let tgt = (cur as i64)
-                                        .saturating_add(1)
-                                        .saturating_add((imm_u as i32) as i64);
-                                    if tgt >= 0 && (tgt as usize) < n && src == 1 {
-                                        Some(tgt as usize)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    lookup_internal(imm_u)
-                                };
-                                if let Some(t) = call_tgt {
-                                    if t < n && self.pc_offsets[t] == 0 && seen_gen[t] != cur_gen {
-                                        seen_gen[t] = cur_gen;
-                                        queue.push_back((t, call_depth + 1, true));
-                                    }
-                                }
-                            }
-                        }
-                    } else if opc == 0x8d {
-                        if next_pc < n
-                            && self.pc_offsets[next_pc] == 0
-                            && seen_gen[next_pc] != cur_gen
-                        {
-                            seen_gen[next_pc] = cur_gen;
-                            queue.push_back((next_pc, call_depth, false));
-                        }
-                    } else if opc != 0x95 {
-                        // Jcc64: always follow hot fallthrough; only eagerly follow taken arm
-                        // when NOT in 0-mprotect dual-mapped trace mode!
-                        if next_pc < n
-                            && self.pc_offsets[next_pc] == 0
-                            && seen_gen[next_pc] != cur_gen
-                        {
-                            seen_gen[next_pc] = cur_gen;
-                            queue.push_back((next_pc, call_depth, false));
-                        }
-                        if !dual_mapped {
+                        let next_pc = cur + 1;
+                        if opc == 0x05 {
                             let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
                             let tgt = (cur as isize) + 1 + (o16 as isize);
                             if tgt >= 0 && (tgt as usize) < n {
                                 let t = tgt as usize;
-                                if self.pc_offsets[t] == 0 && seen_gen[t] != cur_gen {
+                                if (self.pc_offsets[t] as i32) <= 0 && seen_gen[t] != cur_gen {
+                                    seen_gen[t] = cur_gen;
+                                    queue.push_back((t, call_depth, is_uncond));
+                                }
+                            }
+                        } else if opc == 0x85 {
+                            let src = text[off + 1] >> 4;
+                            let imm_u =
+                                u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+                            let is_sys = (!static_syscalls || src == 0) && lookup_syscall(imm_u);
+                            if is_sys {
+                                if imm_u != abort_hash
+                                    && imm_u != panic_hash
+                                    && next_pc < n
+                                    && (self.pc_offsets[next_pc] as i32) <= 0
+                                    && seen_gen[next_pc] != cur_gen
+                                {
+                                    seen_gen[next_pc] = cur_gen;
+                                    queue.push_back((next_pc, call_depth, is_uncond));
+                                }
+                            } else {
+                                if next_pc < n
+                                    && (self.pc_offsets[next_pc] as i32) <= 0
+                                    && seen_gen[next_pc] != cur_gen
+                                {
+                                    seen_gen[next_pc] = cur_gen;
+                                    queue.push_back((next_pc, call_depth, is_uncond));
+                                }
+                                if is_uncond && call_depth < max_inline_call_depth {
+                                    let call_tgt = if static_syscalls {
+                                        let tgt = (cur as i64)
+                                            .saturating_add(1)
+                                            .saturating_add((imm_u as i32) as i64);
+                                        if tgt >= 0 && (tgt as usize) < n && src == 1 {
+                                            Some(tgt as usize)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        lookup_internal(imm_u)
+                                    };
+                                    if let Some(t) = call_tgt {
+                                        if t < n
+                                            && (self.pc_offsets[t] as i32) <= 0
+                                            && seen_gen[t] != cur_gen
+                                        {
+                                            seen_gen[t] = cur_gen;
+                                            queue.push_back((t, call_depth + 1, true));
+                                        }
+                                    }
+                                }
+                            }
+                        } else if opc == 0x8d {
+                            if next_pc < n
+                                && (self.pc_offsets[next_pc] as i32) <= 0
+                                && seen_gen[next_pc] != cur_gen
+                            {
+                                seen_gen[next_pc] = cur_gen;
+                                queue.push_back((next_pc, call_depth, false));
+                            }
+                        } else if opc != 0x95 {
+                            // Jcc64
+                            let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
+                            let tgt = (cur as isize) + 1 + (o16 as isize);
+                            let tgt_in = if tgt >= 0 && (tgt as usize) < n {
+                                Some(tgt as usize)
+                            } else {
+                                None
+                            };
+                            if dual_mapped {
+                                // Ball-Larus panic-skip: if fallthrough is a dead panic/abort block,
+                                // skip compiling it and follow the hot jump target (keeping `is_uncond`!).
+                                let ft_panic = next_pc < n
+                                    && is_cold_panic_block(
+                                        text,
+                                        n,
+                                        next_pc,
+                                        disable_lddw,
+                                        static_syscalls,
+                                        lookup_syscall,
+                                        abort_hash,
+                                        panic_hash,
+                                    );
+                                if ft_panic {
+                                    if let Some(t) = tgt_in {
+                                        if (self.pc_offsets[t] as i32) <= 0
+                                            && seen_gen[t] != cur_gen
+                                        {
+                                            seen_gen[t] = cur_gen;
+                                            queue.push_back((t, call_depth, is_uncond));
+                                        }
+                                    }
+                                } else {
+                                    let tgt_panic = tgt_in.is_some_and(|t| {
+                                        is_cold_panic_block(
+                                            text,
+                                            n,
+                                            t,
+                                            disable_lddw,
+                                            static_syscalls,
+                                            lookup_syscall,
+                                            abort_hash,
+                                            panic_hash,
+                                        )
+                                    });
+                                    let next_uncond = if tgt_panic { is_uncond } else { false };
+                                    if next_pc < n
+                                        && (self.pc_offsets[next_pc] as i32) <= 0
+                                        && seen_gen[next_pc] != cur_gen
+                                    {
+                                        seen_gen[next_pc] = cur_gen;
+                                        queue.push_back((next_pc, call_depth, next_uncond));
+                                    }
+                                }
+                            } else {
+                                if next_pc < n
+                                    && (self.pc_offsets[next_pc] as i32) <= 0
+                                    && seen_gen[next_pc] != cur_gen
+                                {
+                                    seen_gen[next_pc] = cur_gen;
+                                    queue.push_back((next_pc, call_depth, false));
+                                }
+                                if let Some(t) = tgt_in {
+                                    if (self.pc_offsets[t] as i32) <= 0 && seen_gen[t] != cur_gen {
+                                        seen_gen[t] = cur_gen;
+                                        queue.push_back((t, call_depth, false));
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    } else if cls == 0x06 && enable_jmp32 {
+                        blk_insns += 1;
+                        total_insns += 1;
+                        terminated = true;
+                        let next_pc = cur + 1;
+                        let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
+                        let tgt = (cur as isize) + 1 + (o16 as isize);
+                        let tgt_in = if tgt >= 0 && (tgt as usize) < n {
+                            Some(tgt as usize)
+                        } else {
+                            None
+                        };
+                        if dual_mapped {
+                            let ft_panic = next_pc < n
+                                && is_cold_panic_block(
+                                    text,
+                                    n,
+                                    next_pc,
+                                    disable_lddw,
+                                    static_syscalls,
+                                    lookup_syscall,
+                                    abort_hash,
+                                    panic_hash,
+                                );
+                            if ft_panic {
+                                if let Some(t) = tgt_in {
+                                    if (self.pc_offsets[t] as i32) <= 0 && seen_gen[t] != cur_gen {
+                                        seen_gen[t] = cur_gen;
+                                        queue.push_back((t, call_depth, is_uncond));
+                                    }
+                                }
+                            } else {
+                                let tgt_panic = tgt_in.is_some_and(|t| {
+                                    is_cold_panic_block(
+                                        text,
+                                        n,
+                                        t,
+                                        disable_lddw,
+                                        static_syscalls,
+                                        lookup_syscall,
+                                        abort_hash,
+                                        panic_hash,
+                                    )
+                                });
+                                let next_uncond = if tgt_panic { is_uncond } else { false };
+                                if next_pc < n
+                                    && (self.pc_offsets[next_pc] as i32) <= 0
+                                    && seen_gen[next_pc] != cur_gen
+                                {
+                                    seen_gen[next_pc] = cur_gen;
+                                    queue.push_back((next_pc, call_depth, next_uncond));
+                                }
+                            }
+                        } else {
+                            if next_pc < n
+                                && (self.pc_offsets[next_pc] as i32) <= 0
+                                && seen_gen[next_pc] != cur_gen
+                            {
+                                seen_gen[next_pc] = cur_gen;
+                                queue.push_back((next_pc, call_depth, false));
+                            }
+                            if let Some(t) = tgt_in {
+                                if (self.pc_offsets[t] as i32) <= 0 && seen_gen[t] != cur_gen {
                                     seen_gen[t] = cur_gen;
                                     queue.push_back((t, call_depth, false));
                                 }
                             }
                         }
+                        break;
+                    } else {
+                        cur += 1;
+                        blk_insns += 1;
+                        total_insns += 1;
                     }
-                    break;
-                } else if cls == 0x06 && enable_jmp32 {
-                    blk_insns += 1;
-                    total_insns += 1;
-                    terminated = true;
-                    let next_pc = cur + 1;
-                    if next_pc < n
-                        && self.pc_offsets[next_pc] == 0
-                        && seen_gen[next_pc] != cur_gen
-                    {
-                        seen_gen[next_pc] = cur_gen;
-                        queue.push_back((next_pc, call_depth, false));
-                    }
-                    if !dual_mapped {
-                        let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
-                        let tgt = (cur as isize) + 1 + (o16 as isize);
-                        if tgt >= 0 && (tgt as usize) < n {
-                            let t = tgt as usize;
-                            if self.pc_offsets[t] == 0 && seen_gen[t] != cur_gen {
-                                seen_gen[t] = cur_gen;
-                                queue.push_back((t, call_depth, false));
+                }
+                if !terminated
+                    && cur < n
+                    && (self.pc_offsets[cur] as i32) <= 0
+                    && seen_gen[cur] != cur_gen
+                {
+                    seen_gen[cur] = cur_gen;
+                    queue.push_back((cur, call_depth, is_uncond));
+                }
+            }
+
+            leaders.sort_unstable();
+            leaders.dedup();
+            let start_idx = leaders
+                .binary_search(&start_pc)
+                .expect("start_pc must be in lazy batch leaders");
+            let num_leaders = leaders.len();
+
+            // Pass 2: Zero-move fused direct-byte streaming emission.
+            let existing_ptr = if include_preamble {
+                std::ptr::null()
+            } else {
+                self.pc_offsets.as_ptr()
+            };
+            e.reset_lazy_batch(n, existing_ptr, total_insns, include_preamble, dual_mapped);
+            if include_preamble {
+                Self::emit_preamble_into(cfg, e);
+            }
+
+            let block_hot_offs = &mut scratch.block_hot_offs;
+            block_hot_offs.clear();
+
+            for idx in 0..num_leaders {
+                let b_start = e.lazy_batch_leaders[idx];
+                let next_leader = e.lazy_batch_leaders.get(idx + 1).copied();
+                let (block_hot_off, k_patch_pos) = begin_streaming_block(e, b_start);
+                block_hot_offs.push(block_hot_off);
+
+                let mut cur = b_start;
+                let mut step_idx = 0u32;
+                let mut terminated = false;
+                while cur < n && (step_idx as usize) < MAX_LAZY_BLOCK_INSNS {
+                    if cur != b_start {
+                        if (self.pc_offsets[cur] as i32) > 0 {
+                            break;
+                        }
+                        if let Some(nl) = next_leader {
+                            if cur >= nl {
+                                break;
                             }
                         }
                     }
-                    break;
-                } else {
-                    cur += 1;
-                    blk_insns += 1;
-                    total_insns += 1;
-                }
-            }
-            if !terminated && cur < n && self.pc_offsets[cur] == 0 && seen_gen[cur] != cur_gen {
-                seen_gen[cur] = cur_gen;
-                queue.push_back((cur, call_depth, is_uncond));
-            }
-        }
-
-        leaders.sort_unstable();
-        leaders.dedup();
-        let start_idx = leaders
-            .binary_search(&start_pc)
-            .expect("start_pc must be in lazy batch leaders");
-        let num_leaders = leaders.len();
-
-        // Pass 2: Fused direct-byte streaming emission of preamble (if first) + all blocks.
-        let existing_ptr = if include_preamble {
-            std::ptr::null()
-        } else {
-            self.pc_offsets.as_ptr()
-        };
-        let mut e = FastEmitter::new_lazy_batch_from_scratch(
-            n,
-            existing_ptr,
-            total_insns,
-            include_preamble,
-            dual_mapped,
-            true,
-            &mut scratch,
-        );
-        if include_preamble {
-            Self::emit_preamble_into(cfg, &mut e);
-        }
-
-        let block_hot_offs = &mut scratch.block_hot_offs;
-        block_hot_offs.clear();
-
-        for idx in 0..num_leaders {
-            let b_start = e.lazy_batch_leaders[idx];
-            let next_leader = e.lazy_batch_leaders.get(idx + 1).copied();
-            let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, b_start);
-            block_hot_offs.push(block_hot_off);
-
-            let mut cur = b_start;
-            let mut step_idx = 0u32;
-            let mut terminated = false;
-            while cur < n && (step_idx as usize) < MAX_LAZY_BLOCK_INSNS {
-                if cur != b_start {
-                    if self.pc_offsets[cur] != 0 {
+                    let (slots, is_term) = emit_sbpf_insn(
+                        cfg,
+                        text,
+                        n,
+                        cur,
+                        next_leader,
+                        lookup_syscall,
+                        lookup_internal,
+                        e,
+                    );
+                    cur += slots;
+                    step_idx += 1;
+                    if is_term {
+                        terminated = true;
                         break;
                     }
-                    if let Some(nl) = next_leader {
-                        if cur >= nl {
-                            break;
+                }
+                if !terminated {
+                    emit_transfer(e, cur as isize, next_leader);
+                }
+                finish_streaming_block(e, block_hot_off, b_start, step_idx, k_patch_pos);
+            }
+
+            // Resolve intra-batch edges directly in `e.hot`.
+            let hot_ptr = e.hot.as_mut_ptr();
+            for &(patch_off, target_pc) in &e.lazy_batch_internal_edges {
+                let tgt_idx = e
+                    .lazy_batch_leaders
+                    .binary_search(&target_pc)
+                    .expect("intra-batch target must be in lazy_batch_leaders");
+                let tgt_hot_off = block_hot_offs[tgt_idx];
+                let rel = (tgt_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+                unsafe {
+                    std::ptr::write_unaligned(
+                        hot_ptr.add(patch_off as usize) as *mut u32,
+                        (rel as u32).to_le(),
+                    );
+                }
+            }
+
+            let hot_len = e.hot.len() as u32;
+            for &(patch_off, cold_tgt) in &e.fixups_hot_to_cold {
+                let tgt = hot_len + cold_tgt;
+                let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
+                unsafe {
+                    std::ptr::write_unaligned(
+                        hot_ptr.add(patch_off as usize) as *mut u32,
+                        (rel as u32).to_le(),
+                    );
+                }
+            }
+
+            let self_patches = &mut scratch.self_patches;
+            self_patches.clear();
+            if include_preamble {
+                if !e.cold.is_empty() {
+                    let global_offs = e.global_offs;
+                    let cold_ptr = e.cold.as_mut_ptr();
+                    for &(patch_off, lbl) in &e.fixups_cold {
+                        if (lbl as usize) < NUM_GLOBAL_LBLS {
+                            let tgt = global_offs[lbl as usize];
+                            let abs_patch = hot_len + patch_off;
+                            let rel = (tgt as i64 - (abs_patch as i64 + 4)) as i32;
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    cold_ptr.add(patch_off as usize) as *mut u32,
+                                    (rel as u32).to_le(),
+                                );
+                            }
                         }
                     }
                 }
-                let (slots, is_term) = emit_sbpf_insn(
-                    cfg,
-                    text,
-                    n,
-                    cur,
-                    next_leader,
-                    lookup_syscall,
-                    lookup_internal,
-                    &mut e,
-                );
-                cur += slots;
-                step_idx += 1;
-                if is_term {
-                    terminated = true;
-                    break;
+            } else {
+                for &(patch_off, lbl) in &e.fixups_hot {
+                    if (lbl as usize) < NUM_GLOBAL_LBLS {
+                        self_patches.push((patch_off as usize, self.helper_addrs[lbl as usize]));
+                    }
                 }
-            }
-            if !terminated {
-                emit_transfer(&mut e, cur as isize, next_leader);
-            }
-            finish_streaming_block(&mut e, block_hot_off, b_start, step_idx, k_patch_pos);
-        }
-
-        // Resolve intra-batch edges directly in `e.hot` (0 cold stubs, 0 self_patches!).
-        let hot_ptr = e.hot.as_mut_ptr();
-        for &(patch_off, target_pc) in &e.lazy_batch_internal_edges {
-            let tgt_idx = e
-                .lazy_batch_leaders
-                .binary_search(&target_pc)
-                .expect("intra-batch target must be in lazy_batch_leaders");
-            let tgt_hot_off = block_hot_offs[tgt_idx];
-            let rel = (tgt_hot_off as i64 - (patch_off as i64 + 4)) as i32;
-            unsafe {
-                std::ptr::write_unaligned(
-                    hot_ptr.add(patch_off as usize) as *mut u32,
-                    (rel as u32).to_le(),
-                );
-            }
-        }
-
-        let hot_len = e.hot.len() as u32;
-        for &(patch_off, cold_tgt) in &e.fixups_hot_to_cold {
-            let tgt = hot_len + cold_tgt;
-            let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
-            unsafe {
-                std::ptr::write_unaligned(
-                    hot_ptr.add(patch_off as usize) as *mut u32,
-                    (rel as u32).to_le(),
-                );
-            }
-        }
-
-        let self_patches = &mut scratch.self_patches;
-        self_patches.clear();
-        if include_preamble {
-            if !e.cold.is_empty() {
-                let global_offs = e.global_offs;
-                let cold_ptr = e.cold.as_mut_ptr();
                 for &(patch_off, lbl) in &e.fixups_cold {
                     if (lbl as usize) < NUM_GLOBAL_LBLS {
-                        let tgt = global_offs[lbl as usize];
-                        let abs_patch = hot_len + patch_off;
-                        let rel = (tgt as i64 - (abs_patch as i64 + 4)) as i32;
-                        unsafe {
-                            std::ptr::write_unaligned(
-                                cold_ptr.add(patch_off as usize) as *mut u32,
-                                (rel as u32).to_le(),
-                            );
+                        self_patches.push((
+                            (hot_len + patch_off) as usize,
+                            self.helper_addrs[lbl as usize],
+                        ));
+                    }
+                }
+                let base = self.arena.base_addr();
+                for &(patch_off, target_pc) in &e.lazy_batch_direct_edges {
+                    let off = self.pc_offsets[target_pc];
+                    debug_assert!((off as i32) > 0);
+                    self_patches.push((patch_off as usize, base + (off as u64)));
+                }
+            }
+
+            if !e.cold.is_empty() {
+                e.hot.extend_from_slice(&e.cold);
+            }
+
+            // Walk intrusive bit-31 pending patch lists (O(1), 0 HashMap, 0 alloc!).
+            let incoming = &mut scratch.incoming_patches;
+            incoming.clear();
+            if dual_mapped && allow_patch && !self.pending_nodes.is_empty() {
+                for (idx, &b_start) in e.lazy_batch_leaders.iter().enumerate() {
+                    let mut cur = self.pc_offsets[b_start];
+                    if (cur & PENDING_TAG) != 0 {
+                        let local_tgt_off = block_hot_offs[idx] as usize;
+                        while (cur & PENDING_TAG) != 0 {
+                            let (caller_rel_off, next) =
+                                self.pending_nodes[(cur & PENDING_MASK) as usize];
+                            incoming.push((caller_rel_off as usize, local_tgt_off));
+                            cur = next;
                         }
                     }
                 }
             }
-        } else {
-            for &(patch_off, lbl) in &e.fixups_hot {
-                if (lbl as usize) < NUM_GLOBAL_LBLS {
-                    self_patches.push((patch_off as usize, self.helper_addrs[lbl as usize]));
+
+            let (dst_addr, wrapped) = self
+                .arena
+                .append_and_patch(&e.hot, self_patches, incoming)
+                .map_err(SbpfCompileError::AllocationFailed)?;
+
+            if wrapped {
+                return Ok(None);
+            }
+
+            if include_preamble {
+                self.trampoline_addr = dst_addr;
+                for lbl in 0..NUM_GLOBAL_LBLS {
+                    self.helper_addrs[lbl] = dst_addr + (e.global_offs[lbl] as u64);
                 }
             }
-            for &(patch_off, lbl) in &e.fixups_cold {
-                if (lbl as usize) < NUM_GLOBAL_LBLS {
-                    self_patches.push((
-                        (hot_len + patch_off) as usize,
-                        self.helper_addrs[lbl as usize],
-                    ));
+            self.batch_count += 1;
+
+            let batch_base_off = (dst_addr - self.arena.base_addr()) as u32;
+            for &(local_off, b_start, insn_cnt) in &e.block_entries {
+                let abs_off = batch_base_off + local_off;
+                let prev = self.pc_offsets[b_start as usize];
+                if prev == 0 {
+                    self.dirty_pcs.push(b_start as usize);
                 }
+                self.pc_offsets[b_start as usize] = abs_off;
+                self.block_entries.push((abs_off, b_start, insn_cnt));
             }
-            let base = self.arena.base_addr();
-            for &(patch_off, target_pc) in &e.lazy_batch_direct_edges {
-                let off = self.pc_offsets[target_pc];
-                debug_assert!(off != 0);
-                self_patches.push((patch_off as usize, base + (off as u64)));
-            }
-        }
-
-        if !e.cold.is_empty() {
-            e.hot.extend_from_slice(&e.cold);
-        }
-
-        // Collect 2 ns direct caller backpatches when dual-mapped and no active outer frame!
-        let incoming = &mut scratch.incoming_patches;
-        incoming.clear();
-        if dual_mapped && self.active_depth == 0 && !self.pending_patches.is_empty() {
-            for (idx, &b_start) in e.lazy_batch_leaders.iter().enumerate() {
-                if let Some(sites) = self.pending_patches.remove(&b_start) {
-                    let local_tgt_off = block_hot_offs[idx] as usize;
-                    for caller_rel_off in sites {
-                        incoming.push((caller_rel_off, local_tgt_off));
+            if dual_mapped {
+                for &(hot_patch_off, target_pc) in &e.lazy_batch_pending_edges {
+                    let cur = self.pc_offsets[target_pc];
+                    if (cur as i32) <= 0 {
+                        let node_idx = self.pending_nodes.len() as u32;
+                        if node_idx < PENDING_MASK {
+                            let arena_rel_off = batch_base_off + hot_patch_off;
+                            self.pending_nodes.push((arena_rel_off, cur));
+                            if cur == 0 {
+                                self.dirty_pcs.push(target_pc);
+                            }
+                            self.pc_offsets[target_pc] = PENDING_TAG | node_idx;
+                        }
                     }
                 }
             }
-        }
 
-        let seal_res = self.arena.append_and_patch(&e.hot, self_patches, incoming);
-        let global_offs = e.global_offs;
-        let start_block_local_off = block_hot_offs[start_idx];
-
-        let return_scratch = |e: FastEmitter, mut scratch: LazyScratch| {
-            if e.hot.capacity() <= MAX_SCRATCH_CAP {
-                scratch.hot = e.hot;
-            }
-            scratch.cold = e.cold;
-            scratch.fixups_hot = e.fixups_hot;
-            scratch.fixups_hot_to_cold = e.fixups_hot_to_cold;
-            scratch.fixups_cold = e.fixups_cold;
-            scratch.block_entries = e.block_entries;
-            scratch.local_offs = e.local_offs;
-            scratch.leaders = e.lazy_batch_leaders;
-            scratch.internal_edges = e.lazy_batch_internal_edges;
-            scratch.direct_edges = e.lazy_batch_direct_edges;
-            scratch.pending_edges = e.lazy_batch_pending_edges;
             if scratch.seen_gen.len() > 2_000_000 {
                 scratch.seen_gen.clear();
                 scratch.seen_gen.shrink_to_fit();
             }
-            LAZY_SCRATCH.with(|s| {
-                *s.borrow_mut() = scratch;
-            });
-        };
+            Ok(Some(dst_addr + (block_hot_offs[start_idx] as u64)))
+        });
 
-        let (dst_addr, wrapped) = match seal_res {
-            Ok(v) => v,
-            Err(msg) => {
-                return_scratch(e, scratch);
-                return Err(SbpfCompileError::AllocationFailed(msg));
-            }
-        };
-
-        if wrapped {
-            return_scratch(e, scratch);
-            if !allow_wrap {
-                return Err(SbpfCompileError::AllocationFailed(
-                    "lazy trace exceeds arena capacity",
-                ));
-            }
-            self.arena
-                .reset()
-                .map_err(SbpfCompileError::AllocationFailed)?;
-            for &pc in &self.dirty_pcs {
-                self.pc_offsets[pc] = 0;
-            }
-            self.dirty_pcs.clear();
-            self.block_entries.clear();
-            self.pending_patches.clear();
-            return self.compile_region_batch(
-                cfg,
-                start_pc,
-                text,
-                lookup_syscall,
-                lookup_internal,
-                true,
-                false,
-            );
-        }
-
-        if include_preamble {
-            self.trampoline_addr = dst_addr;
-            for lbl in 0..NUM_GLOBAL_LBLS {
-                self.helper_addrs[lbl] = dst_addr + (global_offs[lbl] as u64);
+        match wrap_needed? {
+            Some(addr) => Ok(addr),
+            None => {
+                if !allow_wrap {
+                    return Err(SbpfCompileError::AllocationFailed(
+                        "lazy trace exceeds arena capacity",
+                    ));
+                }
+                self.arena
+                    .reset()
+                    .map_err(SbpfCompileError::AllocationFailed)?;
+                for &pc in &self.dirty_pcs {
+                    self.pc_offsets[pc] = 0;
+                }
+                self.dirty_pcs.clear();
+                self.block_entries.clear();
+                self.pending_nodes.clear();
+                self.compile_region_batch(
+                    cfg,
+                    start_pc,
+                    text,
+                    lookup_syscall,
+                    lookup_internal,
+                    true,
+                    false,
+                    true,
+                )
             }
         }
-        self.batch_count += 1;
+    }
+}
 
-        let batch_base_off = (dst_addr - self.arena.base_addr()) as u32;
-        for &(local_off, b_start, insn_cnt) in &e.block_entries {
-            let abs_off = batch_base_off + local_off;
-            self.pc_offsets[b_start as usize] = abs_off;
-            self.dirty_pcs.push(b_start as usize);
-            self.block_entries.push((abs_off, b_start, insn_cnt));
-        }
-        if dual_mapped {
-            for &(hot_patch_off, target_pc) in &e.lazy_batch_pending_edges {
-                let arena_rel_off = (batch_base_off as usize) + (hot_patch_off as usize);
-                self.pending_patches
-                    .entry(target_pc)
-                    .or_default()
-                    .push(arena_rel_off);
-            }
-        }
+#[cfg(all(target_arch = "x86_64", unix))]
+struct LazyCompileEnv<'a> {
+    prog: &'a SbpfCompiledProgram,
+    text: &'a [u8],
+    lookup_syscall: &'a dyn Fn(u32) -> bool,
+    lookup_internal: &'a dyn Fn(u32) -> Option<usize>,
+}
 
-        return_scratch(e, scratch);
-        Ok(dst_addr + (start_block_local_off as u64))
+/// Direct in-JIT lazy compilation callback (`Runtime_CompileLazy`): compiles the missing trace
+/// straight into `DualMappedLazyArena` without unwinding `CALL`/`RET` or exiting to Rust!
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
+    let ctx = &*(ctx_ptr as *const SbpfJitContext);
+    if ctx.compile_data == 0 {
+        return 0;
+    }
+    let env = &*(ctx.compile_data as *const LazyCompileEnv<'_>);
+    let pc = target_pc as usize;
+    if pc >= env.prog.num_slots {
+        return 0;
+    }
+    let mut guard = env.prog.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(lazy) = guard.as_mut() else {
+        return 0;
+    };
+    let existing = lazy.pc_offsets[pc];
+    if (existing as i32) > 0 {
+        return lazy.arena.base_addr() + (existing as u64);
+    }
+    let active = env
+        .prog
+        .lazy_active_depth
+        .load(std::sync::atomic::Ordering::Relaxed);
+    match lazy.compile_block(
+        env.prog.cfg,
+        pc,
+        env.text,
+        env.lookup_syscall,
+        env.lookup_internal,
+        false,
+        active <= 1,
+    ) {
+        Ok(body_addr) => body_addr,
+        Err(_) => 0,
     }
 }
 
@@ -3561,8 +3847,21 @@ pub struct SbpfCompiledProgram {
     eager_unit: Option<AssembledUnit>,
     #[cfg(all(target_arch = "x86_64", unix))]
     lazy_arena: Mutex<Option<LazySbpfArena>>,
+    #[cfg(all(target_arch = "x86_64", unix))]
+    lazy_active_depth: std::sync::atomic::AtomicUsize,
     /// Keyed by `(start_pc, single_step, use_stack_fast)`.
     adhoc_cache: Mutex<HashMap<(usize, bool, bool), Arc<AssembledUnit>>>,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Drop for SbpfCompiledProgram {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.lazy_arena.lock() {
+            if let Some(a) = guard.take() {
+                release_pooled_lazy_arena(a);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for SbpfCompiledProgram {
@@ -3630,6 +3929,8 @@ impl SbpfCompiledProgram {
                 eager_unit: None,
                 #[cfg(all(target_arch = "x86_64", unix))]
                 lazy_arena: Mutex::new(None),
+                #[cfg(all(target_arch = "x86_64", unix))]
+                lazy_active_depth: std::sync::atomic::AtomicUsize::new(0),
                 adhoc_cache: Mutex::new(HashMap::new()),
             });
         }
@@ -3776,6 +4077,8 @@ impl SbpfCompiledProgram {
             eager_unit: Some(eager_unit),
             #[cfg(all(target_arch = "x86_64", unix))]
             lazy_arena: Mutex::new(None),
+            #[cfg(all(target_arch = "x86_64", unix))]
+            lazy_active_depth: std::sync::atomic::AtomicUsize::new(0),
             adhoc_cache: Mutex::new(HashMap::new()),
         })
     }
@@ -3989,8 +4292,7 @@ impl SbpfCompiledProgram {
                                     lookup_syscall,
                                     lookup_internal,
                                 ) {
-                                    Ok((mut a, body_addr)) => {
-                                        a.active_depth += 1;
+                                    Ok((a, body_addr)) => {
                                         let tramp = a.trampoline_addr;
                                         let tbl = a.pc_offsets.as_ptr() as u64;
                                         *guard = Some(a);
@@ -4000,16 +4302,18 @@ impl SbpfCompiledProgram {
                                 }
                             } else if let Some(lazy) = guard.as_mut() {
                                 let existing_off = lazy.pc_offsets[cur_pc];
-                                if existing_off != 0 {
+                                if (existing_off as i32) > 0 {
                                     let body_addr = lazy.arena.base_addr() + (existing_off as u64);
-                                    lazy.active_depth += 1;
                                     Some((
                                         lazy.trampoline_addr,
                                         body_addr,
                                         lazy.pc_offsets.as_ptr() as u64,
                                     ))
                                 } else {
-                                    let allow_wrap = lazy.active_depth == 0;
+                                    let active = self
+                                        .lazy_active_depth
+                                        .load(std::sync::atomic::Ordering::Relaxed);
+                                    let allow_wrap = active == 0;
                                     match lazy.compile_block(
                                         self.cfg,
                                         cur_pc,
@@ -4017,15 +4321,13 @@ impl SbpfCompiledProgram {
                                         lookup_syscall,
                                         lookup_internal,
                                         allow_wrap,
+                                        active == 0,
                                     ) {
-                                        Ok(body_addr) => {
-                                            lazy.active_depth += 1;
-                                            Some((
-                                                lazy.trampoline_addr,
-                                                body_addr,
-                                                lazy.pc_offsets.as_ptr() as u64,
-                                            ))
-                                        }
+                                        Ok(body_addr) => Some((
+                                            lazy.trampoline_addr,
+                                            body_addr,
+                                            lazy.pc_offsets.as_ptr() as u64,
+                                        )),
                                         Err(_) => None,
                                     }
                                 }
@@ -4034,25 +4336,33 @@ impl SbpfCompiledProgram {
                             }
                         };
                         if let Some((tramp_addr, body_addr, tbl_ptr)) = dispatch {
-                            struct DepthGuard<'a>(&'a Mutex<Option<LazySbpfArena>>);
+                            struct DepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
                             impl Drop for DepthGuard<'_> {
                                 fn drop(&mut self) {
-                                    let mut g =
-                                        self.0.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(lazy) = g.as_mut() {
-                                        lazy.active_depth = lazy.active_depth.saturating_sub(1);
-                                    }
+                                    self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
                                 }
                             }
-                            let _depth_guard = DepthGuard(&self.lazy_arena);
+                            self.lazy_active_depth
+                                .fetch_add(1, std::sync::atomic::Ordering::Acquire);
+                            let _depth_guard = DepthGuard(&self.lazy_active_depth);
+                            let compile_env = LazyCompileEnv {
+                                prog: self,
+                                text,
+                                lookup_syscall,
+                                lookup_internal,
+                            };
                             ctx.trampoline_ptr = trampoline as usize as u64;
                             ctx.num_slots = num_slots as u64;
                             ctx.callx_table = tbl_ptr;
+                            ctx.compile_cb = lazy_compile_cb as usize as u64;
+                            ctx.compile_data = (&compile_env as *const LazyCompileEnv<'_>) as u64;
                             x64::DualMappedLazyArena::call_trampoline(
                                 tramp_addr,
                                 ctx as *mut SbpfJitContext as *mut u8,
                                 body_addr,
                             );
+                            ctx.compile_cb = 0;
+                            ctx.compile_data = 0;
                             true
                         } else {
                             false
@@ -4284,6 +4594,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SbpfJitContext, fixed_regions) as i32, CTX_FIXED_REGIONS_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, stack_bias) as i32, CTX_STACK_BIAS_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, host_rsp) as i32, CTX_HOST_RSP_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, compile_cb) as i32, CTX_COMPILE_CB_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, compile_data) as i32, CTX_COMPILE_DATA_OFF);
         assert_eq!(std::mem::size_of::<TlbEntry>(), 32);
     }
 

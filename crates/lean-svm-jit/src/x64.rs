@@ -1364,13 +1364,16 @@ mod code_pool {
     const MIN_SHIFT: u32 = 12; // 4 KiB
     const MAX_SHIFT: u32 = 27; // 128 MiB
     const NUM_CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
+    const SLOTS_PER_CLASS: usize = 8;
 
+    #[derive(Clone, Copy)]
     struct Slab {
         ptr: usize,
         cap: usize,
     }
 
-    static POOL: Mutex<[Option<Slab>; NUM_CLASSES]> = Mutex::new([const { None }; NUM_CLASSES]);
+    static POOL: Mutex<[[Option<Slab>; SLOTS_PER_CLASS]; NUM_CLASSES]> =
+        Mutex::new([[None; SLOTS_PER_CLASS]; NUM_CLASSES]);
 
     #[inline]
     fn size_class(min_bytes: usize) -> Option<(usize, usize)> {
@@ -1388,8 +1391,10 @@ mod code_pool {
     pub unsafe fn acquire_rw(min_bytes: usize) -> Result<(*mut u8, usize), &'static str> {
         if let Some((idx, cap)) = size_class(min_bytes) {
             if let Ok(mut guard) = POOL.lock() {
-                if let Some(slab) = guard[idx].take() {
-                    return Ok((slab.ptr as *mut u8, slab.cap));
+                for slot in &mut guard[idx] {
+                    if let Some(slab) = slot.take() {
+                        return Ok((slab.ptr as *mut u8, slab.cap));
+                    }
                 }
             }
             let ptr = raw_mmap::mmap(
@@ -1423,11 +1428,14 @@ mod code_pool {
     }
 
     /// Return a slab to the pool (demoting `exec_bytes` from RX back to RW first so idle slabs are
-    /// NEVER executable), or `munmap` if its bucket is already occupied.
+    /// NEVER executable), or `munmap` if all slots for this size class are occupied.
     pub unsafe fn release(ptr: *mut u8, cap: usize, exec_bytes: usize) {
         if let Some((idx, expected_cap)) = size_class(cap) {
             if cap == expected_cap {
-                let can_pool = POOL.lock().map(|g| g[idx].is_none()).unwrap_or(false);
+                let can_pool = POOL
+                    .lock()
+                    .map(|g| g[idx].iter().any(Option::is_none))
+                    .unwrap_or(false);
                 if can_pool {
                     let demote = exec_bytes.min(cap);
                     if demote == 0
@@ -1438,12 +1446,14 @@ mod code_pool {
                         ) == 0
                     {
                         if let Ok(mut guard) = POOL.lock() {
-                            if guard[idx].is_none() {
-                                guard[idx] = Some(Slab {
-                                    ptr: ptr as usize,
-                                    cap,
-                                });
-                                return;
+                            for slot in &mut guard[idx] {
+                                if slot.is_none() {
+                                    *slot = Some(Slab {
+                                        ptr: ptr as usize,
+                                        cap,
+                                    });
+                                    return;
+                                }
                             }
                         }
                     }
@@ -1905,6 +1915,135 @@ impl FixedNativeArena {
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
         f(ctx_ptr, body_addr);
+    }
+}
+
+/// Monotonic page-sealing strict-W^X lazy code arena backed by `code_pool`.
+///
+/// Invariant at all times:
+/// - `[0 .. sealed_end)` is `PROT_READ | PROT_EXEC` (immutable once sealed; NEVER downgraded to RW
+///   while live, enabling lock-free concurrent execution & re-entrant self-CPI).
+/// - `[sealed_end .. cap)` is `PROT_READ | PROT_WRITE` (never executable until sealed).
+///
+/// Appending a batch requires **zero `mmap`** (pooled slab), **zero `RX -> RW` downgrade**,
+/// **zero VMA fragmentation**, and **strictly 1 `mprotect(RW -> RX)` syscall** per batch!
+#[cfg(all(target_arch = "x86_64", unix))]
+pub struct MonotonicLazyArena {
+    ptr: *mut u8,
+    sealed_end: usize,
+    code_bytes: usize,
+    cap: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+unsafe impl Send for MonotonicLazyArena {}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl MonotonicLazyArena {
+    pub fn new_pooled(cap_bytes: usize) -> Result<Self, &'static str> {
+        unsafe {
+            let (ptr, cap) = code_pool::acquire_rw(cap_bytes)?;
+            Ok(Self {
+                ptr,
+                sealed_end: 0,
+                code_bytes: 0,
+                cap,
+            })
+        }
+    }
+
+    #[inline]
+    pub fn base_addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    #[inline]
+    pub fn code_bytes(&self) -> usize {
+        self.code_bytes
+    }
+
+    #[inline]
+    pub fn sealed_end(&self) -> usize {
+        self.sealed_end
+    }
+
+    /// Copy `code` into the fresh RW tail `[sealed_end .. sealed_end + page_span)`, apply
+    /// `self_patches`, poison trailing bytes with `0xCC` (`INT3`), and perform a single
+    /// monotonic `mprotect(RW -> RX)`. Returns `(dst_addr, false)` on success or `(0, true)`
+    /// if the arena is full.
+    pub fn seal_page_aligned(
+        &mut self,
+        code: &[u8],
+        self_patches: &[(usize, u64)],
+    ) -> Result<(u64, bool), &'static str> {
+        let len = code.len().max(1);
+        let page_span = (len + 4095) & !4095;
+        let off = self.sealed_end;
+        if off + page_span > self.cap {
+            return Ok((0, true));
+        }
+        unsafe {
+            let dst = self.ptr.add(off);
+            let dst_addr = dst as u64;
+            if !code.is_empty() {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            }
+            for &(rel_off, tgt_addr) in self_patches {
+                debug_assert!(rel_off + 4 <= code.len());
+                let next_ip = dst_addr + (rel_off as u64) + 4;
+                let disp = ((tgt_addr as i64) - (next_ip as i64)) as i32;
+                std::ptr::write_unaligned(dst.add(rel_off) as *mut u32, (disp as u32).to_le());
+            }
+            let tail = page_span - code.len();
+            if tail > 0 {
+                std::ptr::write_bytes(dst.add(code.len()), 0xCC, tail);
+            }
+            if raw_mmap::mprotect(
+                dst as *mut std::ffi::c_void,
+                page_span,
+                raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+            ) != 0
+            {
+                return Err("MonotonicLazyArena mprotect RX failed");
+            }
+            self.sealed_end = off + page_span;
+            self.code_bytes += code.len();
+            Ok((dst_addr, false))
+        }
+    }
+
+    /// Demote all sealed pages back to RW and reset cursor to 0 (caller MUST ensure `active_depth == 0`).
+    pub fn reset_to_rw(&mut self) -> Result<(), &'static str> {
+        if self.sealed_end > 0 {
+            unsafe {
+                if raw_mmap::mprotect(
+                    self.ptr as *mut std::ffi::c_void,
+                    self.sealed_end,
+                    raw_mmap::PROT_READ | raw_mmap::PROT_WRITE,
+                ) != 0
+                {
+                    return Err("MonotonicLazyArena reset mprotect RW failed");
+                }
+            }
+            self.sealed_end = 0;
+            self.code_bytes = 0;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
+        let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
+        f(ctx_ptr, body_addr);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl Drop for MonotonicLazyArena {
+    fn drop(&mut self) {
+        unsafe {
+            code_pool::release(self.ptr, self.cap, self.sealed_end);
+        }
     }
 }
 

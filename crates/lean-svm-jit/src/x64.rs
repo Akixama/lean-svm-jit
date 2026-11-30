@@ -309,6 +309,7 @@ pub const fn encoded_len(i: Insn) -> usize {
 }
 
 /// Canonical x86-64 machine-code encoder matching `LeanSvmJit.X64.encodeInsn` bit-for-bit.
+#[inline]
 pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
     match i {
         Insn::MovRR64(d, s) => out.extend_from_slice(&[rex(1, s.hi1(), 0, d.hi1()), 0x89, modrm(3, s.lo3(), d.lo3())]),
@@ -1356,11 +1357,41 @@ mod raw_mmap {
 }
 
 #[cfg(all(target_arch = "x86_64", unix))]
-impl NativeCodeBuffer {
-    pub fn from_bytes(code: &[u8]) -> Result<Self, &'static str> {
-        let page_size = 4096usize;
-        let cap = ((code.len().max(1) + page_size - 1) / page_size) * page_size;
-        unsafe {
+mod code_pool {
+    use std::sync::Mutex;
+    use super::raw_mmap;
+
+    const MIN_SHIFT: u32 = 12; // 4 KiB
+    const MAX_SHIFT: u32 = 27; // 128 MiB
+    const NUM_CLASSES: usize = (MAX_SHIFT - MIN_SHIFT + 1) as usize;
+
+    struct Slab {
+        ptr: usize,
+        cap: usize,
+    }
+
+    static POOL: Mutex<[Option<Slab>; NUM_CLASSES]> = Mutex::new([const { None }; NUM_CLASSES]);
+
+    #[inline]
+    fn size_class(min_bytes: usize) -> Option<(usize, usize)> {
+        let cap = min_bytes.max(1 << MIN_SHIFT).next_power_of_two();
+        let shift = cap.trailing_zeros();
+        if shift < MIN_SHIFT || shift > MAX_SHIFT {
+            return None;
+        }
+        Some(((shift - MIN_SHIFT) as usize, cap))
+    }
+
+    /// Acquire a `PROT_READ | PROT_WRITE` (strictly non-executable) anonymous mapping of at least
+    /// `min_bytes`. Reuses a pooled slab when available to avoid repeated kernel `mmap`/`munmap`
+    /// TLB shootdowns and page-fault storms while maintaining strict `W^X`.
+    pub unsafe fn acquire_rw(min_bytes: usize) -> Result<(*mut u8, usize), &'static str> {
+        if let Some((idx, cap)) = size_class(min_bytes) {
+            if let Ok(mut guard) = POOL.lock() {
+                if let Some(slab) = guard[idx].take() {
+                    return Ok((slab.ptr as *mut u8, slab.cap));
+                }
+            }
             let ptr = raw_mmap::mmap(
                 std::ptr::null_mut(),
                 cap,
@@ -1372,14 +1403,96 @@ impl NativeCodeBuffer {
             if ptr == raw_mmap::MAP_FAILED {
                 return Err("mmap failed");
             }
-            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
-            if raw_mmap::mprotect(ptr, cap, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
-                raw_mmap::munmap(ptr, cap);
+            Ok((ptr as *mut u8, cap))
+        } else {
+            let page_size = 4096usize;
+            let cap = ((min_bytes.max(page_size) + page_size - 1) / page_size) * page_size;
+            let ptr = raw_mmap::mmap(
+                std::ptr::null_mut(),
+                cap,
+                raw_mmap::PROT_READ | raw_mmap::PROT_WRITE,
+                raw_mmap::MAP_PRIVATE | raw_mmap::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ptr == raw_mmap::MAP_FAILED {
+                return Err("mmap failed");
+            }
+            Ok((ptr as *mut u8, cap))
+        }
+    }
+
+    /// Return a slab to the pool (demoting `exec_bytes` from RX back to RW first so idle slabs are
+    /// NEVER executable), or `munmap` if its bucket is already occupied.
+    pub unsafe fn release(ptr: *mut u8, cap: usize, exec_bytes: usize) {
+        if let Some((idx, expected_cap)) = size_class(cap) {
+            if cap == expected_cap {
+                let can_pool = POOL.lock().map(|g| g[idx].is_none()).unwrap_or(false);
+                if can_pool {
+                    let demote = exec_bytes.min(cap);
+                    if demote == 0
+                        || raw_mmap::mprotect(
+                            ptr as *mut std::ffi::c_void,
+                            demote,
+                            raw_mmap::PROT_READ | raw_mmap::PROT_WRITE,
+                        ) == 0
+                    {
+                        if let Ok(mut guard) = POOL.lock() {
+                            if guard[idx].is_none() {
+                                guard[idx] = Some(Slab {
+                                    ptr: ptr as usize,
+                                    cap,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        raw_mmap::munmap(ptr as *mut std::ffi::c_void, cap);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", unix))]
+impl NativeCodeBuffer {
+    pub fn from_bytes(code: &[u8]) -> Result<Self, &'static str> {
+        Self::from_two_slices(code, &[])
+    }
+
+    /// Copy `part1` followed by `part2` directly into a strict-W^X executable mapping without
+    /// intermediate concatenation. Fills the trailing bytes of the final active page with `0xCC`
+    /// (`INT3`) and marks ONLY the active pages `PROT_READ | PROT_EXEC`.
+    pub fn from_two_slices(part1: &[u8], part2: &[u8]) -> Result<Self, &'static str> {
+        let total_len = part1.len().saturating_add(part2.len());
+        let page_size = 4096usize;
+        let exec_len = ((total_len.max(1) + page_size - 1) / page_size) * page_size;
+        unsafe {
+            let (ptr, cap) = code_pool::acquire_rw(exec_len)?;
+            if !part1.is_empty() {
+                std::ptr::copy_nonoverlapping(part1.as_ptr(), ptr, part1.len());
+            }
+            if !part2.is_empty() {
+                std::ptr::copy_nonoverlapping(part2.as_ptr(), ptr.add(part1.len()), part2.len());
+            }
+            // Poison any trailing bytes in the final active page with INT3 (`0xCC`) so recycled
+            // slabs can never expose stale tail gadgets.
+            let tail = exec_len - total_len;
+            if tail > 0 {
+                std::ptr::write_bytes(ptr.add(total_len), 0xCC, tail);
+            }
+            if raw_mmap::mprotect(
+                ptr as *mut std::ffi::c_void,
+                exec_len,
+                raw_mmap::PROT_READ | raw_mmap::PROT_EXEC,
+            ) != 0
+            {
+                raw_mmap::munmap(ptr as *mut std::ffi::c_void, cap);
                 return Err("mprotect W^X RX failed");
             }
             Ok(Self {
-                ptr: ptr as *mut u8,
-                len: code.len(),
+                ptr,
+                len: total_len,
                 cap,
             })
         }
@@ -1400,6 +1513,16 @@ impl NativeCodeBuffer {
         self.len == 0
     }
 
+    /// Read-only view of the sealed `PROT_READ | PROT_EXEC` machine code bytes.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
     /// Execute the verified native x86-64 code directly on hardware (`extern "C" fn(*mut JitContext)`).
     ///
     /// # Safety
@@ -1414,8 +1537,10 @@ impl NativeCodeBuffer {
 #[cfg(all(target_arch = "x86_64", unix))]
 impl Drop for NativeCodeBuffer {
     fn drop(&mut self) {
+        let page_size = 4096usize;
+        let exec_len = ((self.len.max(1) + page_size - 1) / page_size) * page_size;
         unsafe {
-            raw_mmap::munmap(self.ptr as *mut std::ffi::c_void, self.cap);
+            code_pool::release(self.ptr, self.cap, exec_len);
         }
     }
 }

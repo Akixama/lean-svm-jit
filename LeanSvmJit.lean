@@ -8,4 +8,5 @@ import LeanSvmJit.ElfX64
 import LeanSvmJit.SelfCompile
 import LeanSvmJit.BountyProofs
 import LeanSvmJit.BoundaryProofs
+import LeanSvmJit.DosAndTlbProofs
 import LeanSvmJit.Conformance

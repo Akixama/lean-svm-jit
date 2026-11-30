@@ -972,7 +972,10 @@ pub unsafe fn exec_x64_bytes(
     let code_base = code.as_ptr() as u64;
     let code_end = code_base + code.len() as u64;
 
-    let mut host_stack = [0u64; 256];
+    #[repr(align(16))]
+    struct AlignedHostStack([u64; 256]);
+    let mut host_stack_buf = AlignedHostStack([0u64; 256]);
+    let host_stack = &mut host_stack_buf.0;
     let mut sp_idx: usize = 255;
     host_stack[sp_idx] = SENTINEL_RET;
     let stack_base = host_stack.as_ptr() as u64;

@@ -2300,7 +2300,7 @@ unsafe impl Send for LazySbpfArena {}
 
 #[cfg(all(target_arch = "x86_64", unix))]
 impl LazySbpfArena {
-    const ARENA_CAP_BYTES: usize = 2 * 1024 * 1024;
+    const ARENA_CAP_BYTES: usize = 4 * 1024 * 1024;
 
     fn init(cfg: SbpfCompileConfig, num_slots: usize) -> Result<Self, SbpfCompileError> {
         let mut arena = x64::FixedNativeArena::new(Self::ARENA_CAP_BYTES)
@@ -2989,7 +2989,7 @@ impl SbpfCompiledProgram {
                         if let Some(u) = guard.get(&key) {
                             Arc::clone(u)
                         } else {
-                            const MAX_ADHOC_CACHE_ENTRIES: usize = 1024;
+                            const MAX_ADHOC_CACHE_ENTRIES: usize = 16_384;
                             if guard.len() >= MAX_ADHOC_CACHE_ENTRIES {
                                 guard.clear();
                             }

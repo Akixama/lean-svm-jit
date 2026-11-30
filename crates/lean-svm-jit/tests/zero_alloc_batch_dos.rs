@@ -297,3 +297,94 @@ fn prove_zero_alloc_fixed_batch_cache_under_adversarial_dos() {
     assert_eq!(cache.stats.mmaps, 1, "FixedBatchJitCache MUST use strictly 1 upfront mmap!");
     assert!(cache.stats.slot_evictions >= 20, "should have exercised LRU slot evictions!");
 }
+
+/// Build a multi-block program with `n_blocks` distinct basic blocks that jumps across ALL of
+/// them (by reading `r2 = [r1+8]` or executing a chain of conditional jumps) and writes `tag`
+/// at `[r1+0]`. Used to intentionally overflow `dirty_cap` and verify zero stale-PC escape on
+/// upgrade, LRU eviction, or ISA version change!
+fn build_multiblock_tag_prog(ver: Version, n_blocks: usize, tag: i32) -> VerifiedProgram {
+    let mut text = Vec::new();
+    // r2 = 0
+    text.extend_from_slice(&insn(0xb7, 2, 0, 0, 0));
+    // Chain `n_blocks` conditional-branch blocks (`jeq r2, 999, +0` -> always falls through,
+    // making every `add64_imm` a distinct basic block leader!).
+    for _ in 0..n_blocks {
+        // jeq r2, 999, +0 (forces new basic block at next slot)
+        text.extend_from_slice(&insn(0x15, 2, 0, 0, 999));
+        // add64 r2, 1
+        text.extend_from_slice(&insn(0x07, 2, 0, 0, 1));
+    }
+    // r3 = tag + r2; [r1+0] = r3; r0 = 0; exit
+    text.extend_from_slice(&insn(0xb7, 3, 0, 0, tag));
+    text.extend_from_slice(&insn(0x0f, 3, 2, 0, 0));
+    text.extend_from_slice(&insn(0x7b, 1, 3, 0, 0));
+    text.extend_from_slice(&insn(0xb7, 0, 0, 0, 0));
+    text.extend_from_slice(&insn(0x95, 0, 0, 0, 0));
+    verify_program(ver, &text, 0).unwrap()
+}
+
+#[test]
+fn adversarial_jit_cache_dirty_overflow_and_version_isolation() {
+    // Tiny `dirty_pool_cap = 4` across `max_programs = 1` -> `dirty_cap = 4`, while each program
+    // executes 24 distinct basic blocks (6x `dirty_cap`!), forcing `dirty_overflowed = true`!
+    let cfg = FixedBatchConfig {
+        max_programs: 1,
+        pc_table_pool_slots: 1024,
+        dirty_pool_cap: 4,
+        backpatch_pool_cap: 16,
+        code_arena_bytes: 2 * 1024 * 1024,
+        stack_bytes: 64 * 8192,
+        heap_bytes: 32 * 1024,
+        input_bytes: 4096,
+    };
+    let mut cache = FixedBatchJitCache::new(cfg).unwrap();
+
+    let n_blocks = 24usize;
+    let prog_a_v1 = build_multiblock_tag_prog(Version::V3, n_blocks, 1000);
+    let prog_a_v2 = build_multiblock_tag_prog(Version::V3, n_blocks, 2000);
+    let prog_b_v3 = build_multiblock_tag_prog(Version::V3, n_blocks, 3000);
+    let prog_b_v0 = build_multiblock_tag_prog(Version::V0, n_blocks, 4000);
+
+    let pid_a = [0xAAu8; 32];
+    let pid_b = [0xBBu8; 32];
+
+    // 1. Run Program A (epoch 1) -> overflows `dirty_cap = 4`!
+    cache.input_buf[..16].fill(0);
+    let ec1 = unsafe {
+        cache
+            .execute_borrowed_tx(&pid_a, 1, &prog_a_v1, &[], 0, 100_000, 16, syscall_trampoline, std::ptr::null_mut())
+            .unwrap()
+    };
+    assert_eq!(ec1, ExitCode::Ok);
+    assert_eq!(u64::from_le_bytes(cache.input_buf[0..8].try_into().unwrap()), 1000 + n_blocks as u64);
+
+    // 2. Upgrade Program A (epoch 2, SAME slot & slice!) -> MUST NOT execute stale v1 blocks!
+    cache.input_buf[..16].fill(0);
+    let ec2 = unsafe {
+        cache
+            .execute_borrowed_tx(&pid_a, 2, &prog_a_v2, &[], 0, 100_000, 16, syscall_trampoline, std::ptr::null_mut())
+            .unwrap()
+    };
+    assert_eq!(ec2, ExitCode::Ok);
+    assert_eq!(u64::from_le_bytes(cache.input_buf[0..8].try_into().unwrap()), 2000 + n_blocks as u64);
+
+    // 3. Evict Program A via LRU with Program B (SAME slot & reused PC slice!) -> MUST NOT escape to A!
+    cache.input_buf[..16].fill(0);
+    let ec3 = unsafe {
+        cache
+            .execute_borrowed_tx(&pid_b, 1, &prog_b_v3, &[], 0, 100_000, 16, syscall_trampoline, std::ptr::null_mut())
+            .unwrap()
+    };
+    assert_eq!(ec3, ExitCode::Ok);
+    assert_eq!(u64::from_le_bytes(cache.input_buf[0..8].try_into().unwrap()), 3000 + n_blocks as u64);
+
+    // 4. Same `(pid_b, epoch=1)` under a DIFFERENT sBPF Version (V0 vs V3) -> MUST invalidate!
+    cache.input_buf[..16].fill(0);
+    let ec4 = unsafe {
+        cache
+            .execute_borrowed_tx(&pid_b, 1, &prog_b_v0, &[], 0, 100_000, 16, syscall_trampoline, std::ptr::null_mut())
+            .unwrap()
+    };
+    assert_eq!(ec4, ExitCode::Ok);
+    assert_eq!(u64::from_le_bytes(cache.input_buf[0..8].try_into().unwrap()), 4000 + n_blocks as u64);
+}

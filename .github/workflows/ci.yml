@@ -91,6 +91,13 @@ jobs:
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_strict_wx_state_machine
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_cfi_callx_and_ret_no_rop
           #print axioms LeanSvmJit.DosAndTlbProofs.jit_cache_and_tlb_oblivious_determinism
+          #print axioms LeanSvmJit.AdversarialProofs.zeroSlotPcs_wipes_all
+          #print axioms LeanSvmJit.AdversarialProofs.jit_cache_no_escape_cross_program_and_upgrade
+          #print axioms LeanSvmJit.AdversarialProofs.jit_no_rce_spray_or_host_escape_both_modes
+          #print axioms LeanSvmJit.AdversarialProofs.jit_eager_lazy_cache_determinism_no_fork
+          #print axioms LeanSvmJit.AdversarialProofs.jit_tlb_cpi_ix_tx_boundary_isolation
+          #print axioms LeanSvmJit.AdversarialProofs.jit_adversarial_dos_bounds_both_modes
+          #print axioms LeanSvmJit.AdversarialProofs.master_adversarial_svm_security
           EOF
           ! grep -q "sorryAx" /tmp/axioms.txt
 

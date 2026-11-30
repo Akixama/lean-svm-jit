@@ -2244,6 +2244,9 @@ pub struct FixedCacheSlot {
     pub occupied: bool,
     pub program_id: [u8; 32],
     pub program_epoch: u64,
+    pub version: u8,
+    pub num_slots: usize,
+    pub entry_pc: usize,
     pub cache_epoch: u64,
     pub last_used: u64,
     pub pc_base: usize,
@@ -2251,6 +2254,7 @@ pub struct FixedCacheSlot {
     pub dirty_base: usize,
     pub dirty_len: usize,
     pub dirty_cap: usize,
+    pub dirty_overflowed: bool,
     pub bp_base: usize,
     pub bp_len: usize,
     pub bp_cap: usize,
@@ -2412,6 +2416,7 @@ impl FixedBatchJitCache {
         for s in self.slots.iter_mut() {
             s.occupied = false;
             s.dirty_len = 0;
+            s.dirty_overflowed = false;
             s.bp_len = 0;
         }
         #[cfg(all(target_arch = "x86_64", unix))]
@@ -2431,26 +2436,39 @@ impl FixedBatchJitCache {
 
     fn zero_slot_pcs(&mut self, slot_idx: usize) {
         let s = self.slots[slot_idx];
-        for i in 0..s.dirty_len {
-            let pc = self.dirty_pool[s.dirty_base + i];
-            self.pc_table_pool[s.pc_base + pc] = 0;
+        if s.dirty_overflowed {
+            // Defense against cross-program stale-pointer escape when a program executes more
+            // distinct basic blocks than `dirty_cap`: wipe the ENTIRE slice deterministically.
+            self.pc_table_pool[s.pc_base..s.pc_base + s.pc_cap].fill(0);
             #[cfg(not(all(target_arch = "x86_64", unix)))]
             {
-                self.emu_trace_ranges[s.pc_base + pc] = (0, 0);
+                self.emu_trace_ranges[s.pc_base..s.pc_base + s.pc_cap].fill((0, 0));
+            }
+        } else {
+            for i in 0..s.dirty_len {
+                let pc = self.dirty_pool[s.dirty_base + i];
+                self.pc_table_pool[s.pc_base + pc] = 0;
+                #[cfg(not(all(target_arch = "x86_64", unix)))]
+                {
+                    self.emu_trace_ranges[s.pc_base + pc] = (0, 0);
+                }
             }
         }
         self.slots[slot_idx].dirty_len = 0;
+        self.slots[slot_idx].dirty_overflowed = false;
         self.slots[slot_idx].bp_len = 0;
     }
 
-    /// Look up or bind `(program_id, program_epoch)` into a fixed cache slot with ZERO heap
-    /// allocations (handling cache hit, program upgrade invalidation, LRU eviction, or
-    /// deterministic fixed-pool wrap cleanly!).
+    /// Look up or bind `(program_id, program_epoch, version, num_slots, entry_pc)` into a fixed
+    /// cache slot with ZERO heap allocations (handling cache hit, program upgrade / version-change
+    /// invalidation, LRU eviction, or deterministic fixed-pool wrap cleanly!).
     fn bind_slot(
         &mut self,
         program_id: &[u8; 32],
         program_epoch: u64,
+        version: u8,
         num_slots: usize,
+        entry_pc: usize,
     ) -> Result<usize, FixedBatchError> {
         let needed_pcs = num_slots + 2;
         if needed_pcs > self.pc_table_pool.len() {
@@ -2463,15 +2481,24 @@ impl FixedBatchJitCache {
         for idx in 0..self.slots.len() {
             let s = self.slots[idx];
             if s.occupied && s.cache_epoch == self.cache_epoch && s.program_id == *program_id {
-                if s.program_epoch == program_epoch && needed_pcs <= s.pc_cap {
+                if s.program_epoch == program_epoch
+                    && s.version == version
+                    && s.num_slots == num_slots
+                    && s.entry_pc == entry_pc
+                    && needed_pcs <= s.pc_cap
+                {
                     self.slots[idx].last_used = tick;
                     return Ok(idx);
                 }
-                // Program upgraded! Immediately invalidate stale compiled traces in place.
+                // Program upgraded (or ISA version / layout changed)! Immediately wipe ALL stale
+                // compiled trace pointers in place (including full-slice wipe on `dirty_overflowed`).
                 self.stats.upgrade_invalidations += 1;
                 self.zero_slot_pcs(idx);
                 if needed_pcs <= s.pc_cap {
                     self.slots[idx].program_epoch = program_epoch;
+                    self.slots[idx].version = version;
+                    self.slots[idx].num_slots = num_slots;
+                    self.slots[idx].entry_pc = entry_pc;
                     self.slots[idx].last_used = tick;
                     return Ok(idx);
                 }
@@ -2505,6 +2532,9 @@ impl FixedBatchJitCache {
                 if needed_pcs <= self.slots[lru_idx].pc_cap {
                     self.slots[lru_idx].program_id = *program_id;
                     self.slots[lru_idx].program_epoch = program_epoch;
+                    self.slots[lru_idx].version = version;
+                    self.slots[lru_idx].num_slots = num_slots;
+                    self.slots[lru_idx].entry_pc = entry_pc;
                     self.slots[lru_idx].cache_epoch = self.cache_epoch;
                     self.slots[lru_idx].last_used = tick;
                     return Ok(lru_idx);
@@ -2537,6 +2567,9 @@ impl FixedBatchJitCache {
             occupied: true,
             program_id: *program_id,
             program_epoch,
+            version,
+            num_slots,
+            entry_pc,
             cache_epoch: self.cache_epoch,
             last_used: tick,
             pc_base,
@@ -2544,6 +2577,7 @@ impl FixedBatchJitCache {
             dirty_base,
             dirty_len: 0,
             dirty_cap,
+            dirty_overflowed: false,
             bp_base,
             bp_len: 0,
             bp_cap,
@@ -2580,7 +2614,9 @@ impl FixedBatchJitCache {
             return Err(FixedBatchError::StackExceedsFixedSlab);
         }
 
-        let mut slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+        let prog_ver = prog.version as u8;
+        let mut slot_idx =
+            self.bind_slot(program_id, program_epoch, prog_ver, prog.num_slots, prog.entry_pc)?;
 
         self.stack_buf[..req_stack].fill(0);
         self.heap_buf.fill(0);
@@ -2662,7 +2698,13 @@ impl FixedBatchJitCache {
                     if aligned_next + self.scratch.bytes.len().max(1) > self.arena.capacity() {
                         self.stats.arena_wraps += 1;
                         self.reset_all();
-                        slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+                        slot_idx = self.bind_slot(
+                            program_id,
+                            program_epoch,
+                            prog_ver,
+                            prog.num_slots,
+                            prog.entry_pc,
+                        )?;
                         let nb = self.slots[slot_idx].pc_base;
                         let nc = self.slots[slot_idx].pc_cap;
                         self.scratch.compile_trace(
@@ -2716,12 +2758,14 @@ impl FixedBatchJitCache {
 
                     for (t_idx, &t_pc) in self.scratch.trace_pcs.iter().enumerate() {
                         let b_addr = base_addr + (self.scratch.body_offs[t_idx] as u64);
-                        if self.pc_table_pool[s_pc_base + t_pc] == 0
-                            && self.slots[slot_idx].dirty_len < s_dirty_cap
-                        {
-                            let dl = self.slots[slot_idx].dirty_len;
-                            self.dirty_pool[s_dirty_base + dl] = t_pc;
-                            self.slots[slot_idx].dirty_len = dl + 1;
+                        if self.pc_table_pool[s_pc_base + t_pc] == 0 {
+                            if self.slots[slot_idx].dirty_len < s_dirty_cap {
+                                let dl = self.slots[slot_idx].dirty_len;
+                                self.dirty_pool[s_dirty_base + dl] = t_pc;
+                                self.slots[slot_idx].dirty_len = dl + 1;
+                            } else {
+                                self.slots[slot_idx].dirty_overflowed = true;
+                            }
                         }
                         self.pc_table_pool[s_pc_base + t_pc] = b_addr;
                     }
@@ -2777,7 +2821,13 @@ impl FixedBatchJitCache {
                     } else {
                         self.stats.arena_wraps += 1;
                         self.reset_all();
-                        slot_idx = self.bind_slot(program_id, program_epoch, prog.num_slots)?;
+                        slot_idx = self.bind_slot(
+                            program_id,
+                            program_epoch,
+                            prog_ver,
+                            prog.num_slots,
+                            prog.entry_pc,
+                        )?;
                         0
                     };
                     self.emu_slab[off..off + len].copy_from_slice(&self.scratch.bytes);
@@ -2793,6 +2843,8 @@ impl FixedBatchJitCache {
                         if dl < s_dirty_cap {
                             self.dirty_pool[s_dirty_base + dl] = cur_pc;
                             self.slots[slot_idx].dirty_len = dl + 1;
+                        } else {
+                            self.slots[slot_idx].dirty_overflowed = true;
                         }
                     }
                     let n_blks = self.scratch.trace_pcs.len();

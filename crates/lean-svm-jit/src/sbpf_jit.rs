@@ -1985,6 +1985,12 @@ impl SbpfCompiledProgram {
                     if let Some(u) = guard.get(&key) {
                         Arc::clone(u)
                     } else {
+                        // Hard DoS cap on lazy adhoc block cache: prevent unbounded `mmap` growth
+                        // against adversarial 100K-block programs while preserving 100% determinism.
+                        const MAX_ADHOC_CACHE_ENTRIES: usize = 1024;
+                        if guard.len() >= MAX_ADHOC_CACHE_ENTRIES {
+                            guard.clear();
+                        }
                         let compiled = Arc::new(
                             self.compile_adhoc_unit(cur_pc, single_step_mode)
                                 .expect("adhoc block compilation"),

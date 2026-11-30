@@ -9,4 +9,5 @@ import LeanSvmJit.SelfCompile
 import LeanSvmJit.BountyProofs
 import LeanSvmJit.BoundaryProofs
 import LeanSvmJit.DosAndTlbProofs
+import LeanSvmJit.AdversarialProofs
 import LeanSvmJit.Conformance

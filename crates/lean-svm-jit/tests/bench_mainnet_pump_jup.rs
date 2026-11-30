@@ -381,11 +381,32 @@ fn run_one_fixture(label: &str, bin_path: &Path) {
     let ag_us = (agave_ns as f64 / iters as f64) / 1e3;
     let lz_us = (lazy_ns as f64 / iters as f64) / 1e3;
     let eg_us = (eager_ns as f64 / iters as f64) / 1e3;
+    let lazy_first_us = t_lazy_first.as_secs_f64() * 1e6;
+    let lazy_compiled_after_warm: usize = lean_lazy
+        .engine
+        .programs
+        .values()
+        .map(|p| p.blocks_compiled())
+        .sum();
+    let extra_blocks = lazy_compiled_after_warm.saturating_sub(lazy_compiled);
     println!(
         "[WARM {iters}x ({})]: Agave={ag_us:.1}µs/tx | Lean-Lazy={lz_us:.1}µs/tx ({:.2}x) | Lean-Eager={eg_us:.1}µs/tx ({:.2}x)",
         std::env::consts::ARCH,
         ag_us / lz_us.max(0.001),
         ag_us / eg_us.max(0.001),
+    );
+    println!(
+        "[LAZY SANITY ({})]: cold_1st_exec={lazy_first_us:.1}µs -> warm={lz_us:.1}µs ({:.2}x faster warm than cold; warm_extra_blocks={extra_blocks})",
+        std::env::consts::ARCH,
+        lazy_first_us / lz_us.max(0.001),
+    );
+    assert_eq!(
+        lazy_compiled_after_warm, lazy_compiled,
+        "[{label}] sanity check failed: warm lazy replay compiled {extra_blocks} extra blocks!"
+    );
+    assert!(
+        lz_us < lazy_first_us,
+        "[{label}] sanity check failed: lazy warm ({lz_us:.1}µs) was not faster than cold 1st exec ({lazy_first_us:.1}µs)!"
     );
 }
 

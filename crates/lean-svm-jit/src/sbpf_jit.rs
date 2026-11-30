@@ -2573,7 +2573,7 @@ struct AssembledUnit {
 impl AssembledUnit {
     fn code_len(&self) -> usize {
         #[cfg(all(target_arch = "x86_64", unix))]
-        { self.native.code_len() }
+        { self.native.len() }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         { self.bytes.len() }
     }
@@ -2588,7 +2588,7 @@ impl AssembledUnit {
     fn mem_size(&self) -> usize {
         let code_mem = {
             #[cfg(all(target_arch = "x86_64", unix))]
-            { self.native.exec_len() }
+            { (self.native.len().max(1) + 4095) & !4095 }
             #[cfg(not(all(target_arch = "x86_64", unix)))]
             { self.bytes.len() }
         };
@@ -2616,7 +2616,7 @@ impl AssembledUnit {
         };
         #[cfg(all(target_arch = "x86_64", unix))]
         {
-            self.native.call_ctx(ctx as *mut SbpfJitContext as *mut u8);
+            self.native.call(ctx as *mut SbpfJitContext as *mut u8);
             Ok(())
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]

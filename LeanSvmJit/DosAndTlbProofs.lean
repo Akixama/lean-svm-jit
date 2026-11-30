@@ -264,6 +264,92 @@ theorem tlb_2level_sound_refines_unaligned_mapping
     have h2 := hSingleRo _ (hValid.2 (smallTlbBucket vmAddr)) r hr hRo hCovers
     simp [h1, h2]
 
+/-- Direct 4 GiB bit-shift non-account slot table (`slot = vmAddr >>> 32 < 4`: V3 rodata,
+    V0..V2 rodata, stack, heap) that skips BOTH the TLB hash AND `MemoryMapping` entirely! -/
+def FixedNonAccountSlots := Nat → TlbEntry
+
+/-- Valid non-account slot table: every slot `s < 4` is either `TlbEntry.empty` (e.g., V0 stack
+    frame gaps or unused slot) or an exact snapshot `TlbEntry.ofRegion r` of some live `r ∈ mapping`. -/
+def FixedSlotsValidFor (fixed : FixedNonAccountSlots) (mapping : List HostRegion) : Prop :=
+  ∀ s, s < 4 → fixed s = TlbEntry.empty ∨ ∃ r ∈ mapping, fixed s = TlbEntry.ofRegion r
+
+/-- Exact inline x86-64 fast-path lookup combining:
+    1. 1-shift (`slot = (vmAddr >>> 32).toNat < 4`) direct lookup into `fixed` (skips TLB & MemoryMapping!)
+    2. Fallback on miss or `slot ≥ 4` (accounts) to `TwoLevelTlb.lookup`! -/
+def fastShiftAndTlbLookup (fixed : FixedNonAccountSlots) (tlb : TwoLevelTlb)
+    (isStore : Bool) (vmAddr width : UInt64) : Option UInt64 :=
+  let slot := (vmAddr >>> 32).toNat
+  if slot < 4 then
+    match (fixed slot).probe isStore vmAddr width with
+    | some h => some h
+    | none   => tlb.lookup isStore vmAddr width
+  else
+    tlb.lookup isStore vmAddr width
+
+/-- **WHOLE THEOREM 1b (`non_account_shift_dispatch_sound`)**:
+    Special-casing non-account regions (`rodata`, `stack`, `heap`) via a single 1-instruction
+    bit-shift `vmAddr >>> 32 < 4` (skipping BOTH the software TLB hash AND `MemoryMapping`):
+    1. **100% Sound Refinement:** Whenever `fastShiftAndTlbLookup` hits, the returned host pointer
+       is BIT-FOR-BIT IDENTICAL to `unalignedMapFast mapping isStore vmAddr width` (even for
+       arbitrary unaligned `vaddr` within a slot!).
+    2. **Unconditional RO Store Rejection:** Any store to a read-only region ALWAYS misses
+       (`= none`), forcing it into `AccessViolationHandler` / `AccessViolation`. -/
+theorem non_account_shift_dispatch_sound
+    (mapping : List HostRegion) (fixed : FixedNonAccountSlots) (tlb : TwoLevelTlb)
+    (hDisj : RegionsDisjoint mapping)
+    (hFixed : FixedSlotsValidFor fixed mapping)
+    (hTlb : TlbValidFor tlb mapping)
+    (isStore : Bool) (vmAddr width : UInt64) (hw : width.toNat ≥ 1) :
+    (∀ hostAddr,
+      fastShiftAndTlbLookup fixed tlb isStore vmAddr width = some hostAddr →
+      unalignedMapFast mapping isStore vmAddr width = some hostAddr) ∧
+    (∀ r ∈ mapping,
+      r.writable = false →
+      (regionMapFast r false vmAddr width).isSome = true →
+      fastShiftAndTlbLookup fixed tlb true vmAddr width = none) := by
+  have hTlbSound := tlb_2level_sound_refines_unaligned_mapping mapping tlb hDisj hTlb
+    isStore vmAddr width hw
+  have hTlbRo := (tlb_2level_sound_refines_unaligned_mapping mapping tlb hDisj hTlb
+    true vmAddr width hw).2
+  refine ⟨?_, ?_⟩
+  · intro hostAddr hLook
+    unfold fastShiftAndTlbLookup at hLook
+    dsimp only at hLook
+    generalize (vmAddr >>> 32).toNat = slot at hLook
+    by_cases hSlot : slot < 4
+    · simp only [hSlot, ↓reduceIte] at hLook
+      cases hF : (fixed slot).probe isStore vmAddr width with
+      | some h1 =>
+        rw [hF] at hLook; injection hLook with hEq; subst hEq
+        rcases hFixed slot hSlot with hE | ⟨r, hr, hR⟩
+        · rw [hE, probe_empty_none isStore vmAddr width hw] at hF; cases hF
+        · rw [hR, probe_ofRegion_eq_regionMapFast r isStore vmAddr width hw] at hF
+          exact unalignedMapFast_of_mem_disjoint mapping hDisj r hr isStore vmAddr width h1 hw hF
+      | none =>
+        rw [hF] at hLook
+        exact hTlbSound.1 hostAddr hLook
+    · simp only [hSlot, ↓reduceIte] at hLook
+      exact hTlbSound.1 hostAddr hLook
+  · intro r hr hRo hCov
+    unfold fastShiftAndTlbLookup
+    dsimp only
+    have hTlbNone := hTlbRo r hr hRo hCov
+    generalize (vmAddr >>> 32).toNat = slot
+    by_cases hSlot : slot < 4
+    · simp only [hSlot, ↓reduceIte]
+      have hFNone : (fixed slot).probe true vmAddr width = none := by
+        rcases hFixed slot hSlot with hE | ⟨r', hr', hR⟩
+        · rw [hE]; exact probe_empty_none true vmAddr width hw
+        · rw [hR, probe_ofRegion_eq_regionMapFast r' true vmAddr width hw]
+          cases hP : regionMapFast r' true vmAddr width with
+          | none => rfl
+          | some h' =>
+            have ⟨hL', hW'⟩ := regionMapFast_store_implies_load r' vmAddr width h' hP
+            have hEq : r' = r := hDisj r' hr' r hr vmAddr width hw (by simp [hL']) hCov
+            subst hEq; rw [hRo] at hW'; cases hW'
+      rw [hFNone, hTlbNone]
+    · simp only [hSlot, ↓reduceIte]; exact hTlbNone
+
 /-! =========================================================================
     THEOREM 2: COW Redirect & TLB Invalidation (Zero Stale Pointers / No UAF)
     ========================================================================= -/

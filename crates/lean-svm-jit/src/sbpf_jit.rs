@@ -38,6 +38,7 @@ pub const CTX_FRAMES_PTR_OFF: i32 = 3376;
 pub const CTX_TLB_OFF: i32 = 3384;
 pub const CTX_SMALL_TLB_OFF: i32 = 5432;
 pub const CTX_SLOW_MEM_CALLS_OFF: i32 = 7480;
+pub const CTX_FIXED_REGIONS_OFF: i32 = 7488;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -140,6 +141,12 @@ pub struct SbpfJitContext {
     pub small_tlb: [TlbEntry; TLB_SIZE],  // offset 5432..7480
     /// Counter of host `MemoryMapping` slow-path calls (for diagnostics & benchmarking).
     pub slow_mem_calls: u64,              // offset 7480
+    /// Direct 4 GiB slot table (`slot = vm_addr >> 32 < 4`) for non-account regions:
+    /// `[0] = V3/V4 rodata`, `[1] = V0..V2 rodata`, `[2] = stack`, `[3] = heap`.
+    /// Populated ONLY when a slot contains a single contiguous non-COW `MemoryRegion` (empty
+    /// `read_len = write_len = 0` otherwise, e.g., V0 stack frame gaps). Lets non-account accesses
+    /// skip BOTH the software TLB hash AND `MemoryMapping` via a single `shr rcx, 32`!
+    pub fixed_regions: [TlbEntry; 4],     // offset 7488..7616
 }
 
 impl Default for SbpfJitContext {
@@ -165,6 +172,7 @@ impl Default for SbpfJitContext {
             tlb: [TlbEntry::default(); TLB_SIZE],
             small_tlb: [TlbEntry::default(); TLB_SIZE],
             slow_mem_calls: 0,
+            fixed_regions: [TlbEntry::default(); 4],
         }
     }
 }
@@ -899,13 +907,57 @@ fn emit_mem_access(
     let is_store = store_val.is_some();
     let done_lbl = e.fresh_label();
     let hit_lbl = e.fresh_label();
+    let fixed_miss_lbl = e.fresh_label();
+    let acct_tlb_lbl = e.fresh_label();
     let l2_probe_lbl = e.fresh_label();
     let slow_restore_lbl = e.fresh_label();
     let width_i32 = w.bytes() as i32;
+    let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
-    // Level-1 fast path: O(1) probe into 64-entry large-region TLB (`((va>>20)^(va>>28)) & 63`).
+    // Non-account fast path (`slot = vm_addr >> 32 < 4`: rodata / stack / heap):
+    // 1 bit-shift + direct 4-slot table lookup — skips BOTH the TLB hash AND `MemoryMapping`!
+    e.emit_all(&[
+        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rcx, 32),
+        X64Insn::CmpImm64(Reg::Rcx, 4),
+    ]);
+    e.jcc(Cond::Ae, acct_tlb_lbl);
+    e.emit_all(&[
+        X64Insn::ShlImm64(Reg::Rcx, 5),
+        X64Insn::AddRR64(Reg::Rcx, Reg::R15),
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
+        X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
+    ]);
+    e.jcc(Cond::B, fixed_miss_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, fixed_len_off),
+        X64Insn::CmpImm64(Reg::Rdx, width_i32),
+    ]);
+    e.jcc(Cond::B, fixed_miss_lbl);
+    e.emit_all(&[
+        X64Insn::SubImm64(Reg::Rdx, width_i32),
+        X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),
+    ]);
+    e.jcc(Cond::A, fixed_miss_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rcx, Reg::Rcx, CTX_FIXED_REGIONS_OFF + 24),
+        X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
+    ]);
+    e.jmp(hit_lbl);
+
+    // Non-account miss (e.g., V0 stack frame gaps, RO write, or custom multi-region slot):
+    // restore exact `vm_addr` and fall through to TLB -> `MemoryMapping`.
+    e.label(fixed_miss_lbl);
+    e.emit_all(&[
+        X64Insn::Load64(Reg::Rdx, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
+        X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
+    ]);
+
+    // Level-1 fast path (account regions `vm_addr >= 0x4_0000_0000` + multi-region fallback):
+    // O(1) probe into 64-entry large-region TLB (`((va>>20)^(va>>28)) & 63`).
+    e.label(acct_tlb_lbl);
     e.emit_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rcx, 20),
@@ -2050,6 +2102,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(SbpfJitContext, tlb) as i32, CTX_TLB_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, small_tlb) as i32, CTX_SMALL_TLB_OFF);
         assert_eq!(std::mem::offset_of!(SbpfJitContext, slow_mem_calls) as i32, CTX_SLOW_MEM_CALLS_OFF);
+        assert_eq!(std::mem::offset_of!(SbpfJitContext, fixed_regions) as i32, CTX_FIXED_REGIONS_OFF);
         assert_eq!(std::mem::size_of::<TlbEntry>(), 32);
     }
 }

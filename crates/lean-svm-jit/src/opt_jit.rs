@@ -269,53 +269,78 @@ fn emit_prologue(e: &mut OptEmitter) {
     emit_load_guest_regs(e);
 }
 
-/// Shared L1i-hot leaf helper for overflow-free 4-region guest bounds checking:
+/// Shared L1i-hot leaf helper for O(1) bit-shift (`slot = vm_addr >> 32`) guest bounds checking:
 /// Input: `rax = vm_addr`, `rcx = span_bytes`.
 /// Output: `rcx = host_ptr(rax)` (clobbers only `rax`/`rcx`/`rdx`; 0 guest regs touched).
+/// Dispatches directly by 4 GiB Solana virtual address slot (`4=Input`, `2=Stack`, `3=Heap`,
+/// `0..2=Rodata` for reads) — ZERO region loop and ZERO miss restores!
 /// On out-of-bounds / RO-write fault: discards the 8-byte leaf return address via `pop rdx`
-/// (preserving exact host stack depth on BOTH native x86_64 and verified emulator) and jumps
-/// to `LBL_TRAP_ACCESS`.
+/// and jumps to `LBL_TRAP_ACCESS`.
 fn emit_mem_helper(e: &mut OptEmitter, is_store: bool) {
     e.label(if is_store { LBL_HELPER_MEM_WRITE } else { LBL_HELPER_MEM_READ });
-    let region_indices: &[usize] = if is_store { &[1, 0, 2] } else { &[1, 0, 2, 3] };
-    for &r_idx in region_indices {
-        let miss_lbl = e.fresh_label();
+    let trap_lbl = e.fresh_label();
+    let r_input_lbl = e.fresh_label();
+    let r_stack_lbl = e.fresh_label();
+    let r_heap_lbl = e.fresh_label();
+    let r_rodata_lbl = e.fresh_label();
+
+    // 1-instruction bit-shift dispatch on 4 GiB Solana address slot!
+    e.emit_all(&[
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 32),
+        X64Insn::CmpImm64(Reg::Rdx, 4),
+    ]);
+    e.jcc(Cond::E, r_input_lbl);
+    e.emit(X64Insn::CmpImm64(Reg::Rdx, 2));
+    e.jcc(Cond::E, r_stack_lbl);
+    e.emit(X64Insn::CmpImm64(Reg::Rdx, 3));
+    e.jcc(Cond::E, r_heap_lbl);
+    if !is_store {
+        e.emit(X64Insn::CmpImm64(Reg::Rdx, 2));
+        e.jcc(Cond::B, r_rodata_lbl);
+    }
+    e.label(trap_lbl);
+    e.emit(X64Insn::PopReg(Reg::Rdx));
+    e.jmp(LBL_TRAP_ACCESS);
+
+    let emit_single_region = |e: &mut OptEmitter, lbl: usize, r_idx: usize| {
         let r_off = CTX_REGIONS_OFF + (r_idx as i32) * REGION_STRIDE;
+        e.label(lbl);
         e.emit_all(&[
             X64Insn::Load64(Reg::Rdx, Reg::R15, r_off),
             X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
         ]);
-        e.jcc(Cond::B, miss_lbl);
+        e.jcc(Cond::B, trap_lbl);
         e.emit_all(&[
             X64Insn::Load64(Reg::Rdx, Reg::R15, r_off + 8),
             X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
         ]);
-        e.jcc(Cond::B, miss_lbl);
+        e.jcc(Cond::B, trap_lbl);
         e.emit_all(&[
             X64Insn::SubRR64(Reg::Rdx, Reg::Rcx),
             X64Insn::CmpRR64(Reg::Rax, Reg::Rdx),
         ]);
-        e.jcc(Cond::A, miss_lbl);
+        e.jcc(Cond::A, trap_lbl);
         if is_store {
             e.emit_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, r_off + 24),
                 X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc(Cond::E, miss_lbl);
+            e.jcc(Cond::E, trap_lbl);
         }
         e.emit_all(&[
             X64Insn::Load64(Reg::Rcx, Reg::R15, r_off + 16),
             X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
             X64Insn::Ret,
         ]);
-        e.label(miss_lbl);
-        e.emit_all(&[
-            X64Insn::Load64(Reg::Rdx, Reg::R15, r_off),
-            X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
-        ]);
+    };
+
+    emit_single_region(e, r_input_lbl, 1);
+    emit_single_region(e, r_stack_lbl, 0);
+    emit_single_region(e, r_heap_lbl, 2);
+    if !is_store {
+        emit_single_region(e, r_rodata_lbl, 3);
     }
-    e.emit(X64Insn::PopReg(Reg::Rdx));
-    e.jmp(LBL_TRAP_ACCESS);
 }
 
 fn emit_miss_stubs_and_epilogue(e: &mut OptEmitter) {

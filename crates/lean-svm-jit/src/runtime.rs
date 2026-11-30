@@ -11,8 +11,8 @@ use crate::builtins::{
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
 use crate::memory::{
-    deserialize_parameters, serialize_parameters, InvokeAccount, RuntimeAccount, MAX_CALL_DEPTH,
-    MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
+    deserialize_parameters, serialize_parameters_into, InvokeAccount, RuntimeAccount,
+    MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
 use crate::syscalls::{syscall_trampoline, ClockData, RentData, SyscallState};
@@ -56,6 +56,7 @@ pub struct SvmEngine {
     pub check_sigverify: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
+    input_pool: Vec<Vec<u8>>,
 }
 
 impl Default for SvmEngine {
@@ -79,6 +80,7 @@ impl SvmEngine {
             check_sigverify: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
+            input_pool: Vec::new(),
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
@@ -248,7 +250,8 @@ impl SvmEngine {
         return_data: &mut ([u8; 32], Vec<u8>),
         stack_height: usize,
     ) -> Result<(), ExecError> {
-        let mut ser = serialize_parameters(program_id, accounts, ix_data);
+        let pooled_in = self.input_pool.pop().unwrap_or_default();
+        let mut ser = serialize_parameters_into(pooled_in, program_id, accounts, ix_data);
 
         // Allocate stack & heap regions
         let frame_mult = if jit_prog.verified.version.stack_frame_gaps() {
@@ -436,15 +439,21 @@ impl SvmEngine {
         self.stack_pool.push(stack_buf);
         self.heap_pool.push(heap_buf);
 
-        let exit_code = exit_res.map_err(ExecError::HardwareTrap)?;
-        match exit_code {
+        let exit_code = match exit_res {
+            Ok(ec) => ec,
+            Err(trap) => {
+                self.input_pool.push(ser.buffer);
+                return Err(ExecError::HardwareTrap(trap));
+            }
+        };
+        let out = match exit_code {
             ExitCode::Ok => {
                 if ctx.regs[0] != 0 {
-                    return Err(ExecError::Custom(ctx.regs[0]));
+                    Err(ExecError::Custom(ctx.regs[0]))
+                } else {
+                    deserialize_parameters(program_id, &ser, accounts)
+                        .map_err(ExecError::RuntimeViolation)
                 }
-                deserialize_parameters(program_id, &ser, accounts)
-                    .map_err(ExecError::RuntimeViolation)?;
-                Ok(())
             }
             ExitCode::OutOfCompute => {
                 *cu_remaining = 0;
@@ -479,7 +488,9 @@ impl SvmEngine {
                     Err(ExecError::SyscallAbort)
                 }
             }
-        }
+        };
+        self.input_pool.push(ser.buffer);
+        out
     }
 
     /// Parse ComputeBudget instructions in a transaction to get its effective CU limit & heap size.

@@ -13,7 +13,8 @@
 //!    **0 heap allocations**!
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lean_svm_jit::opt_jit::{
     FixedBatchConfig, FixedBatchError, FixedBatchJitCache, MAX_TRACE_INSNS,
@@ -24,14 +25,21 @@ use lean_svm_jit::ExitCode;
 
 struct CountingAlloc;
 
-static TRACKING: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+}
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static REALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+#[inline]
+fn is_tracking() -> bool {
+    TRACKING.try_with(Cell::get).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if is_tracking() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
@@ -43,7 +51,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if is_tracking() {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         }
@@ -51,7 +59,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
+        if is_tracking() {
             REALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
         }
@@ -140,7 +148,7 @@ fn prove_zero_alloc_fixed_batch_cache_under_adversarial_dos() {
     ALLOC_COUNT.store(0, Ordering::SeqCst);
     REALLOC_COUNT.store(0, Ordering::SeqCst);
     ALLOC_BYTES.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
+    TRACKING.with(|t| t.set(true));
 
     // (a) Thrash 64 distinct programs × 4 rounds = 256 txs across an 8-slot fixed cache!
     for _round in 0..4 {
@@ -273,7 +281,7 @@ fn prove_zero_alloc_fixed_batch_cache_under_adversarial_dos() {
     }
     let mp_after = cache.mprotect_count();
 
-    TRACKING.store(false, Ordering::SeqCst);
+    TRACKING.with(|t| t.set(false));
 
     let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
     let reallocs = REALLOC_COUNT.load(Ordering::SeqCst);

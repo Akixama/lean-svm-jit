@@ -81,7 +81,28 @@ pub fn serialize_parameters(
     accounts: &[InvokeAccount],
     ix_data: &[u8],
 ) -> SerializedInput {
-    let mut buf = Vec::with_capacity(1024 + accounts.len() * (128 + MAX_PERMITTED_DATA_INCREASE));
+    serialize_parameters_into(Vec::new(), program_id, accounts, ix_data)
+}
+
+/// Serialize accounts, instruction data, and `program_id` into a caller-provided reusable buffer
+/// (eliminating per-CPI `malloc`/`free` churn while STILL explicitly zeroing all 10 KiB realloc
+/// slack and alignment padding bytes — zero dirty-buffer risk!).
+pub fn serialize_parameters_into(
+    mut buf: Vec<u8>,
+    program_id: &[u8; 32],
+    accounts: &[InvokeAccount],
+    ix_data: &[u8],
+) -> SerializedInput {
+    buf.clear();
+    let est: usize = 64
+        + ix_data.len()
+        + accounts
+            .iter()
+            .map(|a| 128 + a.account.data.len() + MAX_PERMITTED_DATA_INCREASE)
+            .sum::<usize>();
+    if buf.capacity() < est {
+        buf.reserve(est - buf.capacity());
+    }
     let mut metas: Vec<SerializedAccountMeta> = Vec::with_capacity(accounts.len());
 
     // Number of accounts (u64 LE)

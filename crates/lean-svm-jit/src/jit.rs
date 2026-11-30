@@ -1304,20 +1304,14 @@ impl CompiledUnit {
 
 struct LazyJitState {
     #[cfg(all(target_arch = "x86_64", unix))]
-    lazy_arena: x64::NativeArena,
-    #[cfg(all(target_arch = "x86_64", unix))]
-    lazy_entry_addrs: Vec<u64>,
-    #[cfg(all(target_arch = "x86_64", unix))]
-    lazy_body_addrs: Vec<u64>,
-    #[cfg(all(target_arch = "x86_64", unix))]
-    lazy_dirty_pcs: Vec<usize>,
+    engine: crate::opt_jit::LazyProgramEngine,
     #[cfg(not(all(target_arch = "x86_64", unix)))]
     lazy_blocks: HashMap<usize, std::sync::Arc<CompiledUnit>>,
 }
 
 /// Complete JIT-backed program engine supporting BOTH `JitMode::Eager` and `JitMode::OnTheFly`
-/// (direct block-chaining lazy basic-block JIT backed by a strict-W^X `NativeArena`, safely
-/// re-entrant across nested self-CPIs!).
+/// (trace-batched direct-backpatching lazy JIT backed by a strict-W^X arena, safely re-entrant
+/// across nested self-CPIs!).
 pub struct JitProgram {
     pub verified: VerifiedProgram,
     pub rodata: Vec<u8>,
@@ -1338,16 +1332,11 @@ impl JitProgram {
         let num_slots = verified.num_slots;
         let (eager_unit, blocks_compiled) = match mode {
             JitMode::Eager => {
-                let asm = compile_program(&verified);
+                let asm = crate::opt_jit::compile_program_opt(&verified);
                 let n = verified.blocks.len();
                 (Some(CompiledUnit::from_assembled(asm)?), n)
             }
             JitMode::OnTheFly => (None, 0),
-        };
-        #[cfg(all(target_arch = "x86_64", unix))]
-        let (lazy_entry_addrs, lazy_body_addrs) = match mode {
-            JitMode::Eager => (Vec::new(), Vec::new()),
-            JitMode::OnTheFly => (vec![0u64; num_slots], vec![0u64; num_slots + 2]),
         };
         let _ = num_slots;
         Ok(Self {
@@ -1358,13 +1347,10 @@ impl JitProgram {
             eager_unit,
             lazy: std::sync::Mutex::new(LazyJitState {
                 #[cfg(all(target_arch = "x86_64", unix))]
-                lazy_arena: x64::NativeArena::new(),
-                #[cfg(all(target_arch = "x86_64", unix))]
-                lazy_entry_addrs,
-                #[cfg(all(target_arch = "x86_64", unix))]
-                lazy_body_addrs,
-                #[cfg(all(target_arch = "x86_64", unix))]
-                lazy_dirty_pcs: Vec::new(),
+                engine: crate::opt_jit::LazyProgramEngine::new(match mode {
+                    JitMode::Eager => 0,
+                    JitMode::OnTheFly => num_slots,
+                }),
                 #[cfg(not(all(target_arch = "x86_64", unix)))]
                 lazy_blocks: HashMap::new(),
             }),
@@ -1383,12 +1369,7 @@ impl JitProgram {
         let mut st = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(all(target_arch = "x86_64", unix))]
         {
-            let dirty: Vec<usize> = std::mem::take(&mut st.lazy_dirty_pcs);
-            for pc in dirty {
-                st.lazy_entry_addrs[pc] = 0;
-                st.lazy_body_addrs[pc] = 0;
-            }
-            st.lazy_arena.reset();
+            st.engine.clear();
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
@@ -1398,7 +1379,7 @@ impl JitProgram {
     }
 
     /// Execute the program from `entry_pc` using either Eager native execution or
-    /// On-the-Fly direct block-chaining lazy basic-block JIT compilation (re-entrant safe!).
+    /// On-the-Fly trace-batched direct-backpatching lazy JIT compilation (re-entrant safe!).
     ///
     /// # Safety
     /// `ctx` must have valid stack, input, heap, and rodata host region pointers.
@@ -1426,35 +1407,33 @@ impl JitProgram {
                             ctx.exit_code = ExitCode::ExecutionOverrun as u32;
                             return Ok(ExitCode::ExecutionOverrun);
                         }
-                        let (entry_addr, callx_ptr) = {
+                        let (tramp_addr, body_addr, callx_ptr) = {
                             let mut st = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut ea = st.lazy_entry_addrs[cur_pc];
-                            if ea == 0 {
-                                let blk = match self.verified.pc_to_block[cur_pc] {
-                                    Some(blk_idx) => self.verified.blocks[blk_idx],
-                                    None => {
-                                        if self.verified.insns[cur_pc].is_none() {
-                                            ctx.exit_code = ExitCode::InvalidCallTarget as u32;
-                                            return Ok(ExitCode::InvalidCallTarget);
-                                        }
-                                        self.build_adhoc_block(cur_pc)
+                            match st.engine.get_or_compile(&self.verified, cur_pc) {
+                                Ok((ta, ba, cp, n_new)) => {
+                                    if n_new > 0 {
+                                        self.blocks_compiled
+                                            .fetch_add(n_new, std::sync::atomic::Ordering::Relaxed);
                                     }
-                                };
-                                let (bytes, body_off) = compile_basic_block_fast(&self.verified, blk);
-                                ea = st
-                                    .lazy_arena
-                                    .append(&bytes)
-                                    .expect("lazy arena W^X append");
-                                st.lazy_entry_addrs[cur_pc] = ea;
-                                st.lazy_body_addrs[cur_pc] = ea + (body_off as u64);
-                                st.lazy_dirty_pcs.push(cur_pc);
-                                self.blocks_compiled
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    st.engine.enter_frame();
+                                    (ta, ba, cp)
+                                }
+                                Err(code) => {
+                                    ctx.exit_code = code as u32;
+                                    return Ok(code);
+                                }
                             }
-                            (ea, st.lazy_body_addrs.as_ptr() as u64)
                         };
                         ctx.callx_table = callx_ptr;
-                        x64::NativeArena::call_addr(entry_addr, ctx as *mut JitContext as *mut u8);
+                        x64::FixedNativeArena::call_trampoline(
+                            tramp_addr,
+                            ctx as *mut JitContext as *mut u8,
+                            body_addr,
+                        );
+                        {
+                            let mut st = self.lazy.lock().unwrap_or_else(|e| e.into_inner());
+                            st.engine.exit_frame();
+                        }
                         if ctx.exit_code as i32 == EXIT_CODE_CONTINUE {
                             cur_pc = ctx.next_pc as usize;
                             continue;

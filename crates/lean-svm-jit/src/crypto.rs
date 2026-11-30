@@ -216,6 +216,7 @@ pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
             Fe([1, 0, 0, 0, 0])
         }
 
+        #[inline(always)]
         fn reduce(mut a: [u128; 5]) -> Self {
             let c0 = a[0] >> 51;
             a[1] += c0;
@@ -238,6 +239,7 @@ pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
             Fe([a[0] as u64, a[1] as u64, a[2] as u64, a[3] as u64, a[4] as u64])
         }
 
+        #[inline(always)]
         fn add(self, o: Self) -> Self {
             Self::reduce([
                 self.0[0] as u128 + o.0[0] as u128,
@@ -248,6 +250,7 @@ pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
             ])
         }
 
+        #[inline(always)]
         fn sub(self, o: Self) -> Self {
             // Add 2*p to avoid underflow: 2*p = [2*(2^51 - 19), 2*(2^51 - 1), ...]
             Self::reduce([
@@ -259,10 +262,12 @@ pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
             ])
         }
 
+        #[inline(always)]
         fn neg(self) -> Self {
             Fe([0, 0, 0, 0, 0]).sub(self)
         }
 
+        #[inline(always)]
         fn mul(self, o: Self) -> Self {
             let a = self.0;
             let b = o.0;
@@ -299,10 +304,31 @@ pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
             Self::reduce(t)
         }
 
+        /// Symmetric radix-2^51 squaring (15 muls instead of 25 — bit-identical to `self.mul(self)`!).
+        #[inline(always)]
         fn sq(self) -> Self {
-            self.mul(self)
+            let a0 = self.0[0] as u128;
+            let a1 = self.0[1] as u128;
+            let a2 = self.0[2] as u128;
+            let a3 = self.0[3] as u128;
+            let a4 = self.0[4] as u128;
+            let a0_2 = a0 * 2;
+            let a1_2 = a1 * 2;
+            let a1_38 = a1 * 38;
+            let a2_38 = a2 * 38;
+            let a3_19 = a3 * 19;
+            let a3_38 = a3 * 38;
+            let a4_19 = a4 * 19;
+            Self::reduce([
+                a0 * a0 + a1_38 * a4 + a2_38 * a3,
+                a0_2 * a1 + a2_38 * a4 + a3_19 * a3,
+                a0_2 * a2 + a1 * a1 + a3_38 * a4,
+                a0_2 * a3 + a1_2 * a2 + a4_19 * a4,
+                a0_2 * a4 + a1_2 * a3 + a2 * a2,
+            ])
         }
 
+        #[inline(always)]
         fn pow2k(mut self, k: u32) -> Self {
             for _ in 0..k {
                 self = self.sq();

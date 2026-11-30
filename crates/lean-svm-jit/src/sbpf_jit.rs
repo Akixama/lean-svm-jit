@@ -169,6 +169,51 @@ pub struct SbpfJitContext {
     pub compile_data: u64,                // offset 7640
 }
 
+impl SbpfJitContext {
+    /// Fast invocation constructor: initializes active header/register fields and zeroes
+    /// `tlb`, `small_tlb`, and `fixed_regions` **once** while leaving unused `regions` and
+    /// write-before-read `frames[call_depth..64]` unzeroed (saving ~3.2 KiB of redundant
+    /// `memset` per transaction compared to `Default::default()` + `sync_tlb`).
+    #[inline]
+    pub fn new_for_invoke(cu_remaining: i64, call_depth: u32, regs: &[u64; 11]) -> Self {
+        let mut uninit = std::mem::MaybeUninit::<Self>::uninit();
+        let ptr = uninit.as_mut_ptr();
+        unsafe {
+            std::ptr::addr_of_mut!((*ptr).cu_remaining).write(cu_remaining);
+            std::ptr::addr_of_mut!((*ptr).exit_code).write(0);
+            std::ptr::addr_of_mut!((*ptr).call_depth).write(call_depth);
+            std::ptr::addr_of_mut!((*ptr).next_pc).write(0);
+            std::ptr::addr_of_mut!((*ptr).syscall_or_op).write(0);
+            std::ptr::addr_of_mut!((*ptr).trampoline_ptr).write(0);
+            std::ptr::addr_of_mut!((*ptr).callx_table).write(0);
+            std::ptr::addr_of_mut!((*ptr).num_slots).write(0);
+            std::ptr::addr_of_mut!((*ptr).regs).write(*regs);
+            // If starting at nonzero call_depth, zero active frame slots; all higher slots are
+            // written in full by `LBL_PUSH_FRAME_HELPER` before any `exit` can read them.
+            if call_depth > 0 {
+                let n = (call_depth as usize).min(64);
+                let fp = std::ptr::addr_of_mut!((*ptr).frames) as *mut JitCallFrame;
+                std::ptr::write_bytes(fp, 0, n);
+            }
+            std::ptr::addr_of_mut!((*ptr).user_data).write(std::ptr::null_mut());
+            std::ptr::addr_of_mut!((*ptr).slow_mem_addr).write(0);
+            std::ptr::addr_of_mut!((*ptr).slow_mem_val).write(0);
+            std::ptr::addr_of_mut!((*ptr).cb_kind).write(0);
+            std::ptr::addr_of_mut!((*ptr).slow_mem_tail).write(0);
+            std::ptr::addr_of_mut!((*ptr).frames_ptr).write(0);
+            std::ptr::write_bytes(std::ptr::addr_of_mut!((*ptr).tlb), 0, 1);
+            std::ptr::write_bytes(std::ptr::addr_of_mut!((*ptr).small_tlb), 0, 1);
+            std::ptr::addr_of_mut!((*ptr).slow_mem_calls).write(0);
+            std::ptr::write_bytes(std::ptr::addr_of_mut!((*ptr).fixed_regions), 0, 1);
+            std::ptr::addr_of_mut!((*ptr).stack_bias).write(0);
+            std::ptr::addr_of_mut!((*ptr).host_rsp).write(0);
+            std::ptr::addr_of_mut!((*ptr).compile_cb).write(0);
+            std::ptr::addr_of_mut!((*ptr).compile_data).write(0);
+            uninit.assume_init()
+        }
+    }
+}
+
 impl Default for SbpfJitContext {
     fn default() -> Self {
         Self {
@@ -278,37 +323,49 @@ const PENDING_TAG: u32 = 0x8000_0000;
 #[cfg(all(target_arch = "x86_64", unix))]
 const PENDING_MASK: u32 = 0x7FFF_FFFF;
 
-const SYM_CACHE_EMPTY: i32 = i32::MIN;
-const SYM_CACHE_SYSCALL: i32 = -1;
-const SYM_CACHE_UNRESOLVED: i32 = -2;
+const SYM_CACHE_TAG_EMPTY: u8 = 0;
+const SYM_CACHE_TAG_SYSCALL: u8 = 1;
+const SYM_CACHE_TAG_INTERNAL: u8 = 2;
+const SYM_CACHE_TAG_UNRESOLVED: u8 = 3;
+
+#[derive(Clone, Copy)]
+struct SymCacheEntry {
+    hash: u32,
+    tag: u8,
+    val: u64,
+}
+
+impl SymCacheEntry {
+    const EMPTY: Self = Self {
+        hash: 0,
+        tag: SYM_CACHE_TAG_EMPTY,
+        val: 0,
+    };
+}
 
 #[inline(always)]
 fn resolve_call_cached(
-    cache: &mut [(u32, i32); 256],
+    cache: &mut [SymCacheEntry; 256],
     hash: u32,
-    lookup_syscall: &dyn Fn(u32) -> bool,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
-) -> i32 {
+) -> (u8, u64) {
     let idx = ((hash ^ (hash >> 16)) as usize) & 255;
-    let (k, v) = unsafe { *cache.get_unchecked(idx) };
-    if k == hash && v != SYM_CACHE_EMPTY {
-        return v;
+    let ent = unsafe { *cache.get_unchecked(idx) };
+    if ent.hash == hash && ent.tag != SYM_CACHE_TAG_EMPTY {
+        return (ent.tag, ent.val);
     }
-    let res = if lookup_syscall(hash) {
-        SYM_CACHE_SYSCALL
+    let (tag, val) = if let Some(target) = resolve_syscall(hash) {
+        (SYM_CACHE_TAG_SYSCALL, target)
     } else if let Some(pc) = lookup_internal(hash) {
-        if pc <= i32::MAX as usize {
-            pc as i32
-        } else {
-            SYM_CACHE_UNRESOLVED
-        }
+        (SYM_CACHE_TAG_INTERNAL, pc as u64)
     } else {
-        SYM_CACHE_UNRESOLVED
+        (SYM_CACHE_TAG_UNRESOLVED, 0)
     };
     unsafe {
-        *cache.get_unchecked_mut(idx) = (hash, res);
+        *cache.get_unchecked_mut(idx) = SymCacheEntry { hash, tag, val };
     }
-    res
+    (tag, val)
 }
 
 /// 256-byte lookup table: 1 iff opcode can affect basic-block boundaries
@@ -514,7 +571,7 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         dirty_pcs: Vec::with_capacity(512),
         block_entries: Vec::with_capacity(512),
         pending_nodes: Vec::with_capacity(1024),
-        sym_cache: [(0u32, SYM_CACHE_EMPTY); 256],
+        sym_cache: [SymCacheEntry::EMPTY; 256],
         batch_count: 0,
     })
 }
@@ -529,7 +586,7 @@ fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     a.dirty_pcs.clear();
     a.block_entries.clear();
     a.pending_nodes.clear();
-    a.sym_cache.fill((0u32, SYM_CACHE_EMPTY));
+    a.sym_cache.fill(SymCacheEntry::EMPTY);
     a.batch_count = 0;
     if a.pc_offsets.capacity() > MAX_POOLED_SLOTS {
         return;
@@ -1387,9 +1444,9 @@ fn scan_leaders(
     text: &[u8],
     num_slots: usize,
     entry_pc: usize,
-    lookup_syscall: &dyn Fn(u32) -> bool,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
-    sym_cache: &mut [(u32, i32); 256],
+    sym_cache: &mut [SymCacheEntry; 256],
 ) -> Result<(Vec<u64>, Vec<usize>), SbpfCompileError> {
     let mut leaders = vec![0u64; (num_slots + 63) / 64];
     let mut lddw_second_slots = Vec::new();
@@ -1439,9 +1496,10 @@ fn scan_leaders(
                         }
                     }
                 } else {
-                    let r = resolve_call_cached(sym_cache, imm_u, lookup_syscall, lookup_internal);
-                    if r >= 0 && (r as usize) < num_slots {
-                        set_bit(&mut leaders, r as usize);
+                    let (tag, val) =
+                        resolve_call_cached(sym_cache, imm_u, resolve_syscall, lookup_internal);
+                    if tag == SYM_CACHE_TAG_INTERNAL && (val as usize) < num_slots {
+                        set_bit(&mut leaders, val as usize);
                     }
                 }
                 if pc + 1 < num_slots {
@@ -2713,9 +2771,9 @@ fn emit_sbpf_insn(
     num_slots: usize,
     pc: usize,
     fallthrough_pc: Option<usize>,
-    lookup_syscall: &dyn Fn(u32) -> bool,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
-    sym_cache: Option<&mut [(u32, i32); 256]>,
+    sym_cache: Option<&mut [SymCacheEntry; 256]>,
     e: &mut FastEmitter,
 ) -> (usize, bool) {
     let ver = cfg.version;
@@ -3496,42 +3554,44 @@ fn emit_sbpf_insn(
 
         // ---- CALL_IMM / SYSCALL ----
         0x85 => {
-            let (is_syscall, call_tgt) = if !ver.static_syscalls() {
+            let (syscall_target, call_tgt) = if !ver.static_syscalls() {
                 if let Some(cache) = sym_cache {
-                    let r = resolve_call_cached(cache, imm_u, lookup_syscall, lookup_internal);
-                    if r == SYM_CACHE_SYSCALL {
-                        (true, None)
-                    } else if r >= 0 {
-                        (false, Some(r as usize))
+                    let (tag, val) =
+                        resolve_call_cached(cache, imm_u, resolve_syscall, lookup_internal);
+                    if tag == SYM_CACHE_TAG_SYSCALL {
+                        (Some(val), None)
+                    } else if tag == SYM_CACHE_TAG_INTERNAL {
+                        (None, Some(val as usize))
                     } else {
-                        (false, None)
+                        (None, None)
                     }
-                } else if lookup_syscall(imm_u) {
-                    (true, None)
+                } else if let Some(target) = resolve_syscall(imm_u) {
+                    (Some(target), None)
                 } else {
-                    (false, lookup_internal(imm_u))
+                    (None, lookup_internal(imm_u))
                 }
             } else if src == 0 {
-                let is_sys = if let Some(cache) = sym_cache {
-                    resolve_call_cached(cache, imm_u, lookup_syscall, &|_| None)
-                        == SYM_CACHE_SYSCALL
+                let sys_tgt = if let Some(cache) = sym_cache {
+                    let (tag, val) =
+                        resolve_call_cached(cache, imm_u, resolve_syscall, &|_| None);
+                    (tag == SYM_CACHE_TAG_SYSCALL).then_some(val)
                 } else {
-                    lookup_syscall(imm_u)
+                    resolve_syscall(imm_u)
                 };
-                (is_sys, None)
+                (sys_tgt, None)
             } else if src == 1 {
                 let tgt = (pc as i64).saturating_add(1).saturating_add(imm_s as i64);
                 if tgt >= 0 && (tgt as usize) < num_slots {
-                    (false, Some(tgt as usize))
+                    (None, Some(tgt as usize))
                 } else {
-                    (false, None)
+                    (None, None)
                 }
             } else {
-                (false, None)
+                (None, None)
             };
-            if is_syscall {
+            if let Some(target_payload) = syscall_target {
                 unsafe {
-                    e.fast_mov_imm32(Reg::Rax, imm_u);
+                    e.fast_mov_imm64(Reg::Rax, target_payload);
                     e.fast_mov_imm32(Reg::Rcx, pc as u32);
                 }
                 e.call_hot(LBL_SYSCALL_HELPER);
@@ -4395,9 +4455,9 @@ fn emit_loop_optimized_block(
     num_slots: usize,
     plan: &LoopPlan,
     fallthrough_pc: Option<usize>,
-    lookup_syscall: &dyn Fn(u32) -> bool,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
-    mut sym_cache: Option<&mut [(u32, i32); 256]>,
+    mut sym_cache: Option<&mut [SymCacheEntry; 256]>,
     e: &mut FastEmitter,
 ) {
     let start_pc = plan.start_pc;
@@ -4465,7 +4525,7 @@ fn emit_loop_optimized_block(
             num_slots,
             cur,
             None,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             sym_cache.as_deref_mut(),
             e,
@@ -4509,7 +4569,7 @@ fn emit_loop_optimized_block(
             num_slots,
             cur,
             None,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             sym_cache.as_deref_mut(),
             e,
@@ -4530,7 +4590,7 @@ fn find_fault_pc_in_block(
     insn_count: u32,
     rel_hot_off: u32,
     use_stack_fast: bool,
-    lookup_syscall: &dyn Fn(u32) -> bool,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
 ) -> (usize, u32) {
     let mut e = FastEmitter::new_compact(num_slots, false, use_stack_fast);
@@ -4549,7 +4609,7 @@ fn find_fault_pc_in_block(
             num_slots,
             cur,
             None,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             None,
             &mut e,
@@ -4727,8 +4787,8 @@ struct LazySbpfArena {
     block_entries: Vec<(u32, u32, u32)>,
     /// Flat intrusive linked-list nodes `(caller_arena_rel_off, next_tagged_head)`.
     pending_nodes: Vec<(u32, u32)>,
-    /// 2 KB L1-resident direct-mapped cache `(hash -> SYM_CACHE_SYSCALL | SYM_CACHE_UNRESOLVED | pc)`.
-    sym_cache: [(u32, i32); 256],
+    /// 4 KB L1-resident direct-mapped cache `(hash -> syscall target | internal pc | unresolved)`.
+    sym_cache: [SymCacheEntry; 256],
     batch_count: usize,
 }
 
@@ -4746,7 +4806,7 @@ impl LazySbpfArena {
         num_slots: usize,
         start_pc: usize,
         text: &[u8],
-        lookup_syscall: &dyn Fn(u32) -> bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<(Self, u64), SbpfCompileError> {
         let mut this = acquire_pooled_lazy_arena(num_slots)?;
@@ -4764,7 +4824,7 @@ impl LazySbpfArena {
             cfg,
             start_pc,
             text,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             !reuse_preamble,
             false,
@@ -4825,7 +4885,7 @@ impl LazySbpfArena {
         cfg: SbpfCompileConfig,
         start_pc: usize,
         text: &[u8],
-        lookup_syscall: &dyn Fn(u32) -> bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         allow_wrap: bool,
         allow_patch: bool,
@@ -4834,7 +4894,7 @@ impl LazySbpfArena {
             cfg,
             start_pc,
             text,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             false,
             allow_wrap,
@@ -4847,7 +4907,7 @@ impl LazySbpfArena {
         cfg: SbpfCompileConfig,
         start_pc: usize,
         text: &[u8],
-        lookup_syscall: &dyn Fn(u32) -> bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         include_preamble: bool,
         allow_wrap: bool,
@@ -4973,27 +5033,27 @@ impl LazySbpfArena {
                             let imm_u =
                                 u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
                             let (is_sys, call_tgt) = if !static_syscalls {
-                                let r = resolve_call_cached(
+                                let (tag, val) = resolve_call_cached(
                                     &mut self.sym_cache,
                                     imm_u,
-                                    lookup_syscall,
+                                    resolve_syscall,
                                     lookup_internal,
                                 );
-                                if r == SYM_CACHE_SYSCALL {
+                                if tag == SYM_CACHE_TAG_SYSCALL {
                                     (true, None)
-                                } else if r >= 0 {
-                                    (false, Some(r as usize))
+                                } else if tag == SYM_CACHE_TAG_INTERNAL {
+                                    (false, Some(val as usize))
                                 } else {
                                     (false, None)
                                 }
                             } else if src == 0 {
-                                let is_s = resolve_call_cached(
+                                let (tag, _) = resolve_call_cached(
                                     &mut self.sym_cache,
                                     imm_u,
-                                    lookup_syscall,
+                                    resolve_syscall,
                                     &|_| None,
-                                ) == SYM_CACHE_SYSCALL;
-                                (is_s, None)
+                                );
+                                (tag == SYM_CACHE_TAG_SYSCALL, None)
                             } else if src == 1 {
                                 let tgt = (cur as i64)
                                     .saturating_add(1)
@@ -5319,7 +5379,7 @@ impl LazySbpfArena {
                             n,
                             &plan,
                             next_leader,
-                            lookup_syscall,
+                            resolve_syscall,
                             lookup_internal,
                             Some(&mut self.sym_cache),
                             e,
@@ -5351,7 +5411,7 @@ impl LazySbpfArena {
                         n,
                         cur,
                         next_leader,
-                        lookup_syscall,
+                        resolve_syscall,
                         lookup_internal,
                         Some(&mut self.sym_cache),
                         e,
@@ -5528,7 +5588,7 @@ impl LazySbpfArena {
                     cfg,
                     start_pc,
                     text,
-                    lookup_syscall,
+                    resolve_syscall,
                     lookup_internal,
                     true,
                     false,
@@ -5543,7 +5603,7 @@ impl LazySbpfArena {
 struct LazyCompileEnv<'a> {
     prog: &'a SbpfCompiledProgram,
     text: &'a [u8],
-    lookup_syscall: &'a dyn Fn(u32) -> bool,
+    resolve_syscall: &'a dyn Fn(u32) -> Option<u64>,
     lookup_internal: &'a dyn Fn(u32) -> Option<usize>,
 }
 
@@ -5576,7 +5636,7 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
         env.prog.cfg,
         pc,
         env.text,
-        env.lookup_syscall,
+        env.resolve_syscall,
         env.lookup_internal,
         false,
         active <= 1,
@@ -5667,6 +5727,28 @@ impl SbpfCompiledProgram {
         lookup_syscall: &dyn Fn(u32) -> bool,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
+        Self::compile_borrowed_with_resolved_syscalls(
+            cfg,
+            text,
+            entry_pc,
+            lazy,
+            &|h| lookup_syscall(h).then_some(u64::from(h)),
+            lookup_internal,
+        )
+    }
+
+    /// Zero-copy compilation with **compile-time syscall target resolution**: `resolve_syscall(hash)`
+    /// returns `Some(target_u64)` (e.g. direct 64-bit `BuiltinFunction` pointer) baked directly
+    /// into emitted `movabs rax, target_u64` at every syscall site, eliminating per-call runtime
+    /// `FunctionRegistry::lookup_by_key` overhead!
+    pub fn compile_borrowed_with_resolved_syscalls(
+        cfg: SbpfCompileConfig,
+        text: &[u8],
+        entry_pc: usize,
+        lazy: bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
         if lazy || num_slots == 0 {
             return Ok(Self {
@@ -5682,13 +5764,13 @@ impl SbpfCompiledProgram {
             });
         }
 
-        let mut sym_cache = [(0u32, SYM_CACHE_EMPTY); 256];
+        let mut sym_cache = [SymCacheEntry::EMPTY; 256];
         let (leaders, lddw_second_slots) = scan_leaders(
             cfg.version,
             text,
             num_slots,
             entry_pc,
-            lookup_syscall,
+            resolve_syscall,
             lookup_internal,
             &mut sym_cache,
         )?;
@@ -5785,7 +5867,7 @@ impl SbpfCompiledProgram {
                     num_slots,
                     &plan,
                     ft,
-                    lookup_syscall,
+                    resolve_syscall,
                     lookup_internal,
                     Some(&mut sym_cache),
                     &mut e,
@@ -5816,7 +5898,7 @@ impl SbpfCompiledProgram {
                     num_slots,
                     cur,
                     ft,
-                    lookup_syscall,
+                    resolve_syscall,
                     lookup_internal,
                     Some(&mut sym_cache),
                     &mut e,
@@ -5941,7 +6023,7 @@ impl SbpfCompiledProgram {
         single_step: bool,
         use_stack_fast: bool,
         text: &[u8],
-        lookup_syscall: &dyn Fn(u32) -> bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<AssembledUnit, SbpfCompileError> {
         let n = self.num_slots;
@@ -5964,7 +6046,7 @@ impl SbpfCompiledProgram {
                 n,
                 cur,
                 None,
-                lookup_syscall,
+                resolve_syscall,
                 lookup_internal,
                 None,
                 &mut e,
@@ -6004,6 +6086,31 @@ impl SbpfCompiledProgram {
         start_pc: usize,
         text: &[u8],
         lookup_syscall: &dyn Fn(u32) -> bool,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+    ) -> Result<SbpfExitCode, x64::HardwareTrap> {
+        self.run_with_text_resolved_syscalls(
+            ctx,
+            start_pc,
+            text,
+            &|h| lookup_syscall(h).then_some(u64::from(h)),
+            lookup_internal,
+            trampoline,
+        )
+    }
+
+    /// Execute with **compile-time syscall target resolution**: `resolve_syscall(hash)` returns
+    /// the resolved 64-bit target baked directly into `ctx.syscall_or_op` at syscall callsites
+    /// (both eager and lazy paths).
+    ///
+    /// # Safety
+    /// `ctx` must hold valid host region pointers, `user_data`, and `trampoline`.
+    pub unsafe fn run_with_text_resolved_syscalls(
+        &self,
+        ctx: &mut SbpfJitContext,
+        start_pc: usize,
+        text: &[u8],
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         trampoline: unsafe extern "C" fn(u64) -> u32,
     ) -> Result<SbpfExitCode, x64::HardwareTrap> {
@@ -6096,7 +6203,7 @@ impl SbpfCompiledProgram {
                                     num_slots,
                                     cur_pc,
                                     text,
-                                    lookup_syscall,
+                                    resolve_syscall,
                                     lookup_internal,
                                 ) {
                                     Ok((a, body_addr)) => {
@@ -6125,7 +6232,7 @@ impl SbpfCompiledProgram {
                                         self.cfg,
                                         cur_pc,
                                         text,
-                                        lookup_syscall,
+                                        resolve_syscall,
                                         lookup_internal,
                                         allow_wrap,
                                         active == 0,
@@ -6155,7 +6262,7 @@ impl SbpfCompiledProgram {
                             let compile_env = LazyCompileEnv {
                                 prog: self,
                                 text,
-                                lookup_syscall,
+                                resolve_syscall,
                                 lookup_internal,
                             };
                             ctx.trampoline_ptr = trampoline as usize as u64;
@@ -6210,7 +6317,7 @@ impl SbpfCompiledProgram {
                                     single_step_mode,
                                     adhoc_stack_fast,
                                     text,
-                                    lookup_syscall,
+                                    resolve_syscall,
                                     lookup_internal,
                                 )
                                 .expect("adhoc block compilation"),
@@ -6295,7 +6402,7 @@ impl SbpfCompiledProgram {
                             ic,
                             ret_hot_off.saturating_sub(bo),
                             sf,
-                            lookup_syscall,
+                            resolve_syscall,
                             lookup_internal,
                         )
                     };
@@ -6324,7 +6431,7 @@ impl SbpfCompiledProgram {
                             ic,
                             ret_hot_off.saturating_sub(bo),
                             sf,
-                            lookup_syscall,
+                            resolve_syscall,
                             lookup_internal,
                         )
                     };
@@ -6672,5 +6779,58 @@ mod tests {
         let exit_ooc = unsafe { prog.run(&mut ctx_ooc, 0, fail_tramp) }.unwrap();
         assert_eq!(exit_ooc, SbpfExitCode::OutOfCompute);
         assert_eq!(ctx_ooc.cu_remaining, 0);
+    }
+
+    #[test]
+    fn test_compile_time_syscall_target_baked_into_movabs_rax() {
+        // sBPF v3 static syscall (opc=0x85, src=0, imm=0x207559bd) followed by exit (0x95).
+        let hash: u32 = 0x2075_59bd;
+        let resolved_ptr: u64 = 0x0000_5555_dead_beef;
+        let mut text = Vec::new();
+        text.extend_from_slice(&(((hash as u64) << 32) | 0x85u64).to_le_bytes());
+        text.extend_from_slice(&0x95u64.to_le_bytes());
+
+        let cfg = SbpfCompileConfig {
+            version: Version::V3,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+        };
+        let prog = SbpfCompiledProgram::compile_borrowed_with_resolved_syscalls(
+            cfg,
+            &text,
+            0,
+            false,
+            &|h| (h == hash).then_some(resolved_ptr),
+            &|_| None,
+        )
+        .unwrap();
+        let code = prog.machine_code_bytes();
+        // `movabs rax, 0x00005555deadbeef` = REX.W (0x48) + 0xB8 + little-endian 8-byte imm64
+        let mut needle = Vec::with_capacity(10);
+        needle.push(0x48);
+        needle.push(0xB8);
+        needle.extend_from_slice(&resolved_ptr.to_le_bytes());
+        assert!(
+            code.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "expected compile-time resolved 64-bit syscall pointer in emitted x86-64 code"
+        );
+    }
+
+    #[test]
+    fn test_new_for_invoke_initializes_active_fields_and_tlbs() {
+        let regs = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x2_0000_1000];
+        let ctx = SbpfJitContext::new_for_invoke(200_000, 0, &regs);
+        assert_eq!(ctx.cu_remaining, 200_000);
+        assert_eq!(ctx.exit_code, 0);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(ctx.next_pc, 0);
+        assert_eq!(ctx.syscall_or_op, 0);
+        assert_eq!(ctx.regs, regs);
+        assert_eq!(ctx.slow_mem_calls, 0);
+        assert_eq!(ctx.stack_bias, 0);
+        assert!(ctx.fixed_regions.iter().all(|e| e.read_len == 0 && e.write_len == 0));
+        assert!(ctx.tlb.iter().all(|e| e.read_len == 0 && e.write_len == 0));
+        assert!(ctx.small_tlb.iter().all(|e| e.read_len == 0 && e.write_len == 0));
     }
 }

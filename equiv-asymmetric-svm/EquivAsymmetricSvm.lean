@@ -1,4 +1,5 @@
 import EquivAsymmetricSvm.DirectMapMemoryEquiv
+import EquivAsymmetricSvm.OpCodegenEquiv
 import EquivAsymmetricSvm.VmJitEquiv
 import EquivAsymmetricSvm.OptPassFramework
 import EquivAsymmetricSvm.DeFiFundSafetyTransfer

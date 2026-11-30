@@ -14,17 +14,32 @@ cargo test --release --test conformance_and_safety -- --nocapture
 
 ---
 
-## 0A. Apples-to-Apples Direct Mapping (`UnalignedMemoryMapping`, 10 Accounts × 1 MiB) inside `solana-sbpf 0.28.0`
+## 0A. Real Mainnet Transactions (Pump.fun & Jupiter v6) & Direct Mapping (`UnalignedMemoryMapping`) inside `solana-sbpf 0.28.0`
 
-Measured on real `x86_64` Linux hardware inside [`aeyakovenko/sbpf`](https://github.com/aeyakovenko/sbpf) (**CI Run [`46325098688`](https://github.com/aeyakovenko/sbpf/actions/runs/46325098688/job/141541938021)**, commit `a6235c3`, `ubuntu-latest` `x86_64`) on the **exact same `EbpfVm` and exact same 24-region `UnalignedMemoryMapping`** (`aligned_memory_mapping = false`, 10 separate host buffers placed at odd prime unaligned byte offsets `[137, 149, 163, 173, 181, 191, 197, 211, 223, 229]`, plus RO→RW Copy-On-Write `AccessViolationHandler`). Uses `lean-svm-jit`'s **2-level inline O(1) software TLB** (`64 × 32B` L1 + `64 × 32B` L2, zero alignment assumptions, exact `MemoryMapping` slow-path fallback & refill):
+Measured on real `x86_64` Linux hardware inside [`aeyakovenko/sbpf`](https://github.com/aeyakovenko/sbpf) (**CI Run [`46375983524`](https://github.com/aeyakovenko/sbpf/actions/runs/46375983524/job/141703488944)**, `lean-svm-jit` `b79f99d` / `sbpf` `fee25a5`, `ubuntu-latest` `x86_64`) against stock Agave (`solana-sbpf 0.28.0`) and Parrot (`anza-xyz/sbpf parrot/perf`). Includes dual-mapped W^X `DualMappedLazyArena` (0 `mprotect`s), single-pass lazy emitter + Ball-Larus cold-block skip/branch inversion, pooled preamble reuse, **direct host stack `rbp` (`r10`) + `r10`-alias propagation**, **bytecode loop address-translation hoisting (`LBL_LOOP_RESOLVE_REGION`)**, **per-block same-address RMW CSE (`last_mem_rax`)**, and **exact zero-collision post-syscall TLB snapshots**.
 
-| Workload (`UnalignedMemoryMapping`, 24 regions, unaligned prime offsets) | CUs | `lean-jit` Slow Fallbacks | Inline Hit Rate | Stock Agave JIT (`src/jit.rs`) | `lean-svm-jit` (Inline 2-Level TLB) | **Real `x86_64` Speedup** |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **10 × 1 MiB unaligned ping-pong** (4,096 iters × 10 accts) | 253,976 | `10 / 122,900` | **99.99%** | 706.9 µs | **123.2 µs** | **5.74× faster** |
-| **10 × 1 MiB unaligned sequential scan+write** (10 MiB) | 1,310,784 | `20 / 327,690` | **99.99%** | 1,096.2 µs | **350.0 µs** | **3.13× faster** |
-| **10 × 1 MiB unaligned random load+store** (20k random) | 520,006 | `24 / 60,000` | **99.96%** | 527.7 µs | **172.0 µs** | **3.07× faster** |
-| **10 × 165 B unaligned small-acct ping-pong** (same 1 MiB page) | 104,024 | `6 / 60,020` | **99.99%** | 348.6 µs | **99.7 µs** | **3.50× faster** |
-| **10 × 1 MiB unaligned ping-pong + RO→RW COW handler** | 254,976 | `20 / 122,900` | **99.98%** | bit-exact PASS | bit-exact PASS | 10 COW redirects verified |
+### Real Mainnet Transactions (`bench_mainnet_pump_jup_sbpf` & `bench_parrot_pump_jup`, bit-exact CUs & SHA-256 post-state)
+
+| Real Mainnet Tx | Backend | CUs | Digest | Cold `jit + 1st` (`uncached_med`) | Warm Median | Emitted Code | Lazy Batches |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| **Pump.fun** (3 ELFs / 2.1 MiB) | Agave (`solana-sbpf`) | 61,190 | `29ceb80a` | `8.18 ms` (`5.32 ms`) | `193.2 µs` | `6,882,951 B` | — |
+| **Pump.fun** | Parrot (`parrot/perf`) | 61,190 | `29ceb80a` | `6.87 ms` | `213.7 µs` | `4,261,476 B` | — |
+| **Pump.fun** | `lean-svm-jit` Eager | 61,190 | `29ceb80a` | `9.59 ms` (`6.96 ms`) | `137.8 µs` (`1.40×` Agave) | `3,103,585 B` | — |
+| **Pump.fun** | **`lean-svm-jit` Lazy** | **61,190** | **`29ceb80a`** | **`1.22 ms` (`0.78 ms` — `8.8×` Parrot)** | **`136.0 µs` (`1.42×` Agave / `1.57×` Parrot)** | **`138,022 B`** | **`222`** |
+| **Jupiter v6** (6 ELFs / 4.5 MiB) | Agave (`solana-sbpf`) | 97,094 | `2487c083` | `14.54 ms` (`11.43 ms`) | `541.7 µs` | `13,603,097 B` | — |
+| **Jupiter v6** | Parrot (`parrot/perf`) | 97,094 | `2487c083` | `9.83 ms` | `582.9 µs` | `8,628,019 B` | — |
+| **Jupiter v6** | `lean-svm-jit` Eager | 97,094 | `2487c083` | `18.13 ms` (`15.77 ms`) | **`324.3 µs` (`1.67×` Agave / `1.80×` Parrot)** | `6,201,576 B` | — |
+| **Jupiter v6** | **`lean-svm-jit` Lazy** | **97,094** | **`2487c083`** | **`3.38 ms` (`2.58 ms` — `3.8×` Parrot)** | **`325.0 µs` (`1.67×` Agave / `1.79×` Parrot)** | **`458,726 B`** | **`745`** |
+
+### Apples-to-Apples Direct Mapping (`UnalignedMemoryMapping`, 24 regions, prime unaligned offsets `[137..229]` + RO→RW COW)
+
+| Workload (`bench_direct_mapping_10x1mb`, Run `46375983524`) | CUs | Slow Fallbacks | Inline Hit Rate | Stock Agave JIT | `lean-svm-jit` Eager | **`lean-svm-jit` Lazy (warm)** | **Real `x86_64` Speedup** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **10 × 1 MiB unaligned sequential scan+write** (loop-hoisted) | 1,310,784 | `1 / 327,690` | **100.00%** | `1,373.9 µs` | **`354.6 µs`** | **`354.6 µs`** (`355.8 µs` cold) | **`3.87×` faster** |
+| **10 × 165 B unaligned small-acct ping-pong** (same 1 MiB page) | 104,024 | `6 / 60,020` | **99.99%** | `373.7 µs` | **`45.7 µs`** | `58.9 µs` (`55.4 µs` cold) | **`8.18×` / `6.35×` faster** |
+| **10 × 1 MiB unaligned random load+store** (20k random) | 520,006 | `24 / 60,000` | **99.96%** | `917.4 µs` | **`173.9 µs`** | **`174.7 µs`** | **`5.27×` / `5.25×` faster** |
+| **10 × 1 MiB unaligned ping-pong** (Parrot: `888.1 µs` / `1.04×`) | 253,976 | `10 / 122,900` | **99.99%** | `944.5 µs` | `253.1 µs` | **`246.8 µs`** | **`3.83×` Agave / `3.60×` Parrot** |
+| **10 × 1 MiB unaligned ping-pong + RO→RW COW handler** | 254,976 | `30 / 122,900` | **99.98%** | bit-exact PASS | bit-exact PASS | bit-exact PASS | 10 COW redirects verified |
 
 - **436/436 official `solana-sbpf` tests** (including all 149 `tests/execution.rs` tests with 2,000,000-program `test_total_chaos` + `tests/exercise_instructions.rs`) pass on real `x86_64` CI across all 3 selectable backends (`SBPF_JIT_BACKEND=lean`, `lean-lazy`, `agave`).
 

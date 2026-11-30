@@ -1,9 +1,9 @@
 /-
   LeanSvmJit.DosAndTlbProofs
   ==========================
-  8 whole-system Safety, Direct-Mapping Software TLB, Algorithmic-Complexity DoS,
-  W^X / CFI Hardening, and Validator Consensus-Determinism Theorems (0 external deps,
-  0 `sorry`, 0 custom axioms):
+  12 whole-system Safety, Direct-Mapping Software TLB, Loop-Hoisting, RMW CSE,
+  Direct Host Stack, Algorithmic-Complexity DoS, W^X / CFI Hardening, and Validator
+  Consensus-Determinism Theorems (0 external deps, 0 `sorry`, 0 custom axioms):
 
     1. `tlb_2level_sound_refines_unaligned_mapping`    — 2-level inline O(1) software TLB
        (L1 1 MiB + L2 128 B buckets, zero alignment assumptions) refines `UnalignedMemoryMapping`
@@ -24,6 +24,15 @@
     8. `jit_cache_and_tlb_oblivious_determinism`       — Validator consensus fork-freedom:
        Eager vs Lazy, cold vs warm TLB/block cache, evictions, and arena wraps all yield the
        exact same observable `(ExitCode, r0, finalPc, cuConsumed, postMem)`.
+    9. `loop_preheader_hoist_sound`                    — Loop preheader `LBL_LOOP_RESOLVE_REGION`
+       translation hoisting refines `UnalignedMemoryMapping` bit-for-bit across all loop accesses
+       and unconditionally rejects RO/COW write loops.
+   10. `rmw_cse_write_guard_sound`                     — Per-block same-address RMW CSE
+       (`last_mem_rax` + `test rdx, rdx`) refines `UnalignedMemoryMapping` and never bypasses RO/COW.
+   11. `host_r10_stack_direct_sound`                   — Direct host stack pointer in `rbp` (`r10`)
+       + `r10`-alias offsets refine `UnalignedMemoryMapping` bit-for-bit.
+   12. `tlb_exact_snapshot_no_stale_after_syscall`     — Exact zero-collision post-syscall TLB
+       region-snapshot invalidation leaves zero stale host pointers or permissions across CPI/realloc/COW.
 -/
 import LeanSvmJit.BountyProofs
 
@@ -1302,5 +1311,358 @@ theorem jit_cache_and_tlb_oblivious_determinism
     exact jit_exact_step_ooc_refines_per_insn_metering budget endPc blk
   · intro ver pc insn s hNonTerm
     exact jit_eager_otf_nonterm_identical ver pc insn hNonTerm s
+
+/-! =========================================================================
+    THEOREM 9: Loop Preheader Address-Translation Hoisting Soundness
+    ========================================================================= -/
+
+/-- Exact mirror of `LBL_LOOP_RESOLVE_REGION` single-entry check (`sbpf_jit.rs`):
+    verifies `[loVm, loVm + spanLen)` fits inside `e` with `needsWrite` permission and
+    returns `host_bias = e.hostPtr - e.vaddr` (64-bit wrapping difference). -/
+def loopResolveEntry (e : TlbEntry) (needsWrite : Bool) (loVm spanLen : UInt64) : Option UInt64 :=
+  let lim := if needsWrite then e.writeLen else e.readLen
+  if loVm < e.vaddr then none
+  else
+    let off := loVm - e.vaddr
+    if lim < spanLen then none
+    else if off > lim - spanLen then none
+    else some (e.hostPtr - e.vaddr)
+
+/-- Exact 3-stage `LBL_LOOP_RESOLVE_REGION` lookup (`fixed_regions` -> L1 `tlb` -> L2 `small_tlb`). -/
+def loopResolveRegion (fixed : FixedNonAccountSlots) (tlb : TwoLevelTlb)
+    (needsWrite : Bool) (loVm spanLen : UInt64) : Option UInt64 :=
+  let slot := (loVm >>> 32).toNat
+  let fromFixed := if slot < 4 then loopResolveEntry (fixed slot) needsWrite loVm spanLen else none
+  match fromFixed with
+  | some b => some b
+  | none =>
+    match loopResolveEntry (tlb.l1 (tlbBucket loVm)) needsWrite loVm spanLen with
+    | some b => some b
+    | none => loopResolveEntry (tlb.l2 (smallTlbBucket loVm)) needsWrite loVm spanLen
+
+private theorem u64_add_sub_cancel_bias (vmAddr hostPtr vaddr : UInt64) :
+    vmAddr + (hostPtr - vaddr) = hostPtr + (vmAddr - vaddr) := by
+  apply UInt64.toBitVec_inj.mp
+  change vmAddr.toBitVec + (hostPtr.toBitVec - vaddr.toBitVec) =
+         hostPtr.toBitVec + (vmAddr.toBitVec - vaddr.toBitVec)
+  bv_omega
+
+private theorem loopResolveEntry_empty_none (needsWrite : Bool) (loVm spanLen : UInt64)
+    (hSpan : spanLen.toNat ≥ 1) :
+    loopResolveEntry TlbEntry.empty needsWrite loVm spanLen = none := by
+  unfold loopResolveEntry TlbEntry.empty
+  have hLt : (0 : UInt64) < spanLen := by change (0 : Nat) < spanLen.toNat; omega
+  cases needsWrite <;> simp [hLt]
+
+private theorem loopResolveEntry_ofRegion_subaccess
+    (r : HostRegion) (needsWrite : Bool) (loVm spanLen bias : UInt64)
+    (hSpan : spanLen.toNat ≥ 1)
+    (hRes : loopResolveEntry (TlbEntry.ofRegion r) needsWrite loVm spanLen = some bias)
+    (isStore : Bool) (vmAddr width : UInt64)
+    (hPerm : isStore = true → needsWrite = true)
+    (hInLo : loVm ≤ vmAddr)
+    (hWLeSpan : width ≤ spanLen)
+    (hInSpan : vmAddr - loVm ≤ spanLen - width) :
+    regionMapFast r isStore vmAddr width = some (vmAddr + bias) := by
+  unfold loopResolveEntry TlbEntry.ofRegion at hRes
+  have hNotLtBase : ¬ (loVm < r.vaddr) := by
+    intro h; simp [h] at hRes
+  simp only [hNotLtBase, ↓reduceIte] at hRes
+  have hLoGeBase : r.vaddr.toNat ≤ loVm.toNat := by
+    have : ¬ (loVm.toNat < r.vaddr.toNat) := hNotLtBase
+    omega
+  have hLimGeSpan : ¬ ((if needsWrite then (if r.writable then r.len else 0) else r.len) < spanLen) := by
+    intro h; simp [h] at hRes
+  simp only [hLimGeSpan, ↓reduceIte] at hRes
+  have hOffLe : ¬ (loVm - r.vaddr > (if needsWrite then (if r.writable then r.len else 0) else r.len) - spanLen) := by
+    intro h; simp [h] at hRes
+  simp only [hOffLe, ↓reduceIte] at hRes
+  injection hRes with hBias
+  subst hBias
+  have hWritable : needsWrite = true → r.writable = true := by
+    intro hNW
+    cases hW : r.writable with
+    | true => rfl
+    | false =>
+      simp only [hNW, hW, ↓reduceIte] at hLimGeSpan
+      have hLt : (0 : UInt64) < spanLen := by change (0 : Nat) < spanLen.toNat; omega
+      exact absurd hLt hLimGeSpan
+  have hStoreOk : (isStore && !r.writable) = false := by
+    cases isStore with
+    | false => rfl
+    | true => simp [hWritable (hPerm rfl)]
+  have hLimEqLen : (if needsWrite then (if r.writable then r.len else 0) else r.len) = r.len := by
+    cases hNW : needsWrite with
+    | false => rfl
+    | true => simp [hWritable hNW]
+  rw [hLimEqLen] at hLimGeSpan hOffLe
+  have hLenGeSpan : spanLen.toNat ≤ r.len.toNat := by
+    have : ¬ (r.len.toNat < spanLen.toNat) := hLimGeSpan
+    omega
+  have hWLeSpanN : width.toNat ≤ spanLen.toNat := hWLeSpan
+  have hLoLeVmN : loVm.toNat ≤ vmAddr.toNat := hInLo
+  have hSub1 : (loVm - r.vaddr).toNat = loVm.toNat - r.vaddr.toNat :=
+    UInt64.toNat_sub_of_le loVm r.vaddr hLoGeBase
+  have hSub2 : (r.len - spanLen).toNat = r.len.toNat - spanLen.toNat :=
+    UInt64.toNat_sub_of_le r.len spanLen hLenGeSpan
+  have hSub3 : (vmAddr - loVm).toNat = vmAddr.toNat - loVm.toNat :=
+    UInt64.toNat_sub_of_le vmAddr loVm hLoLeVmN
+  have hSub4 : (spanLen - width).toNat = spanLen.toNat - width.toNat :=
+    UInt64.toNat_sub_of_le spanLen width hWLeSpanN
+  have hOff1Le : loVm.toNat - r.vaddr.toNat ≤ r.len.toNat - spanLen.toNat := by
+    have : ¬ ((loVm - r.vaddr).toNat > (r.len - spanLen).toNat) := hOffLe
+    omega
+  have hOff2Le : vmAddr.toNat - loVm.toNat ≤ spanLen.toNat - width.toNat := by
+    have : (vmAddr - loVm).toNat ≤ (spanLen - width).toNat := hInSpan
+    omega
+  have hVmGeBase : r.vaddr.toNat ≤ vmAddr.toNat := by omega
+  have hLenGeW : width.toNat ≤ r.len.toNat := by omega
+  have hNotVmLt : ¬ (vmAddr < r.vaddr) := by
+    change ¬ (vmAddr.toNat < r.vaddr.toNat); omega
+  have hNotLenLt : ¬ (r.len < width) := by
+    change ¬ (r.len.toNat < width.toNat); omega
+  have hNotOffGt : ¬ (vmAddr - r.vaddr > r.len - width) := by
+    change ¬ ((vmAddr - r.vaddr).toNat > (r.len - width).toNat)
+    rw [UInt64.toNat_sub_of_le vmAddr r.vaddr hVmGeBase,
+        UInt64.toNat_sub_of_le r.len width hLenGeW]
+    omega
+  unfold regionMapFast
+  simp only [hStoreOk, Bool.false_eq_true, ↓reduceIte, hNotVmLt, hNotLenLt, hNotOffGt]
+  rw [u64_add_sub_cancel_bias]
+
+/-- **WHOLE THEOREM 9 (`loop_preheader_hoist_sound`)**:
+    Formal soundness of `lean-svm-jit`'s bytecode loop address-translation hoisting pass
+    (`analyze_memory_loop` + `emit_loop_preheader` + `LBL_LOOP_RESOLVE_REGION`):
+    1. **Zero-translation fast-loop refinement:** Whenever the preheader's `LBL_LOOP_RESOLVE_REGION`
+       resolves `[loVm, loVm + spanLen)` with `needsWrite` and returns `bias = host_ptr - vaddr`,
+       EVERY iteration access `(isStore, vmAddr, width ≥ 1)` inside `[loVm, loVm + spanLen)` (with
+       `isStore → needsWrite`) translates bit-for-bit to `vmAddr + bias` — identical to
+       `UnalignedMemoryMapping::map_fast` with ZERO per-iteration TLB lookups or bounds checks!
+    2. **Unconditional RO/COW loop rejection:** If a read-only/COW region `r ∈ mapping` covers
+       `[loVm, loVm + spanLen)`, any write loop (`needsWrite = true`) ALWAYS misses the preheader
+       (`= none`) and falls back to `slow_loop` (preserving exact `AccessViolation` / COW semantics)! -/
+theorem loop_preheader_hoist_sound
+    (mapping : List HostRegion) (fixed : FixedNonAccountSlots) (tlb : TwoLevelTlb)
+    (hDisj : RegionsDisjoint mapping)
+    (hFixed : FixedSlotsValidFor fixed mapping)
+    (hTlb : TlbValidFor tlb mapping)
+    (needsWrite : Bool) (loVm spanLen : UInt64) (hSpan : spanLen.toNat ≥ 1) :
+    (∀ bias,
+      loopResolveRegion fixed tlb needsWrite loVm spanLen = some bias →
+      ∀ isStore vmAddr width,
+        width.toNat ≥ 1 →
+        (isStore = true → needsWrite = true) →
+        loVm ≤ vmAddr →
+        width ≤ spanLen →
+        vmAddr - loVm ≤ spanLen - width →
+        unalignedMapFast mapping isStore vmAddr width = some (vmAddr + bias)) ∧
+    (∀ r ∈ mapping,
+      r.writable = false →
+      (regionMapFast r false loVm spanLen).isSome = true →
+      loopResolveRegion fixed tlb true loVm spanLen = none) := by
+  have hSingle : ∀ e, (e = TlbEntry.empty ∨ ∃ r ∈ mapping, e = TlbEntry.ofRegion r) →
+      ∀ bias, loopResolveEntry e needsWrite loVm spanLen = some bias →
+      ∀ isStore vmAddr width,
+        width.toNat ≥ 1 →
+        (isStore = true → needsWrite = true) →
+        loVm ≤ vmAddr →
+        width ≤ spanLen →
+        vmAddr - loVm ≤ spanLen - width →
+        unalignedMapFast mapping isStore vmAddr width = some (vmAddr + bias) := by
+    intro e hE bias hRes isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+    rcases hE with rfl | ⟨r, hr, rfl⟩
+    · rw [loopResolveEntry_empty_none needsWrite loVm spanLen hSpan] at hRes; cases hRes
+    · have hReg := loopResolveEntry_ofRegion_subaccess r needsWrite loVm spanLen bias hSpan hRes
+        isStore vmAddr width hPerm hInLo hWLe hInSpan
+      exact unalignedMapFast_of_mem_disjoint mapping hDisj r hr isStore vmAddr width (vmAddr + bias) hw hReg
+  have hSingleRo : ∀ e, (e = TlbEntry.empty ∨ ∃ r' ∈ mapping, e = TlbEntry.ofRegion r') →
+      ∀ r ∈ mapping, r.writable = false →
+      (regionMapFast r false loVm spanLen).isSome = true →
+      loopResolveEntry e true loVm spanLen = none := by
+    intro e hE r hr hRo hCov
+    rcases hE with rfl | ⟨r', hr', rfl⟩
+    · exact loopResolveEntry_empty_none true loVm spanLen hSpan
+    · cases hR : loopResolveEntry (TlbEntry.ofRegion r') true loVm spanLen with
+      | none => rfl
+      | some b =>
+        have hStore := loopResolveEntry_ofRegion_subaccess r' true loVm spanLen b hSpan hR
+          true loVm spanLen (fun _ => rfl) (UInt64.le_refl loVm) (UInt64.le_refl spanLen)
+          (by simp)
+        have ⟨hLoad, hWr⟩ := regionMapFast_store_implies_load r' loVm spanLen (loVm + b) hStore
+        have hEq : r' = r := hDisj r' hr' r hr loVm spanLen hSpan (by simp [hLoad]) hCov
+        subst hEq; rw [hRo] at hWr; cases hWr
+  refine ⟨?_, ?_⟩
+  · intro bias hRes isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+    unfold loopResolveRegion at hRes
+    dsimp only at hRes
+    by_cases hSlot : (loVm >>> 32).toNat < 4
+    · simp only [hSlot, ↓reduceIte] at hRes
+      cases hF : loopResolveEntry (fixed (loVm >>> 32).toNat) needsWrite loVm spanLen with
+      | some b =>
+        rw [hF] at hRes; injection hRes with hEq; subst hEq
+        exact hSingle _ (hFixed _ hSlot) b hF isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+      | none =>
+        rw [hF] at hRes
+        cases h1 : loopResolveEntry (tlb.l1 (tlbBucket loVm)) needsWrite loVm spanLen with
+        | some b =>
+          rw [h1] at hRes; injection hRes with hEq; subst hEq
+          exact hSingle _ (hTlb.1 _) b h1 isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+        | none =>
+          rw [h1] at hRes
+          exact hSingle _ (hTlb.2 _) bias hRes isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+    · simp only [hSlot, ↓reduceIte] at hRes
+      cases h1 : loopResolveEntry (tlb.l1 (tlbBucket loVm)) needsWrite loVm spanLen with
+      | some b =>
+        rw [h1] at hRes; injection hRes with hEq; subst hEq
+        exact hSingle _ (hTlb.1 _) b h1 isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+      | none =>
+        rw [h1] at hRes
+        exact hSingle _ (hTlb.2 _) bias hRes isStore vmAddr width hw hPerm hInLo hWLe hInSpan
+  · intro r hr hRo hCov
+    unfold loopResolveRegion
+    dsimp only
+    have h1 := hSingleRo _ (hTlb.1 (tlbBucket loVm)) r hr hRo hCov
+    have h2 := hSingleRo _ (hTlb.2 (smallTlbBucket loVm)) r hr hRo hCov
+    by_cases hSlot : (loVm >>> 32).toNat < 4
+    · have hF := hSingleRo _ (hFixed _ hSlot) r hr hRo hCov
+      simp only [hSlot, ↓reduceIte, hF, h1, h2]
+    · simp only [hSlot, ↓reduceIte, h1, h2]
+
+/-! =========================================================================
+    THEOREM 10: Per-Block Same-Address RMW CSE Soundness (`last_mem_rax`)
+    ========================================================================= -/
+
+/-- **WHOLE THEOREM 10 (`rmw_cse_write_guard_sound`)**:
+    Formal soundness of `lean-svm-jit`'s per-block same-address RMW host-pointer CSE
+    (`last_mem_rax` + `test rdx, rdx; jnz +skip` using `e.writeLen` returned in `Rdx` by `LBL_MEM_R_*`):
+    1. If a prior load hit a valid `TlbEntry.ofRegion r` (`r ∈ mapping`) at `(vmAddr, wLoad)`
+       returning `hostAddr`, and `e.writeLen ≠ 0`, then ANY subsequent store at the same `vmAddr`
+       with `1 ≤ wStore ≤ wLoad` translates to the **exact same `hostAddr`** in `unalignedMapFast`!
+    2. If `r.writable = false` (RO or COW), then `(TlbEntry.ofRegion r).writeLen = 0`, so
+       `test rdx, rdx; jnz +skip` NEVER skips `LBL_MEM_W_*`! -/
+theorem rmw_cse_write_guard_sound
+    (mapping : List HostRegion) (hDisj : RegionsDisjoint mapping)
+    (r : HostRegion) (hr : r ∈ mapping)
+    (vmAddr wLoad wStore hostAddr : UInt64)
+    (hwStore : wStore.toNat ≥ 1) (hwLe : wStore ≤ wLoad)
+    (hLoadHit : (TlbEntry.ofRegion r).probe false vmAddr wLoad = some hostAddr) :
+    ((TlbEntry.ofRegion r).writeLen ≠ 0 →
+      unalignedMapFast mapping true vmAddr wStore = some hostAddr) ∧
+    (r.writable = false → (TlbEntry.ofRegion r).writeLen = 0) := by
+  refine ⟨?_, ?_⟩
+  · intro hWnz
+    have hWr : r.writable = true := by
+      unfold TlbEntry.ofRegion at hWnz
+      cases hW : r.writable with
+      | true => rfl
+      | false => simp [hW] at hWnz
+    have hwLoad : wLoad.toNat ≥ 1 := by
+      have : wStore.toNat ≤ wLoad.toNat := hwLe
+      omega
+    rw [probe_ofRegion_eq_regionMapFast r false vmAddr wLoad hwLoad] at hLoadHit
+    unfold regionMapFast at hLoadHit
+    simp only [Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hLoadHit
+    have hNotLt : ¬ (vmAddr < r.vaddr) := by intro h; simp [h] at hLoadHit
+    simp only [hNotLt, ↓reduceIte] at hLoadHit
+    have hNotLenLt : ¬ (r.len < wLoad) := by intro h; simp [h] at hLoadHit
+    simp only [hNotLenLt, ↓reduceIte] at hLoadHit
+    have hNotOffGt : ¬ (vmAddr - r.vaddr > r.len - wLoad) := by intro h; simp [h] at hLoadHit
+    simp only [hNotOffGt, ↓reduceIte] at hLoadHit
+    injection hLoadHit with hHost
+    subst hHost
+    have hLenGeLoad : wLoad.toNat ≤ r.len.toNat := by
+      have : ¬ (r.len.toNat < wLoad.toNat) := hNotLenLt; omega
+    have hWLeN : wStore.toNat ≤ wLoad.toNat := hwLe
+    have hLenGeStore : wStore.toNat ≤ r.len.toNat := by omega
+    have hNotLenLtS : ¬ (r.len < wStore) := by change ¬ (r.len.toNat < wStore.toNat); omega
+    have hNotOffGtS : ¬ (vmAddr - r.vaddr > r.len - wStore) := by
+      change ¬ ((vmAddr - r.vaddr).toNat > (r.len - wStore).toNat)
+      have hOld : ¬ ((vmAddr - r.vaddr).toNat > (r.len - wLoad).toNat) := hNotOffGt
+      rw [UInt64.toNat_sub_of_le r.len wStore hLenGeStore]
+      rw [UInt64.toNat_sub_of_le r.len wLoad hLenGeLoad] at hOld
+      omega
+    have hStoreReg : regionMapFast r true vmAddr wStore = some (r.hostPtr + (vmAddr - r.vaddr)) := by
+      unfold regionMapFast
+      simp [hWr, hNotLt, hNotLenLtS, hNotOffGtS]
+    exact unalignedMapFast_of_mem_disjoint mapping hDisj r hr true vmAddr wStore _ hwStore hStoreReg
+  · intro hRo
+    simp [TlbEntry.ofRegion, hRo]
+
+/-! =========================================================================
+    THEOREM 11: Direct Host Stack Pointer in `rbp` (`r10`) Soundness
+    ========================================================================= -/
+
+/-- **WHOLE THEOREM 11 (`host_r10_stack_direct_sound`)**:
+    When `rbp = vmR10 + (rStack.hostPtr - rStack.vaddr)` (64-bit `stack_bias` for fixed-frame
+    sBPF `V0`/`V3`/`V4`), ANY direct `[rbp + off]` access (including via `r10`-alias registers
+    `rX = r10 + aliasOff`) produces the **exact host address** `rStack.hostPtr + ((vmR10 + off) - rStack.vaddr)`
+    and refines `unalignedMapFast mapping isStore (vmR10 + off) width` bit-for-bit whenever
+    `(vmR10 + off)` lies in-bounds of the writable stack region `rStack ∈ mapping`! -/
+theorem host_r10_stack_direct_sound
+    (mapping : List HostRegion) (hDisj : RegionsDisjoint mapping)
+    (rStack : HostRegion) (hr : rStack ∈ mapping) (hWritable : rStack.writable = true)
+    (vmR10 off width : UInt64) (hw : width.toNat ≥ 1)
+    (hGe : rStack.vaddr ≤ vmR10 + off)
+    (hLen : width ≤ rStack.len)
+    (hOff : (vmR10 + off) - rStack.vaddr ≤ rStack.len - width)
+    (isStore : Bool) :
+    let stackBias := rStack.hostPtr - rStack.vaddr
+    let rbp := vmR10 + stackBias
+    rbp + off = rStack.hostPtr + ((vmR10 + off) - rStack.vaddr) ∧
+    unalignedMapFast mapping isStore (vmR10 + off) width = some (rbp + off) := by
+  dsimp only
+  have hAddr : (vmR10 + (rStack.hostPtr - rStack.vaddr)) + off =
+               rStack.hostPtr + ((vmR10 + off) - rStack.vaddr) := by
+    apply UInt64.toBitVec_inj.mp
+    change (vmR10.toBitVec + (rStack.hostPtr.toBitVec - rStack.vaddr.toBitVec)) + off.toBitVec =
+           rStack.hostPtr.toBitVec + ((vmR10.toBitVec + off.toBitVec) - rStack.vaddr.toBitVec)
+    bv_omega
+  refine ⟨hAddr, ?_⟩
+  have hNotLt : ¬ (vmR10 + off < rStack.vaddr) := by
+    change ¬ ((vmR10 + off).toNat < rStack.vaddr.toNat)
+    have : rStack.vaddr.toNat ≤ (vmR10 + off).toNat := hGe; omega
+  have hNotLen : ¬ (rStack.len < width) := by
+    change ¬ (rStack.len.toNat < width.toNat)
+    have : width.toNat ≤ rStack.len.toNat := hLen; omega
+  have hNotOff : ¬ ((vmR10 + off) - rStack.vaddr > rStack.len - width) := by
+    change ¬ (((vmR10 + off) - rStack.vaddr).toNat > (rStack.len - width).toNat)
+    have : ((vmR10 + off) - rStack.vaddr).toNat ≤ (rStack.len - width).toNat := hOff; omega
+  have hReg : regionMapFast rStack isStore (vmR10 + off) width =
+              some ((vmR10 + (rStack.hostPtr - rStack.vaddr)) + off) := by
+    unfold regionMapFast
+    rw [hAddr]
+    cases isStore <;> simp [hWritable, hNotLt, hNotLen, hNotOff]
+  exact unalignedMapFast_of_mem_disjoint mapping hDisj rStack hr isStore (vmR10 + off) width _ hw hReg
+
+/-! =========================================================================
+    THEOREM 12: Exact Zero-Collision Syscall TLB Snapshot Invalidation
+    ========================================================================= -/
+
+/-- Exact zero-collision post-syscall TLB refresh (`lean_jit.rs`): skips `sync_tlb` if and only
+    if the post-syscall `MemoryMapping` region list equals the exact pre-syscall snapshot;
+    otherwise rebuilds the entire TLB from `newMapping`. -/
+def syncTlbIfSnapshotChanged (oldSnap newMapping : List HostRegion) (oldTlb : TwoLevelTlb) :
+    TwoLevelTlb :=
+  if oldSnap == newMapping then oldTlb else syncTlbFromList newMapping
+
+/-- **WHOLE THEOREM 12 (`tlb_exact_snapshot_no_stale_after_syscall`)**:
+    Zero-collision post-syscall TLB soundness across CPI, account realloc, and COW mutations:
+    given ANY pre-syscall `TlbValidFor oldTlb oldSnap` and ANY post-syscall `newMapping`,
+    `syncTlbIfSnapshotChanged oldSnap newMapping oldTlb` ALWAYS satisfies `TlbValidFor · newMapping`
+    with ZERO hash-collision assumptions and ZERO stale host pointers or permissions! -/
+theorem tlb_exact_snapshot_no_stale_after_syscall
+    (oldSnap newMapping : List HostRegion) (oldTlb : TwoLevelTlb)
+    (hOldValid : TlbValidFor oldTlb oldSnap) :
+    TlbValidFor (syncTlbIfSnapshotChanged oldSnap newMapping oldTlb) newMapping := by
+  unfold syncTlbIfSnapshotChanged
+  by_cases hEq : (oldSnap == newMapping) = true
+  · simp only [hEq, ↓reduceIte]
+    have hListEq : oldSnap = newMapping := eq_of_beq hEq
+    subst hListEq
+    exact hOldValid
+  · simp only [hEq, Bool.false_eq_true, ↓reduceIte]
+    have hEmptyValid : TlbValidFor { l1 := fun _ => TlbEntry.empty, l2 := fun _ => TlbEntry.empty } newMapping :=
+      ⟨fun _ => Or.inl rfl, fun _ => Or.inl rfl⟩
+    exact syncTlb_foldl_valid newMapping newMapping _ (fun _ hr => hr) hEmptyValid
 
 end LeanSvmJit.DosAndTlbProofs

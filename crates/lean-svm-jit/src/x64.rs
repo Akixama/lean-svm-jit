@@ -1812,32 +1812,76 @@ impl FixedNativeArena {
             self.mprotect_count += 1;
             self.used = off + code.len();
 
-            // Backpatch any existing arena `jmp rel32` sites targeting blocks in this new trace!
+            // Backpatch any existing arena `jmp rel32` sites targeting blocks in this new trace,
+            // coalescing contiguous/same-page sites into minimal strict-W^X `mprotect` windows!
             // (Skip if arena just wrapped, since all prior blocks were invalidated.)
             if !wrapped && !incoming_patches.is_empty() {
-                for &(arena_rel_off, target_code_off) in incoming_patches {
-                    if arena_rel_off + 4 > off {
-                        continue;
+                if incoming_patches.len() == 1 {
+                    let (arena_rel_off, target_code_off) = incoming_patches[0];
+                    if arena_rel_off + 4 <= off {
+                        let ps = arena_rel_off & !(page_size - 1);
+                        let pe = ((arena_rel_off + 4) + page_size - 1) & !(page_size - 1);
+                        let pp = self.ptr.add(ps) as *mut std::ffi::c_void;
+                        if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
+                            return Err("FixedNativeArena backpatch mprotect RW failed");
+                        }
+                        self.mprotect_count += 1;
+                        let site_addr = (self.ptr as u64) + (arena_rel_off as u64);
+                        let tgt_addr = dst_addr + (target_code_off as u64);
+                        let disp = ((tgt_addr as i64) - ((site_addr + 4) as i64)) as i32;
+                        std::ptr::copy_nonoverlapping(
+                            disp.to_le_bytes().as_ptr(),
+                            self.ptr.add(arena_rel_off),
+                            4,
+                        );
+                        if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
+                            return Err("FixedNativeArena backpatch mprotect RX failed");
+                        }
+                        self.mprotect_count += 1;
                     }
-                    let ps = arena_rel_off & !(page_size - 1);
-                    let pe = ((arena_rel_off + 4) + page_size - 1) & !(page_size - 1);
-                    let pp = self.ptr.add(ps) as *mut std::ffi::c_void;
-                    if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
-                        return Err("FixedNativeArena backpatch mprotect RW failed");
+                } else {
+                    let mut sorted: Vec<(usize, usize)> = incoming_patches
+                        .iter()
+                        .copied()
+                        .filter(|&(a, _)| a + 4 <= off)
+                        .collect();
+                    sorted.sort_unstable_by_key(|&(a, _)| a);
+                    let mut i = 0usize;
+                    while i < sorted.len() {
+                        let ps = sorted[i].0 & !(page_size - 1);
+                        let mut pe = ((sorted[i].0 + 4) + page_size - 1) & !(page_size - 1);
+                        let mut j = i + 1;
+                        while j < sorted.len() {
+                            let next_ps = sorted[j].0 & !(page_size - 1);
+                            let next_pe = ((sorted[j].0 + 4) + page_size - 1) & !(page_size - 1);
+                            if next_ps <= pe {
+                                pe = pe.max(next_pe);
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let pp = self.ptr.add(ps) as *mut std::ffi::c_void;
+                        if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_WRITE) != 0 {
+                            return Err("FixedNativeArena backpatch mprotect RW failed");
+                        }
+                        self.mprotect_count += 1;
+                        for &(arena_rel_off, target_code_off) in &sorted[i..j] {
+                            let site_addr = (self.ptr as u64) + (arena_rel_off as u64);
+                            let tgt_addr = dst_addr + (target_code_off as u64);
+                            let disp = ((tgt_addr as i64) - ((site_addr + 4) as i64)) as i32;
+                            std::ptr::copy_nonoverlapping(
+                                disp.to_le_bytes().as_ptr(),
+                                self.ptr.add(arena_rel_off),
+                                4,
+                            );
+                        }
+                        if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
+                            return Err("FixedNativeArena backpatch mprotect RX failed");
+                        }
+                        self.mprotect_count += 1;
+                        i = j;
                     }
-                    self.mprotect_count += 1;
-                    let site_addr = (self.ptr as u64) + (arena_rel_off as u64);
-                    let tgt_addr = dst_addr + (target_code_off as u64);
-                    let disp = ((tgt_addr as i64) - ((site_addr + 4) as i64)) as i32;
-                    std::ptr::copy_nonoverlapping(
-                        disp.to_le_bytes().as_ptr(),
-                        self.ptr.add(arena_rel_off),
-                        4,
-                    );
-                    if raw_mmap::mprotect(pp, pe - ps, raw_mmap::PROT_READ | raw_mmap::PROT_EXEC) != 0 {
-                        return Err("FixedNativeArena backpatch mprotect RX failed");
-                    }
-                    self.mprotect_count += 1;
                 }
             }
             Ok((dst_addr, wrapped))

@@ -339,12 +339,17 @@ struct FastEmitter {
     pc_offsets: Vec<u32>,
     local_offs: Vec<u32>,
     tail_patches: Vec<TailPatch>,
-    /// When `Some(start_pc)`, emitting a single direct-chaining lazy block body for `LazySbpfArena`:
-    /// - `target_pc == start_pc` emits a direct backward jump to offset 0 of `hot`.
-    /// - Other in-bounds `target_pc` records `(hot_patch_pos, target_pc)` in `lazy_edges` for
-    ///   direct patching (if already compiled) or backpatching (when target compiles later).
-    lazy_start_pc: Option<usize>,
-    /// `(hot_rel32_patch_pos, target_pc)` for outgoing block edges in `LazySbpfArena` mode.
+    /// When `true`, emitting a direct-chaining lazy function/region batch for `LazySbpfArena`:
+    /// - Edges to `fallthrough_pc` emit 0 bytes (direct fallthrough).
+    /// - Edges to any target in `lazy_batch_leaders` emit a direct intra-batch jump (0 cold stubs).
+    /// - Cross-batch edges record `(hot_patch_pos, target_pc)` in `lazy_edges` for direct
+    ///   patching (if already compiled in arena) or backpatching (when target compiles later).
+    lazy_batch_mode: bool,
+    /// Sorted ascending list of block leader PCs included in the current lazy batch.
+    lazy_batch_leaders: Vec<usize>,
+    /// `(hot_rel32_patch_pos, target_pc)` for intra-batch block jumps in `LazySbpfArena` mode.
+    lazy_batch_internal_edges: Vec<(u32, usize)>,
+    /// `(hot_rel32_patch_pos, target_pc)` for cross-batch outgoing edges in `LazySbpfArena` mode.
     lazy_edges: Vec<(u32, usize)>,
     eager: bool,
     num_slots: usize,
@@ -355,24 +360,66 @@ impl FastEmitter {
         let mut global_offs = [OFF_UNSET; NUM_GLOBAL_LBLS];
         global_offs[LBL_CODE_BASE as usize] = 0;
         // Modest initial capacities avoid 30+ MiB over-allocation on sparse/empty programs while
-        // keeping small/medium ELFs allocation-free.
-        let hot_cap = (num_slots.min(16_384)) * 8 + 256;
-        let cold_cap = (num_slots.min(16_384)) * 4 + 1024;
+        // keeping small/medium ELFs allocation-free. In non-eager mode (single adhoc block),
+        // keep buffers compact (well below glibc's 128 KiB mmap threshold) to avoid per-miss mmap churn!
+        let (hot_cap, cold_cap, fh_cap, fhc_cap, fc_cap, fch_cap) = if eager {
+            (
+                (num_slots.min(16_384)) * 8 + 256,
+                (num_slots.min(16_384)) * 4 + 1024,
+                256,
+                256,
+                64,
+                64,
+            )
+        } else {
+            (1024, 512, 32, 32, 16, 16)
+        };
         Self {
             hot: Vec::with_capacity(hot_cap),
             cold: Vec::with_capacity(cold_cap),
-            fixups_hot: Vec::with_capacity(256),
-            fixups_hot_to_cold: Vec::with_capacity(256),
-            fixups_cold: Vec::with_capacity(64),
-            fixups_cold_to_hot: Vec::with_capacity(64),
+            fixups_hot: Vec::with_capacity(fh_cap),
+            fixups_hot_to_cold: Vec::with_capacity(fhc_cap),
+            fixups_cold: Vec::with_capacity(fc_cap),
+            fixups_cold_to_hot: Vec::with_capacity(fch_cap),
             global_offs,
             used_globals: 0,
             pc_offsets: if eager { vec![0u32; num_slots] } else { Vec::new() },
             local_offs: Vec::with_capacity(32),
             tail_patches: Vec::with_capacity(16),
-            lazy_start_pc: None,
+            lazy_batch_mode: false,
+            lazy_batch_leaders: Vec::new(),
+            lazy_batch_internal_edges: Vec::new(),
             lazy_edges: Vec::new(),
             eager,
+            num_slots,
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", unix))]
+    fn new_lazy_batch(num_slots: usize, leaders: Vec<usize>, est_insns: usize) -> Self {
+        let mut global_offs = [OFF_UNSET; NUM_GLOBAL_LBLS];
+        global_offs[LBL_CODE_BASE as usize] = 0;
+        // Always stay well below glibc's 128 KiB mmap threshold so allocations hit thread tcache.
+        let hot_cap = (est_insns * 16 + 256).min(65_536);
+        let cold_cap = (est_insns * 4 + 256).min(16_384);
+        let nb = leaders.len();
+        Self {
+            hot: Vec::with_capacity(hot_cap),
+            cold: Vec::with_capacity(cold_cap),
+            fixups_hot: Vec::with_capacity(nb * 2 + 16),
+            fixups_hot_to_cold: Vec::with_capacity(nb * 2 + 16),
+            fixups_cold: Vec::with_capacity(nb + 16),
+            fixups_cold_to_hot: Vec::with_capacity(nb + 16),
+            global_offs,
+            used_globals: 0,
+            pc_offsets: Vec::new(),
+            local_offs: Vec::with_capacity(32),
+            tail_patches: Vec::with_capacity(16),
+            lazy_batch_mode: true,
+            lazy_batch_leaders: leaders,
+            lazy_batch_internal_edges: Vec::with_capacity(nb * 2),
+            lazy_edges: Vec::with_capacity(16),
+            eager: false,
             num_slots,
         }
     }
@@ -1715,15 +1762,18 @@ fn emit_cold_continue_stub(e: &mut FastEmitter, target_pc: isize) -> u32 {
 
 #[inline(always)]
 fn emit_transfer(e: &mut FastEmitter, target_pc: isize, fallthrough_pc: Option<usize>) {
-    if let Some(start_pc) = e.lazy_start_pc {
+    if e.lazy_batch_mode {
         if target_pc >= 0 && (target_pc as usize) < e.num_slots {
             let t = target_pc as usize;
-            if t == start_pc {
-                // Direct backward self-loop to offset 0 of this block body!
+            if fallthrough_pc == Some(t) {
+                // Zero-byte fallthrough to the immediately following block in this batch!
+                return;
+            }
+            if e.lazy_batch_leaders.binary_search(&t).is_ok() {
+                // Direct intra-batch jump (patched directly inside `e.hot`; zero cold stub!)
                 let patch_off = (e.hot.len() + 1) as u32;
-                let rel = (0i64 - (patch_off as i64 + 4)) as i32;
-                e.hot.push(0xE9);
-                e.hot.extend_from_slice(&rel.to_le_bytes());
+                e.hot.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
+                e.lazy_batch_internal_edges.push((patch_off, t));
                 return;
             }
             let cold_off = emit_cold_continue_stub(e, target_pc);
@@ -1759,15 +1809,14 @@ fn emit_jcc(
     fallthrough_pc: Option<usize>,
 ) {
     let xcc = map_jmp_cond(cond);
-    if let Some(start_pc) = e.lazy_start_pc {
+    if e.lazy_batch_mode {
         if target_pc >= 0 && (target_pc as usize) < e.num_slots {
             let t = target_pc as usize;
-            if t == start_pc {
-                // Direct backward conditional self-loop to offset 0 of this block body!
+            if e.lazy_batch_leaders.binary_search(&t).is_ok() {
+                // Direct intra-batch conditional jump (zero cold stub!)
                 let patch_off = (e.hot.len() + 2) as u32;
-                let rel = (0i64 - (patch_off as i64 + 4)) as i32;
-                e.hot.extend_from_slice(&[0x0F, xcc.opcode()]);
-                e.hot.extend_from_slice(&rel.to_le_bytes());
+                e.hot.extend_from_slice(&[0x0F, xcc.opcode(), 0, 0, 0, 0]);
+                e.lazy_batch_internal_edges.push((patch_off, t));
             } else {
                 let cold_off = emit_cold_continue_stub(e, target_pc);
                 let patch_off = (e.hot.len() + 2) as u32;
@@ -1779,7 +1828,7 @@ fn emit_jcc(
             let cold_off = emit_cold_continue_stub(e, target_pc);
             e.jcc_hot_to_cold_off(xcc, cold_off);
         }
-        emit_transfer(e, next_pc as isize, None);
+        emit_transfer(e, next_pc as isize, fallthrough_pc);
         return;
     }
     if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
@@ -2403,7 +2452,10 @@ impl LazySbpfArena {
         Ok((trampoline_addr, helper_addrs))
     }
 
-    /// Compile `start_pc` into this arena and backpatch any waiting incoming edges.
+    /// Compile `start_pc` and its bounded function-local reachable CFG (up to 96 blocks /
+    /// 1,024 instructions, without following `CallImm` into uncalled callees) into this arena
+    /// in a single strict-W^X `append_and_patch()` call (2 `mprotect`s per whole function instead
+    /// of per basic block!), and backpatch all waiting incoming edges.
     /// Caller MUST hold lock and ensure `self.active_depth == 0`.
     fn compile_block(
         &mut self,
@@ -2413,40 +2465,185 @@ impl LazySbpfArena {
         lookup_syscall: &dyn Fn(u32) -> bool,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<u64, SbpfCompileError> {
-        let n = self.pc_offsets.len();
-        let mut e = FastEmitter::new(false, n);
-        e.lazy_start_pc = Some(start_pc);
+        self.compile_region_batch(cfg, start_pc, text, lookup_syscall, lookup_internal, true)
+    }
 
-        let (k_patch_pos, ooc_jcc_patch_pos) = begin_streaming_block(&mut e, start_pc);
-        let mut cur = start_pc;
-        let mut step_idx = 0u32;
-        let mut terminated = false;
-        while cur < n && (step_idx as usize) < MAX_LAZY_BLOCK_INSNS {
-            if cur != start_pc && self.pc_offsets[cur] != 0 {
+    fn compile_region_batch(
+        &mut self,
+        cfg: SbpfCompileConfig,
+        start_pc: usize,
+        text: &[u8],
+        lookup_syscall: &dyn Fn(u32) -> bool,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+        allow_wrap: bool,
+    ) -> Result<u64, SbpfCompileError> {
+        use std::collections::{HashSet, VecDeque};
+        const MAX_LAZY_BATCH_BLOCKS: usize = 96;
+        const MAX_LAZY_BATCH_INSNS: usize = 1024;
+        let abort_hash = crate::syscalls::SYSCALL_HASHES.abort;
+        let panic_hash = crate::syscalls::SYSCALL_HASHES.sol_panic;
+
+        let n = self.pc_offsets.len();
+
+        // Pass 1: Bounded function-local CFG discovery (BFS over branches, fallthroughs, and
+        // call/syscall return continuations; never follows `CallImm` targets into other functions).
+        let mut queue: VecDeque<usize> = VecDeque::with_capacity(32);
+        let mut seen: HashSet<usize> = HashSet::with_capacity(32);
+        let mut leaders: Vec<usize> = Vec::with_capacity(32);
+        queue.push_back(start_pc);
+        seen.insert(start_pc);
+        let mut total_insns = 0usize;
+
+        while let Some(b_start) = queue.pop_front() {
+            if b_start >= n || self.pc_offsets[b_start] != 0 {
+                continue;
+            }
+            if leaders.len() >= MAX_LAZY_BATCH_BLOCKS
+                || (total_insns >= MAX_LAZY_BATCH_INSNS && !leaders.is_empty())
+            {
                 break;
             }
-            let pc = cur;
-            let op = match decode_one(cfg.version, text, n, pc, lookup_syscall, lookup_internal) {
-                Ok(op) => op,
-                Err(_) => SbpfOp::TrapUnsupported,
-            };
-            let slots = op.slots();
-            let is_term = op.is_terminator();
-            compile_op(cfg, pc, step_idx, op, None, &mut e);
-            cur += slots;
-            step_idx += 1;
-            if is_term {
-                terminated = true;
-                break;
+            leaders.push(b_start);
+            let mut cur = b_start;
+            let mut blk_insns = 0usize;
+            let mut terminated = false;
+            while cur < n
+                && blk_insns < MAX_LAZY_BLOCK_INSNS
+                && (total_insns < MAX_LAZY_BATCH_INSNS || blk_insns == 0)
+            {
+                if cur != b_start && (self.pc_offsets[cur] != 0 || seen.contains(&cur)) {
+                    break;
+                }
+                let pc = cur;
+                let op = match decode_one(cfg.version, text, n, pc, lookup_syscall, lookup_internal)
+                {
+                    Ok(op) => op,
+                    Err(_) => SbpfOp::TrapUnsupported,
+                };
+                cur += op.slots();
+                blk_insns += 1;
+                total_insns += 1;
+                if op.is_terminator() {
+                    terminated = true;
+                    match op {
+                        SbpfOp::Ja { target_pc } => {
+                            if target_pc >= 0 && (target_pc as usize) < n {
+                                let t = target_pc as usize;
+                                if self.pc_offsets[t] == 0 && seen.insert(t) {
+                                    queue.push_back(t);
+                                }
+                            }
+                        }
+                        SbpfOp::Jcc64Imm { target_pc, .. }
+                        | SbpfOp::Jcc64Reg { target_pc, .. }
+                        | SbpfOp::Jcc32Imm { target_pc, .. }
+                        | SbpfOp::Jcc32Reg { target_pc, .. } => {
+                            if cur < n && self.pc_offsets[cur] == 0 && seen.insert(cur) {
+                                queue.push_back(cur);
+                            }
+                            if target_pc >= 0 && (target_pc as usize) < n {
+                                let t = target_pc as usize;
+                                if self.pc_offsets[t] == 0 && seen.insert(t) {
+                                    queue.push_back(t);
+                                }
+                            }
+                        }
+                        SbpfOp::CallSyscall { hash } => {
+                            if hash != abort_hash
+                                && hash != panic_hash
+                                && cur < n
+                                && self.pc_offsets[cur] == 0
+                                && seen.insert(cur)
+                            {
+                                queue.push_back(cur);
+                            }
+                        }
+                        SbpfOp::CallImm { .. } | SbpfOp::CallReg { .. } => {
+                            // Enqueue caller's return continuation (`pc + 1`) so returning from
+                            // callees hits `pc_offsets[return_pc]` directly with 0 misses!
+                            if cur < n && self.pc_offsets[cur] == 0 && seen.insert(cur) {
+                                queue.push_back(cur);
+                            }
+                        }
+                        SbpfOp::Exit | SbpfOp::TrapUnsupported | SbpfOp::TrapInvalid => {}
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+            if !terminated && cur < n && self.pc_offsets[cur] == 0 && seen.insert(cur) {
+                queue.push_back(cur);
             }
         }
-        if !terminated {
-            emit_transfer(&mut e, cur as isize, None);
+
+        leaders.sort_unstable();
+        leaders.dedup();
+        let start_idx = leaders
+            .binary_search(&start_pc)
+            .expect("start_pc must be in lazy batch leaders");
+
+        // Pass 2: Stream all discovered blocks in sorted PC order into one `FastEmitter`
+        // (enabling 0-byte fallthroughs and direct intra-batch jumps with 0 cold stubs).
+        let num_leaders = leaders.len();
+        let mut e = FastEmitter::new_lazy_batch(n, leaders, total_insns);
+        let mut block_hot_offs: Vec<u32> = Vec::with_capacity(num_leaders);
+
+        for idx in 0..num_leaders {
+            let b_start = e.lazy_batch_leaders[idx];
+            let next_leader = e.lazy_batch_leaders.get(idx + 1).copied();
+            block_hot_offs.push(e.hot.len() as u32);
+
+            let (k_patch_pos, ooc_jcc_patch_pos) = begin_streaming_block(&mut e, b_start);
+            let mut cur = b_start;
+            let mut step_idx = 0u32;
+            let mut terminated = false;
+            while cur < n && (step_idx as usize) < MAX_LAZY_BLOCK_INSNS {
+                if cur != b_start {
+                    if self.pc_offsets[cur] != 0 {
+                        break;
+                    }
+                    if let Some(nl) = next_leader {
+                        if cur >= nl {
+                            break;
+                        }
+                    }
+                }
+                let pc = cur;
+                let op = match decode_one(cfg.version, text, n, pc, lookup_syscall, lookup_internal)
+                {
+                    Ok(op) => op,
+                    Err(_) => SbpfOp::TrapUnsupported,
+                };
+                let slots = op.slots();
+                let is_term = op.is_terminator();
+                compile_op(cfg, pc, step_idx, op, next_leader, &mut e);
+                cur += slots;
+                step_idx += 1;
+                if is_term {
+                    terminated = true;
+                    break;
+                }
+            }
+            if !terminated {
+                emit_transfer(&mut e, cur as isize, next_leader);
+            }
+            finish_streaming_block(&mut e, b_start, step_idx, k_patch_pos, ooc_jcc_patch_pos);
         }
-        finish_streaming_block(&mut e, start_pc, step_idx, k_patch_pos, ooc_jcc_patch_pos);
+
+        // Resolve all intra-batch edges directly in `e.hot` (0 cold stubs, 0 self_patches!).
+        for &(patch_off, target_pc) in &e.lazy_batch_internal_edges {
+            let tgt_idx = e
+                .lazy_batch_leaders
+                .binary_search(&target_pc)
+                .expect("intra-batch target must be in lazy_batch_leaders");
+            let tgt_hot_off = block_hot_offs[tgt_idx];
+            let rel = (tgt_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+            let p = patch_off as usize;
+            e.hot[p..p + 4].copy_from_slice(&rel.to_le_bytes());
+        }
 
         let hot_len = e.hot.len() as u32;
-        // Patch internal hot <-> cold jumps (e.g., OOC stubs, slow_mem stubs, cold continue stubs).
+        // Patch internal hot <-> cold jumps (OOC stubs, slow_mem stubs, cold continue stubs).
         for &(patch_off, cold_tgt) in &e.fixups_hot_to_cold {
             let tgt = hot_len + cold_tgt;
             let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
@@ -2513,8 +2710,15 @@ impl LazySbpfArena {
         code.extend_from_slice(&e.hot);
         code.extend_from_slice(&e.cold);
 
-        let incoming_sites = self.pending_patches.remove(&start_pc).unwrap_or_default();
-        let incoming: Vec<(usize, usize)> = incoming_sites.into_iter().map(|off| (off, 0)).collect();
+        let mut incoming: Vec<(usize, usize)> = Vec::new();
+        for (idx, &b_start) in e.lazy_batch_leaders.iter().enumerate() {
+            if let Some(sites) = self.pending_patches.remove(&b_start) {
+                let hot_off = block_hot_offs[idx] as usize;
+                for arena_site in sites {
+                    incoming.push((arena_site, hot_off));
+                }
+            }
+        }
 
         let (dst_addr, wrapped) = self
             .arena
@@ -2522,8 +2726,13 @@ impl LazySbpfArena {
             .map_err(SbpfCompileError::AllocationFailed)?;
 
         if wrapped {
+            if !allow_wrap {
+                return Err(SbpfCompileError::AllocationFailed(
+                    "lazy batch exceeds fixed arena capacity",
+                ));
+            }
             // Fixed arena wrapped cleanly: reset, re-emit preamble at offset 0, clear tables,
-            // and recompile this single block in the fresh arena.
+            // and recompile this batch in the fresh arena.
             self.arena.reset();
             for &pc in &self.dirty_pcs {
                 self.pc_offsets[pc] = 0;
@@ -2533,20 +2742,29 @@ impl LazySbpfArena {
             let (tramp, helpers) = Self::emit_preamble(&mut self.arena, cfg, n)?;
             self.trampoline_addr = tramp;
             self.helper_addrs = helpers;
-            return self.compile_block(cfg, start_pc, text, lookup_syscall, lookup_internal);
+            return self.compile_region_batch(
+                cfg,
+                start_pc,
+                text,
+                lookup_syscall,
+                lookup_internal,
+                false,
+            );
         }
 
-        let body_off = (dst_addr - self.arena.base_addr()) as u32;
-        self.pc_offsets[start_pc] = body_off;
-        self.dirty_pcs.push(start_pc);
+        let batch_base_off = (dst_addr - self.arena.base_addr()) as u32;
+        for (idx, &b_start) in e.lazy_batch_leaders.iter().enumerate() {
+            self.pc_offsets[b_start] = batch_base_off + block_hot_offs[idx];
+            self.dirty_pcs.push(b_start);
+        }
         for (hot_patch_off, target_pc) in new_pending {
-            let arena_rel_off = (body_off as usize) + (hot_patch_off as usize);
+            let arena_rel_off = (batch_base_off as usize) + (hot_patch_off as usize);
             self.pending_patches
                 .entry(target_pc)
                 .or_default()
                 .push(arena_rel_off);
         }
-        Ok(dst_addr)
+        Ok(dst_addr + (block_hot_offs[start_idx] as u64))
     }
 }
 

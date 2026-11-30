@@ -45,7 +45,7 @@ pub enum ExecError {
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
     pub accounts: HashMap<[u8; 32], RuntimeAccount>,
-    pub programs: HashMap<[u8; 32], JitProgram>,
+    pub programs: HashMap<[u8; 32], std::sync::Arc<JitProgram>>,
     pub jit_mode: JitMode,
     pub clock: ClockData,
     pub rent: RentData,
@@ -144,7 +144,7 @@ impl SvmEngine {
             .map_err(ExecError::InvalidProgram)?;
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, self.jit_mode)
             .map_err(ExecError::RuntimeViolation)?;
-        self.programs.insert(program_id, jit_prog);
+        self.programs.insert(program_id, std::sync::Arc::new(jit_prog));
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
         let mut prog_acc_data = [0u8; 36];
         prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -179,7 +179,7 @@ impl SvmEngine {
         };
         let jit_prog = JitProgram::new(verified, rodata, rodata_vaddr, self.jit_mode)
             .map_err(ExecError::RuntimeViolation)?;
-        self.programs.insert(program_id, jit_prog);
+        self.programs.insert(program_id, std::sync::Arc::new(jit_prog));
         self.accounts.insert(
             program_id,
             RuntimeAccount {
@@ -217,32 +217,30 @@ impl SvmEngine {
             return Ok(());
         }
 
-        // Remove program temporarily so nested CPI can borrow `&mut self` cleanly
-        let mut jit_prog = self
+        // Clone Arc handle so re-entrant self-CPI (e.g. Anchor `emit_cpi!`) finds the program live!
+        let jit_prog = self
             .programs
-            .remove(program_id)
+            .get(program_id)
+            .cloned()
             .ok_or(ExecError::ProgramNotFound)?;
 
-        let result = self.run_jit_program(
+        self.run_jit_program(
             program_id,
-            &mut jit_prog,
+            &jit_prog,
             ix_data,
             accounts,
             cu_remaining,
             logs,
             return_data,
             stack_height,
-        );
-
-        self.programs.insert(*program_id, jit_prog);
-        result
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn run_jit_program(
         &mut self,
         program_id: &[u8; 32],
-        jit_prog: &mut JitProgram,
+        jit_prog: &JitProgram,
         ix_data: &[u8],
         accounts: &mut [InvokeAccount],
         cu_remaining: &mut i64,
@@ -319,6 +317,7 @@ impl SvmEngine {
         let clock = self.clock;
         let rent = self.rent;
 
+        let mut cpi_exec_err: Option<ExecError> = None;
         let mut cpi_closure = |callee_pid: &[u8; 32],
                                callee_data: &[u8],
                                cpi_metas: &[([u8; 32], bool, bool)],
@@ -407,7 +406,10 @@ impl SvmEngine {
                     Ok(())
                 }
                 Err(ExecError::Custom(c)) => Err(c),
-                Err(_) => Err(1),
+                Err(other) => {
+                    cpi_exec_err = Some(other);
+                    Err(1)
+                }
             }
         };
 
@@ -469,7 +471,9 @@ impl SvmEngine {
                 Err(ExecError::ExecutionOverrun)
             }
             ExitCode::SyscallAbort => {
-                if let Some(c) = custom_err {
+                if let Some(e) = cpi_exec_err {
+                    Err(e)
+                } else if let Some(c) = custom_err {
                     Err(ExecError::Custom(c))
                 } else {
                     Err(ExecError::SyscallAbort)

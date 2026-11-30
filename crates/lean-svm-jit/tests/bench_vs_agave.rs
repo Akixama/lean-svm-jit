@@ -373,7 +373,7 @@ fn bench_head_to_head_vs_agave_jit() {
         .programs
         .get(&fx.prog_id.to_bytes())
         .unwrap()
-        .blocks_compiled;
+        .blocks_compiled();
     let total_blocks = lazy_cold
         .engine
         .programs

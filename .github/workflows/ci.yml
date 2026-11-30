@@ -127,4 +127,7 @@ jobs:
         working-directory: crates/lean-svm-jit
         run: |
           uname -m
+          mkdir -p /tmp/mainnet_tx_fixtures
+          gunzip -c tests/fixtures/pump.bin.gz > /tmp/mainnet_tx_fixtures/pump.bin
+          gunzip -c tests/fixtures/jup6.bin.gz > /tmp/mainnet_tx_fixtures/jup6.bin
           cargo test --release -- --nocapture

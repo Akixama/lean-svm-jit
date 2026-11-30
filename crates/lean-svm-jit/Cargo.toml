@@ -47,3 +47,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "bench_batch_replay"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "bench_mainnet_pump_jup"
+required-features = ["litesvm-compat"]

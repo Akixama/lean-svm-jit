@@ -1,0 +1,15 @@
+name = "equiv-asymmetric-svm"
+version = "0.1.0"
+defaultTargets = ["EquivAsymmetricSvm"]
+
+[[require]]
+name = "lean-svm-jit"
+path = ".."
+
+[[require]]
+name = "svm"
+git = "https://github.com/asymmetric-research/lean-svm"
+rev = "61170a60b7ce155b2c95f95a896d9043fab707d6"
+
+[[lean_lib]]
+name = "EquivAsymmetricSvm"

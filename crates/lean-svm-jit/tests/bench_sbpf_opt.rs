@@ -1949,3 +1949,318 @@ fn adversarial_round3_rce_shrinkwrap_zf_and_loop_rce() {
         }
     }
 }
+
+/// Round 4 adversarial regression suite covering:
+/// 1. `R6Stack` & `R6R7` shrink-wrapping + `LBL_EXIT_INTERNAL_HELPER` (`root_reachable` BFS):
+///    - nested `root -> full_internal -> r6r7 -> r6stack` hot path,
+///    - cold panic `LBL_MATERIALIZE_R6R7` & `LBL_MATERIALIZE_R6STACK`,
+///    - nested mid-`R6Stack` OOC + top-down `sync_live_frames_after_exec` + resume to completion,
+///    - `CALL_REG` directly into `R6R7`, `R6Stack`, and `full_internal`,
+///    - adversarial `run_with_text` entering a non-root PC directly at `call_depth == 0` (must NOT underflow!).
+/// 2. `e.rcx_is_host_r10` preservation across superblock `Jcc`s & `use_cold_rce` window exits
+///    (including cold RCE slow-path rejoin synchronizing `Rcx = [rbp-48]` before `jmp done_hot_off`!)
+///    plus `LBL_RCE_RESOLVE` direct-ZF (`0 test rax, rax`) verification on both hit and miss!
+#[test]
+fn adversarial_round4_r6stack_r6r7_internal_exit_and_rcx_rce() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 8,
+        text_vaddr: 0x1_0000_0120,
+    };
+    let mut stack = vec![0u8; 64 * 4096];
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0030_0000;
+
+    // 1. Nested `root -> full_internal -> r6r7 -> r6stack` + `CALL_REG` + non-root depth-0 entry!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        // pc 0..8: root (sets r6..r9 sentinels, calls full_internal at pc=9, adds r6..r9, exit)
+        //   0: mov r6, 0x1111
+        //   1: mov r7, 0x2222
+        //   2: mov r8, 0x3333
+        //   3: mov r9, 0x4444
+        //   4: call full_internal (0x2001 -> pc 9)
+        //   5: add r0, r6
+        //   6: add r0, r7
+        //   7: add r0, r8
+        //   8: exit
+        // pc 9..17: full_internal (writes r6, r7, r8, r9 + r10, exits via LBL_EXIT_INTERNAL_HELPER!)
+        //   9: mov r6, 0xA1
+        //  10: mov r7, 0xA2
+        //  11: mov r8, 0xA3
+        //  12: mov r9, 0xA4
+        //  13: stxdw [r10-8], r9
+        //  14: call r6r7_fn (0x2002 -> pc 18)
+        //  15: ldxdw r2, [r10-8]
+        //  16: add r0, r2
+        //  17: exit
+        // pc 18..26: r6r7_fn (`R6R7`: writes r6, r7 + r10, cold abort on r1 == 0!)
+        //  18: jeq r1, 0, +16 (-> pc 35: cold abort)
+        //  19: mov r6, r1
+        //  20: mov r7, 0xB7
+        //  21: stxdw [r10-8], r7
+        //  22: call r6stack_fn (0x2003 -> pc 27)
+        //  23: ldxdw r2, [r10-8]
+        //  24: add r0, r6
+        //  25: add r0, r2
+        //  26: exit
+        // pc 27..34: r6stack_fn (`R6Stack`: writes ONLY r6 + r10, cold abort on r1 == 1!)
+        //  27: jeq r1, 1, +7 (-> pc 35: cold abort)
+        //  28: mov r6, r1
+        //  29: add r6, 5
+        //  30: stxdw [r10-8], r6
+        //  31: ldxdw r0, [r10-8]
+        //  32: add r0, 10
+        //  33: exit
+        //  34: exit (padding)
+        // pc 35: cold abort
+        //  35: call abort
+        // pc 36..41: callx harness (entry=36)
+        //  36: mov r6, 0x5555
+        //  37: mov r7, 0x6666
+        //  38: mov r8, 0x7777
+        //  39: callx r2
+        //  40: add r0, r8
+        //  41: exit
+        let t_sw = pack(&[
+            enc(0xb7, 6, 0, 0, 0x1111),          // 0
+            enc(0xb7, 7, 0, 0, 0x2222),          // 1
+            enc(0xb7, 8, 0, 0, 0x3333),          // 2
+            enc(0xb7, 9, 0, 0, 0x4444),          // 3
+            enc(0x85, 0, 0, 0, 0x2001),          // 4
+            enc(0x0f, 0, 6, 0, 0),               // 5
+            enc(0x0f, 0, 7, 0, 0),               // 6
+            enc(0x0f, 0, 8, 0, 0),               // 7
+            enc(0x95, 0, 0, 0, 0),               // 8
+            enc(0xb7, 6, 0, 0, 0xA1),            // 9
+            enc(0xb7, 7, 0, 0, 0xA2),            // 10
+            enc(0xb7, 8, 0, 0, 0xA3),            // 11
+            enc(0xb7, 9, 0, 0, 0xA4),            // 12
+            enc(0x7b, 10, 9, -8, 0),             // 13
+            enc(0x85, 0, 0, 0, 0x2002),          // 14
+            enc(0x79, 2, 10, -8, 0),             // 15
+            enc(0x0f, 0, 2, 0, 0),               // 16
+            enc(0x95, 0, 0, 0, 0),               // 17
+            enc(0x15, 1, 0, 16, 0),              // 18 -> 35
+            enc(0xbf, 6, 1, 0, 0),               // 19
+            enc(0xb7, 7, 0, 0, 0xB7),            // 20
+            enc(0x7b, 10, 7, -8, 0),             // 21
+            enc(0x85, 0, 0, 0, 0x2003),          // 22
+            enc(0x79, 2, 10, -8, 0),             // 23
+            enc(0x0f, 0, 6, 0, 0),               // 24
+            enc(0x0f, 0, 2, 0, 0),               // 25
+            enc(0x95, 0, 0, 0, 0),               // 26
+            enc(0x15, 1, 0, 7, 1),               // 27 -> 35
+            enc(0xbf, 6, 1, 0, 0),               // 28
+            enc(0x07, 6, 0, 0, 5),               // 29
+            enc(0x7b, 10, 6, -8, 0),             // 30
+            enc(0x79, 0, 10, -8, 0),             // 31
+            enc(0x07, 0, 0, 0, 10),              // 32
+            enc(0x95, 0, 0, 0, 0),               // 33
+            enc(0x95, 0, 0, 0, 0),               // 34
+            enc(0x85, 0, 0, 0, abort_h as i32),  // 35
+            enc(0xb7, 6, 0, 0, 0x5555),          // 36
+            enc(0xb7, 7, 0, 0, 0x6666),          // 37
+            enc(0xb7, 8, 0, 0, 0x7777),          // 38
+            enc(0x8d, 0, 0, 0, 2),               // 39: callx r2
+            enc(0x0f, 0, 8, 0, 0),               // 40
+            enc(0x95, 0, 0, 0, 0),               // 41
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let lookup_int = |h: u32| match h {
+            0x2001 => Some(9usize),
+            0x2002 => Some(18usize),
+            0x2003 => Some(27usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_sw, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("round4_r6stack_r6r7_internal_exit", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+
+        // 1a. Hot nested path (`r1 = 10`):
+        // r6stack: 10+5+10 = 25; r6r7: 25+10+0xB7 = 218; full_internal: 218+0xA4 = 382;
+        // root: 382 + 0x1111 + 0x2222 + 0x3333!
+        // Exact CU: root(5) + full(6) + r6r7(5) + r6stack(7) + r6r7_tail(4) + full_tail(3) + root_tail(4) = 34!
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx.regs[10];
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        let expected_r0 = 382u64 + 0x1111 + 0x2222 + 0x3333;
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], expected_r0);
+        assert_eq!(ctx.regs[6], 0x1111);
+        assert_eq!(ctx.regs[7], 0x2222);
+        assert_eq!(ctx.regs[8], 0x3333);
+        assert_eq!(ctx.regs[9], 0x4444);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(1000 - ctx.cu_remaining, 34);
+
+        // 1b. Cold panic from `R6R7` (`r1 == 0`) -> exercises `LBL_MATERIALIZE_R6R7`!
+        regs[1] = 0;
+        let mut ctx_p1 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_p1 = unsafe {
+            prog.run_with_text(&mut ctx_p1, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_p1, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_p1.call_depth, 2);
+        assert_eq!(ctx_p1.next_pc, 35);
+        assert_eq!(ctx_p1.frames[0].saved_r6, 0x1111);
+        assert_eq!(ctx_p1.frames[1].saved_r6, 0xA1);
+        assert_eq!(ctx_p1.frames[1].saved_r7, 0xA2);
+        assert_eq!(ctx_p1.frames[1].saved_r8, 0xA3);
+        assert_eq!(ctx_p1.frames[1].saved_r9, 0xA4);
+
+        // 1c. Cold panic from `R6Stack` (`r1 == 1`) -> exercises `LBL_MATERIALIZE_R6STACK`!
+        regs[1] = 1;
+        let mut ctx_p2 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_p2 = unsafe {
+            prog.run_with_text(&mut ctx_p2, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_p2, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_p2.call_depth, 3);
+        assert_eq!(ctx_p2.next_pc, 35);
+        assert_eq!(ctx_p2.frames[2].saved_r6, 1);
+        assert_eq!(ctx_p2.frames[2].saved_r7, 0xB7);
+        assert_eq!(ctx_p2.frames[2].saved_r8, 0xA3);
+        assert_eq!(ctx_p2.frames[2].saved_r9, 0xA4);
+
+        // 1d. Mid-`R6Stack` OOC after `r6` was overwritten (cu=19: 5+6+5+3=19 -> OOC at pc=30!)
+        // Verifies top-down `sync_live_frames_after_exec` recovers ALL 3 frames, then resumes!
+        regs[1] = 10;
+        let mut ctx_ooc = make_ctx(19, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_ooc = unsafe {
+            prog.run_with_text(&mut ctx_ooc, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ooc.cu_remaining, 0);
+        assert_eq!(ctx_ooc.call_depth, 3);
+        assert_eq!(ctx_ooc.next_pc, 30);
+        assert_eq!(ctx_ooc.regs[6], 15);
+        assert_eq!(ctx_ooc.frames[2].saved_r6, 10);
+        assert_eq!(ctx_ooc.frames[2].saved_r7, 0xB7);
+        assert_eq!(ctx_ooc.frames[1].saved_r6, 0xA1);
+        assert_eq!(ctx_ooc.frames[1].saved_r7, 0xA2);
+        assert_eq!(ctx_ooc.frames[0].saved_r6, 0x1111);
+        let resume_pc = ctx_ooc.next_pc as usize;
+        ctx_ooc.cu_remaining = 1000;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_ooc, resume_pc, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_ooc.regs[0], expected_r0);
+        assert_eq!(ctx_ooc.regs[6], 0x1111);
+        assert_eq!(ctx_ooc.regs[9], 0x4444);
+        assert_eq!(ctx_ooc.regs[10], init_r10);
+        assert_eq!(ctx_ooc.call_depth, 0);
+
+        // 1e. `CALL_REG` directly into `full_internal` (9), `R6R7` (18), and `R6Stack` (27) (0 deopts!):
+        let prog_cx = SbpfCompiledProgram::compile(cfg, &t_sw, 36, &is_sys, &lookup_int).unwrap();
+        for &(slot, exp_r0) in &[(9usize, 382u64 + 0x7777), (18usize, 218u64 + 0x7777), (27usize, 25u64 + 0x7777)] {
+            let mut r_cx = [0u64; 11];
+            r_cx[1] = 10;
+            r_cx[2] = cfg.text_vaddr + (slot as u64) * 8;
+            let mut ctx_cx = make_ctx(1000, r_cx, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc_cx = unsafe {
+                prog_cx
+                    .run_with_text(&mut ctx_cx, 36, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_cx, SbpfExitCode::Ok);
+            assert_eq!(ctx_cx.regs[0], exp_r0);
+            assert_eq!(ctx_cx.regs[6], 0x5555);
+            assert_eq!(ctx_cx.regs[7], 0x6666);
+            assert_eq!(ctx_cx.regs[8], 0x7777);
+            assert_eq!(ctx_cx.regs[10], init_r10);
+            assert_eq!(ctx_cx.call_depth, 0);
+        }
+
+        // 1f. Adversarial non-root direct entry at `call_depth == 0` (must safely fall back to adhoc!):
+        regs[1] = 10;
+        let mut ctx_nr = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_nr = unsafe {
+            prog.run_with_text(&mut ctx_nr, 9, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_nr, SbpfExitCode::Ok);
+        assert_eq!(ctx_nr.regs[0], 382);
+        assert_eq!(ctx_nr.call_depth, 0);
+    }
+
+    // 2. `rcx_is_host_r10` across superblock `Jcc` + cold RCE rejoin sync + direct-ZF `LBL_RCE_RESOLVE`!
+    {
+        // pc 0: stxdw [r10-8], r2   (loads [rbp-48] -> Rcx, rcx_is_host_r10 = true!)
+        // pc 1: jeq r2, 0, +8       (superblock forward Jcc -> MUST preserve rcx_is_host_r10!)
+        // pc 2: ldxdw r3, [r10-8]   (reuses cached Rcx across Jcc!)
+        // pc 3: ldxdw r4, [r1+0]    (RCE start! clobbers Rcx)
+        // pc 4: stxdw [r10-16], r4  (reloads [rbp-48] -> Rcx INSIDE RCE body!)
+        // pc 5: ldxdw r5, [r1+8]    (RCE end! saved_fast_rcx == true -> cold path syncs Rcx!)
+        // pc 6: ldxdw r0, [r10-16]  (POST-RCE stack load: relies on Rcx == host_r10 on BOTH hot & cold!)
+        // pc 7: add r0, r3
+        // pc 8: add r0, r5
+        // pc 9: exit
+        // pc 10: mov r0, 777
+        // pc 11: exit
+        let t_rcx = pack(&[
+            enc(0x7b, 10, 2, -8, 0),
+            enc(0x15, 2, 0, 8, 0),
+            enc(0x79, 3, 10, -8, 0),
+            enc(0x79, 4, 1, 0, 0),
+            enc(0x7b, 10, 4, -16, 0),
+            enc(0x79, 5, 1, 8, 0),
+            enc(0x79, 0, 10, -16, 0),
+            enc(0x0f, 0, 3, 0, 0),
+            enc(0x0f, 0, 5, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xb7, 0, 0, 0, 777),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_rcx, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round4_rcx_superblock_and_cold_rce_sync", prog.machine_code_bytes());
+
+        let mut buf = vec![0u8; 32];
+        buf[0..8].copy_from_slice(&100u64.to_le_bytes());
+        buf[8..16].copy_from_slice(&200u64.to_le_bytes());
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = 50;
+
+        // 2a. Hot RCE path (TLB hit -> direct ZF=0 skips slow path!):
+        let mut ctx_hot = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc_hot = unsafe {
+            prog.run_with_text(&mut ctx_hot, 0, &t_rcx, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_hot, SbpfExitCode::Ok);
+        assert_eq!(ctx_hot.regs[0], 350);
+        assert_eq!(1000 - ctx_hot.cu_remaining, 10);
+
+        // 2b. Cold RCE slow-path rejoin (clear TLB entry so `LBL_RCE_RESOLVE_R` returns 0 / ZF=1,
+        // runs `e.cold` slow path via `slow_mem_trampoline`, syncs `Rcx = [rbp-48]`, rejoins `pc=6`!):
+        let mut ctx_cold = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        ctx_cold.tlb[tlb_bucket(A1)] = TlbEntry::default();
+        let mem_map = TestMemMap {
+            regions: vec![(A1, buf.as_mut_ptr(), buf.len(), true)],
+        };
+        ctx_cold.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_cold = unsafe {
+            prog.run_with_text(&mut ctx_cold, 0, &t_rcx, &|_| false, &|_| None, slow_mem_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_cold, SbpfExitCode::Ok);
+        assert_eq!(ctx_cold.regs[0], 350, "cold RCE rejoin MUST synchronize Rcx == host_r10!");
+        assert_eq!(1000 - ctx_cold.cu_remaining, 10);
+    }
+}

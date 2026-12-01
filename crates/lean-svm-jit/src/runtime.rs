@@ -41,6 +41,14 @@ pub enum ExecError {
     HardwareTrap(crate::x64::HardwareTrap),
 }
 
+/// Whether the copy of an account at `pos` should be written back after an instruction. Without
+/// duplicate account metas (`before` is `None`) every writable copy is. With duplicates, each meta
+/// holds its own copy of the same account, and an untouched copy must not overwrite the one a builtin
+/// changed (e.g. SPL Token `CloseAccount` whose destination is also the signing authority).
+fn changed_copy(before: Option<&[RuntimeAccount]>, pos: usize, after: &RuntimeAccount) -> bool {
+    before.map_or(true, |b| b[pos] != *after)
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -383,6 +391,11 @@ impl SvmEngine {
                 }
             }
 
+            // A key listed more than once reaches a builtin callee as separate copies; snapshot them so
+            // only the copy the callee changed is written back (see `changed_copy`).
+            let callee_before: Option<Vec<RuntimeAccount>> = (seen_pks.len() < callee_accs.len())
+                .then(|| callee_accs.iter().map(|a| a.account.clone()).collect());
+
             let res = self.invoke_instruction(
                 callee_pid,
                 callee_data,
@@ -396,7 +409,7 @@ impl SvmEngine {
                 Ok(()) => {
                     for (i, mapped) in back_map.iter().enumerate() {
                         if let Some(_pos) = mapped {
-                            if callee_accs[i].is_writable {
+                            if callee_accs[i].is_writable && changed_copy(callee_before.as_deref(), i, &callee_accs[i].account) {
                                 let pk = callee_accs[i].key;
                                 for ca in caller_accs.iter_mut() {
                                     if ca.key == pk {
@@ -808,6 +821,11 @@ pub mod compat {
                     })
                     .collect();
 
+                // Duplicate metas give builtins separate copies of one account; keep the changed copy.
+                let has_dup = ci.accounts.iter().enumerate().any(|(p, a)| ci.accounts[..p].contains(a));
+                let before: Option<Vec<RuntimeAccount>> =
+                    has_dup.then(|| ix_accs.iter().map(|a| a.account.clone()).collect());
+
                 let res = self.engine.invoke_instruction(
                     &prog_id,
                     &ci.data,
@@ -822,7 +840,7 @@ pub mod compat {
                     Ok(()) => {
                         for (pos, &idx) in ci.accounts.iter().enumerate() {
                             let i = idx as usize;
-                            if ix_accs[pos].is_writable {
+                            if ix_accs[pos].is_writable && changed_copy(before.as_deref(), pos, &ix_accs[pos].account) {
                                 working[i].1 = ix_accs[pos].account.clone();
                             }
                         }

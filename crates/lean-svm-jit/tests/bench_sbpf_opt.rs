@@ -2451,8 +2451,9 @@ fn adversarial_round5_sib_mem_cold_pred_and_inline_memcpy_wrapper() {
         };
         assert_eq!(rc, SbpfExitCode::Ok);
         assert_eq!(ctx.regs[0], 152); // 10 + 42 + 100
-        assert_eq!(leaf_pushes, 1, "pc=6 after cold `call abort` MUST use PUSH_LEAF!");
-        // pc=10 is inlined NoopExit (0 pushes!), pc=11 (`h_fall`) uses 1 shrink-wrapped/full push
+        // pc=6 after cold `call abort` is promoted all the way to PureLeafFast (0 PUSH_LEAF, 0 PUSH_FRAME!),
+        // pc=10 is inlined NoopExit (0 pushes!), pc=11 (`h_fall`) uses at most 1 shrink-wrapped/full push.
+        assert_eq!(leaf_pushes, 0, "pc=6 after cold `call abort` should hit 0-push PureLeafFast");
         assert!(full_pushes <= 1, "expected <=1 full push (only h_fall), got {full_pushes}");
         // Exact CU: pc 0,1 (2) + leaf 6,7,8 (3) + pc 2 (1) + noop 10 (1) + pc 3 (1) + h_fall 11 (1) + noop 10 (1) + 12,13 (2) + pc 4 (1) = 13
         assert_eq!(1000 - ctx.cu_remaining, 13);
@@ -3132,5 +3133,370 @@ fn adversarial_round6_memcmp_wrapper_rce_anchor_superblock_and_fusions() {
         assert_eq!(rc3, SbpfExitCode::SyscallError);
         assert_eq!(ctx3.next_pc, 1);
         assert_eq!(1000 - ctx3.cu_remaining, 3); // pc 0 + pc 2 + pc 1 = 3
+    }
+}
+
+/// Round 7 adversarial regression suite covering:
+/// 1. `Jcc +1` 1-instruction diamond coalescing inside Hwu superblocks:
+///    - Both diamond NOT taken (fallthrough) and diamond TAKEN (warm +1 CU refund stub!).
+///    - Exact boundary CU (`cu == sb_insns - 1` when diamond IS taken -> MUST SUCCEED with `cu == 0`!).
+///    - Mid-superblock AccessViolation AFTER a taken vs not-taken diamond -> exact `next_pc` AND exact CU!
+/// 2. 5-instruction Rust `checked_add`/overflow bool-branch fusion (`mov rX, 1; Jcc +1; mov rX, 0;
+///    and rX, 1; jne rX, 0, target`):
+///    - Hot path (`rX == 0`, exact CU), taken warm target (`rX == 1`, exact `rem_k + 1` CU refund!),
+///      AND taken cold-panic target (`rX == 1`, exact CU!).
+/// 3. 0-frame-push `PureLeafFast` callee:
+///    - Hot path (0 `PUSH_LEAF` calls, exact `r0`, `r6..r10`, exact CU), exact mid-callee OOC + resume,
+///      `CallDepthExceeded`, and `CALL_REG` targeting the `PureLeafFast` entry!
+/// 4. Bundled mainnet `pinocchio_token_program.so` full decode, `#UD`-free, `rbp` FP audit,
+///    compile time, and hot/total code size report!
+#[test]
+fn adversarial_round7_diamond_bool_branch_pure_leaf_fast_and_ptoken_audit() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 4,
+        text_vaddr: 0x1_0000_0120,
+    };
+    let mut stack = vec![0u8; 64 * 4096];
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0030_0000;
+
+    // 1. `Jcc +1` general diamond + exact boundary CU + post-diamond AccessViolation!
+    {
+        // pc 0: mov r3, 10
+        // pc 1: jeq r1, 0, +1 (-> pc 3)  <-- Jcc +1 diamond!
+        // pc 2: mov r3, 20               <-- skipped if r1 == 0 (refunds +1 CU!)
+        // pc 3: ldxdw r4, [r2+0]         <-- may fault AccessViolation!
+        // pc 4: add64 r3, r4
+        // pc 5: mov r0, r3
+        // pc 6: exit
+        let t_dia = pack(&[
+            enc(0xb7, 3, 0, 0, 10),
+            enc(0x15, 1, 0, 1, 0),
+            enc(0xb7, 3, 0, 0, 20),
+            enc(0x79, 4, 2, 0, 0),
+            enc(0x0f, 3, 4, 0, 0),
+            enc(0xbf, 0, 3, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_dia, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round7_jcc_plus1_diamond", prog.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 16];
+        b1[0..8].copy_from_slice(&5u64.to_le_bytes());
+        let mut b2 = vec![0u8; 8];
+
+        // 1a. Diamond NOT taken (`r1 = 1`): executes all 7 insns -> r0 = 25, CU = 7!
+        let mut regs = [0u64; 11];
+        regs[1] = 1;
+        regs[2] = A1;
+        let mut ctx1 = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc1 = unsafe {
+            prog.run_with_text(&mut ctx1, 0, &t_dia, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc1, SbpfExitCode::Ok);
+        assert_eq!(ctx1.regs[0], 25);
+        assert_eq!(100 - ctx1.cu_remaining, 7);
+
+        // 1b. Diamond TAKEN (`r1 = 0`): skips pc 2 -> r0 = 15, exact CU = 6!
+        regs[1] = 0;
+        let mut ctx2 = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc2 = unsafe {
+            prog.run_with_text(&mut ctx2, 0, &t_dia, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc2, SbpfExitCode::Ok);
+        assert_eq!(ctx2.regs[0], 15);
+        assert_eq!(100 - ctx2.cu_remaining, 6);
+
+        // 1c. Exact boundary CU (`cu = 6`, `r1 = 0`): superblock header wants 7, traps to single-step,
+        //     which skips pc 2 and SUCCEEDS with exact `cu_remaining == 0`!
+        let mut ctx_bnd = make_ctx(6, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_bnd = unsafe {
+            prog.run_with_text(&mut ctx_bnd, 0, &t_dia, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_bnd, SbpfExitCode::Ok, "exact cu=6 with taken diamond MUST succeed!");
+        assert_eq!(ctx_bnd.regs[0], 15);
+        assert_eq!(ctx_bnd.cu_remaining, 0);
+
+        // 1d. Post-diamond AccessViolation (`r2 = A1 + 100` OOB) with BOTH taken (`r1=0`, 3 CU) and not-taken (`r1=1`, 4 CU)!
+        regs[2] = A1 + 100;
+        regs[1] = 1;
+        let mut ctx_f1 = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_f1 = unsafe {
+            prog.run_with_text(&mut ctx_f1, 0, &t_dia, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_f1, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_f1.next_pc, 3);
+        assert_eq!(100 - ctx_f1.cu_remaining, 4);
+
+        regs[1] = 0;
+        let mut ctx_f2 = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_f2 = unsafe {
+            prog.run_with_text(&mut ctx_f2, 0, &t_dia, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_f2, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_f2.next_pc, 3);
+        assert_eq!(100 - ctx_f2.cu_remaining, 3);
+    }
+
+    // 2. 5-insn Rust `checked_add`/overflow bool-branch fusion (warm target & cold-panic target)!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        // pc 0: mov r3, r1
+        // pc 1: add64 r3, r2             (r3 = r1 + r2)
+        // pc 2: mov64 r5, 1              }
+        // pc 3: jlt r3, r1, +1 (-> 5)    } 5-insn bool-branch #1 -> warm target pc 13!
+        // pc 4: mov64 r5, 0              }
+        // pc 5: and64 r5, 1              }
+        // pc 6: jne r5, 0, +6 (-> 13)    }
+        // pc 7: mov64 r4, 1              }
+        // pc 8: jeq r3, 0, +1 (-> 10)    } 5-insn bool-branch #2 -> cold abort pc 15!
+        // pc 9: mov64 r4, 0              }
+        // pc 10: and64 r4, 1             }
+        // pc 11: jne r4, 0, +3 (-> 15)   }
+        // pc 12: mov r0, r3
+        // pc 13: ... wait: let's put exit at pc 13, warm overflow at pc 14, cold abort at pc 16!
+        let t_bool = pack(&[
+            enc(0xbf, 3, 1, 0, 0),              // 0
+            enc(0x0f, 3, 2, 0, 0),              // 1
+            enc(0xb7, 5, 0, 0, 1),              // 2
+            enc(0xad, 3, 1, 1, 0),              // 3: jlt r3, r1, +1 (-> 5)
+            enc(0xb7, 5, 0, 0, 0),              // 4
+            enc(0x57, 5, 0, 0, 1),              // 5
+            enc(0x55, 5, 0, 7, 0),              // 6: jne r5, 0, +7 (-> 14 warm!)
+            enc(0xb7, 4, 0, 0, 1),              // 7
+            enc(0x15, 3, 0, 1, 0),              // 8: jeq r3, 0, +1 (-> 10)
+            enc(0xb7, 4, 0, 0, 0),              // 9
+            enc(0x57, 4, 0, 0, 1),              // 10
+            enc(0x55, 4, 0, 4, 0),              // 11: jne r4, 0, +4 (-> 16 cold abort!)
+            enc(0xbf, 0, 3, 0, 0),              // 12
+            enc(0x95, 0, 0, 0, 0),              // 13: exit (hot!)
+            enc(0xbf, 0, 5, 0, 0),              // 14: mov r0, r5 (MUST be 1!)
+            enc(0x95, 0, 0, 0, 0),              // 15: exit (warm overflow!)
+            enc(0x85, 0, 0, 0, abort_h as i32), // 16: call abort (cold!)
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let prog = SbpfCompiledProgram::compile(cfg, &t_bool, 0, &is_sys, &|_| None).unwrap();
+        verify_x64_and_fp("round7_bool_branch_fusion", prog.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 8];
+        let mut b2 = vec![0u8; 8];
+        let mut regs = [0u64; 11];
+
+        // 2a. Hot path (`r1=10, r2=20` -> r3=30, no overflow, r3!=0 -> r0=30, r5=0, r4=0, CU=14!):
+        regs[1] = 10;
+        regs[2] = 20;
+        let mut ctx_h = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_h = unsafe {
+            prog.run_with_text(&mut ctx_h, 0, &t_bool, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_h, SbpfExitCode::Ok);
+        assert_eq!(ctx_h.regs[0], 30);
+        assert_eq!(ctx_h.regs[5], 0);
+        assert_eq!(ctx_h.regs[4], 0);
+        assert_eq!(100 - ctx_h.cu_remaining, 14);
+
+        // 2b. Warm taken path (`r1=u64::MAX, r2=5` -> wraps to 4 < u64::MAX -> pc 14 -> r0=r5=1, exact CU = 6 + 2 = 8!):
+        regs[1] = u64::MAX;
+        regs[2] = 5;
+        let mut ctx_w = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_w = unsafe {
+            prog.run_with_text(&mut ctx_w, 0, &t_bool, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_w, SbpfExitCode::Ok);
+        assert_eq!(ctx_w.regs[0], 1, "warm bool-branch stub MUST materialize r5 = 1!");
+        assert_eq!(ctx_w.regs[5], 1);
+        assert_eq!(100 - ctx_w.cu_remaining, 8); // pc 0,1,2,3,5,6 (6) + pc 14,15 (2) = 8
+
+        // 2c. Cold taken path (`r1=0, r2=0` -> r3=0 -> pc 16 abort, r4=1, exact CU = 11 + 1 = 12!):
+        regs[1] = 0;
+        regs[2] = 0;
+        let mut ctx_c = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_c = unsafe {
+            prog.run_with_text(&mut ctx_c, 0, &t_bool, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_c, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_c.next_pc, 16);
+        assert_eq!(ctx_c.regs[4], 1, "cold bool-branch stub MUST materialize r4 = 1!");
+        assert_eq!(100 - ctx_c.cu_remaining, 12); // pc 0..6 (7) + pc 7,8,10,11 (4) + pc 16 (1) = 12
+    }
+
+    // 3. 0-frame-push `PureLeafFast` callee (hot 0 PUSH_LEAF, mid-callee OOC + resume, depth trap, CALL_REG)!
+    {
+        let h_leaf = 0x55AA_1111u32;
+        let h_rec = 0x55AA_2222u32;
+        // pc 0: mov r6, 0xCAFE
+        // pc 1: call pure_leaf_fast (pc 3)
+        // pc 2: exit
+        // --- pure_leaf_fast (pc 3..=7, 5 insns, pure ALU + exit!) ---
+        // pc 3: mov r0, r1
+        // pc 4: lsh64 r0, 2
+        // pc 5: add64 r0, r2
+        // pc 6: add64 r0, 7
+        // pc 7: exit
+        // --- depth recursion (pc 8..=13) ---
+        // pc 8: jeq r5, 0, +3 (-> 12)
+        // pc 9: sub64 r5, 1
+        // pc 10: call rec (pc 8)
+        // pc 11: exit
+        // pc 12: call pure_leaf_fast (pc 3)
+        // pc 13: exit
+        // --- CALL_REG caller (pc 14..=16) ---
+        // pc 14: mov r6, 0xBEEF
+        // pc 15: callx r5
+        // pc 16: exit
+        let t_pl = pack(&[
+            enc(0xb7, 6, 0, 0, 0xCAFE),
+            enc(0x85, 0, 0, 0, h_leaf as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 3..=7
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x67, 0, 0, 0, 2),
+            enc(0x0f, 0, 2, 0, 0),
+            enc(0x07, 0, 0, 0, 7),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 8..=13
+            enc(0x15, 5, 0, 3, 0),
+            enc(0x17, 5, 0, 0, 1),
+            enc(0x85, 0, 0, 0, h_rec as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, h_leaf as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 14..=16
+            enc(0xb7, 6, 0, 0, 0xBEEF),
+            enc(0x8d, 0, 0, 0, 5),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let lookup_int = |h: u32| match h {
+            x if x == h_leaf => Some(3usize),
+            x if x == h_rec => Some(8usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_pl, 0, &|_| false, &lookup_int).unwrap();
+        verify_x64_and_fp("round7_pure_leaf_fast", prog.machine_code_bytes());
+
+        let helpers = prog.debug_helper_offsets();
+        let push_leaf_off = helpers.iter().find(|&&(n, _)| n == "PUSH_LEAF").unwrap().1;
+        let mut b1 = vec![0u8; 8];
+        let mut b2 = vec![0u8; 8];
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        regs[2] = 3;
+
+        // 3a. Hot path: 0 PUSH_LEAF hits, r0 = 10*4 + 3 + 7 = 50, CU = 2 + 5 + 1 = 8!
+        let mut ctx = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx.regs[10];
+        let mut leaf_pushes = 0u32;
+        let (rc, _) = unsafe {
+            prog.run_with_text_profiled(
+                &mut ctx,
+                0,
+                &t_pl,
+                &|_| false,
+                &lookup_int,
+                fail_on_miss_trampoline,
+                |off, _| {
+                    if off as u32 == push_leaf_off {
+                        leaf_pushes += 1;
+                    }
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(leaf_pushes, 0, "hot PureLeafFast MUST skip PUSH_LEAF!");
+        assert_eq!(ctx.regs[0], 50);
+        assert_eq!(ctx.regs[6], 0xCAFE);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(100 - ctx.cu_remaining, 8);
+
+        // 3b. Mid-callee OOC (`cu = 5`: caller 2 + pc 3,4,5 [3] = 5 -> OOC at pc=6!) + resume!
+        let mut ctx_ooc = make_ctx(5, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_ooc = unsafe {
+            prog.run_with_text(&mut ctx_ooc, 0, &t_pl, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ooc.cu_remaining, 0);
+        assert_eq!(ctx_ooc.call_depth, 1);
+        assert_eq!(ctx_ooc.next_pc, 6);
+        assert_eq!(ctx_ooc.regs[10], init_r10 + 4096);
+        ctx_ooc.cu_remaining = 100;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_ooc, 6, &t_pl, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_ooc.regs[0], 50);
+        assert_eq!(ctx_ooc.regs[6], 0xCAFE);
+        assert_eq!(ctx_ooc.regs[10], init_r10);
+        assert_eq!(ctx_ooc.call_depth, 0);
+
+        // 3c. CallDepthExceeded at max_call_depth = 4 (pc=8, r5=3 -> depth 3 -> call at pc=12 traps!)
+        let prog_dep = SbpfCompiledProgram::compile(cfg, &t_pl, 8, &|_| false, &lookup_int).unwrap();
+        regs[5] = 3;
+        let mut ctx_dep = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_dep = unsafe {
+            prog_dep
+                .run_with_text(&mut ctx_dep, 8, &t_pl, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_dep, SbpfExitCode::CallDepthExceeded);
+        assert_eq!(ctx_dep.call_depth, 4);
+        assert_eq!(ctx_dep.next_pc, 12);
+
+        // 3d. CALL_REG targeting PureLeafFast entry (pc=14, r5 = text_vaddr + 3*8) deopts cleanly!
+        let prog_cx = SbpfCompiledProgram::compile(cfg, &t_pl, 14, &|_| false, &lookup_int).unwrap();
+        regs[5] = cfg.text_vaddr + 3 * 8;
+        let mut ctx_cx = make_ctx(100, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_cx = unsafe {
+            prog_cx
+                .run_with_text(&mut ctx_cx, 14, &t_pl, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_cx, SbpfExitCode::Ok);
+        assert_eq!(ctx_cx.regs[0], 50);
+        assert_eq!(ctx_cx.regs[6], 0xBEEF);
+        assert_eq!(ctx_cx.regs[10], init_r10);
+        assert_eq!(ctx_cx.call_depth, 0);
+    }
+
+    // 4. Bundled mainnet `pinocchio_token_program.so` compile time, code size, `#UD` & `rbp` FP audit!
+    {
+        let elf = lean_svm_jit::sbpf::parse_elf(lean_svm_jit::builtins::PINOCCHIO_TOKEN_PROGRAM_ELF)
+            .expect("parse bundled pinocchio_token_program.so");
+        let pcfg = SbpfCompileConfig {
+            version: elf.version,
+            stack_frame_size: 4096,
+            max_call_depth: 64,
+            text_vaddr: elf.text_vaddr,
+        };
+        let t0 = std::time::Instant::now();
+        let prog = SbpfCompiledProgram::compile(
+            pcfg,
+            &elf.text,
+            elf.entry_pc,
+            &|_| true,
+            &|_| None,
+        )
+        .expect("compile pinocchio_token_program.so");
+        let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let slots = elf.text.len() / 8;
+        let hot = prog.hot_code_length();
+        let total = prog.machine_code_bytes().len();
+        verify_x64_and_fp("pinocchio_token_program.so", prog.machine_code_bytes());
+        println!(
+            "[PTOKEN .SO OK] pinocchio_token_program.so | slots={slots:5} | hot={hot:7}B ({:.2} B/slot) | total={total:7}B | compile={compile_ms:.2}ms (0 #UD, 0 rbp clobbers!)",
+            hot as f64 / slots.max(1) as f64
+        );
     }
 }

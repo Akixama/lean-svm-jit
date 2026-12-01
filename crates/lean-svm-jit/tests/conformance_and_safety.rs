@@ -80,6 +80,10 @@ fn x64_encode_decode_roundtrip_exhaustive() {
         check(Insn::Idiv32(d));
         check(Insn::ShlImm64(d, 17));
         check(Insn::SarCl32(d));
+        check(Insn::Rol64Imm(d, 13));
+        check(Insn::Ror64Imm(d, 51));
+        check(Insn::Rol32Imm(d, 7));
+        check(Insn::Ror32Imm(d, 25));
         check(Insn::Rol16Imm(d, 8));
         check(Insn::Bswap32(d));
         check(Insn::Bswap64(d));
@@ -93,6 +97,8 @@ fn x64_encode_decode_roundtrip_exhaustive() {
             check(Insn::Movsx64_32(d, s));
             check(Insn::AddRR64(d, s));
             check(Insn::ImulRR64(d, s));
+            check(Insn::ImulImm64(d, s, 100));
+            check(Insn::ImulImm32(d, s, -42));
             check(Insn::CmpRR64(d, s));
             check(Insn::TestRR32(d, s));
             check(Insn::Load64(d, s, 272));
@@ -103,6 +109,20 @@ fn x64_encode_decode_roundtrip_exhaustive() {
             check(Insn::Store32(d, s, 12));
             check(Insn::Store16(d, s, 0));
             check(Insn::Store8(d, s, 4));
+            check(Insn::LeaDisp64(d, s, -128));
+            check(Insn::SubMemRR64(d, 0, s));
+            check(Insn::CmpMemRR64(d, 0, s));
+            if s != Reg::Rsp {
+                check(Insn::LoadSib64(d, Reg::Rdx, s, 16));
+                check(Insn::LoadSib32(d, Reg::Rcx, s, -8));
+                check(Insn::LoadSib16z(d, Reg::Rdx, s, 0));
+                check(Insn::LoadSib8z(d, Reg::Rcx, s, 4));
+                check(Insn::StoreSib64(Reg::Rdx, s, 24, d));
+                check(Insn::StoreSib32(Reg::Rcx, s, 0, d));
+                check(Insn::StoreSib16(Reg::Rdx, s, -2, d));
+                check(Insn::StoreSib8(Reg::Rcx, s, 1, d));
+                check(Insn::LeaSib64(d, Reg::Rdx, s, 3, -64));
+            }
         }
     }
 }

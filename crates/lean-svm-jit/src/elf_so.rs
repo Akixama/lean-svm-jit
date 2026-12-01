@@ -501,6 +501,13 @@ impl SharedLibVm {
                     regs[d as usize] =
                         ((regs[d as usize] as u32).wrapping_mul(regs[s as usize] as u32)) as u64;
                 }
+                Insn::ImulImm64(d, s, imm) => {
+                    regs[d as usize] = regs[s as usize].wrapping_mul(imm as i64 as u64);
+                }
+                Insn::ImulImm32(d, s, imm) => {
+                    regs[d as usize] =
+                        ((regs[s as usize] as u32).wrapping_mul(imm as u32)) as u64;
+                }
                 Insn::Mul64(s) => {
                     let p = (regs[Reg::Rax as usize] as u128) * (regs[s as usize] as u128);
                     regs[Reg::Rax as usize] = p as u64;
@@ -584,6 +591,10 @@ impl SharedLibVm {
                 Insn::ShlCl32(d) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shl((regs[Reg::Rcx as usize] & 31) as u32) as u64,
                 Insn::ShrCl32(d) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shr((regs[Reg::Rcx as usize] & 31) as u32) as u64,
                 Insn::SarCl32(d) => regs[d as usize] = ((regs[d as usize] as u32 as i32).wrapping_shr((regs[Reg::Rcx as usize] & 31) as u32) as u32) as u64,
+                Insn::Rol64Imm(d, imm) => regs[d as usize] = regs[d as usize].rotate_left((imm & 63) as u32),
+                Insn::Ror64Imm(d, imm) => regs[d as usize] = regs[d as usize].rotate_right((imm & 63) as u32),
+                Insn::Rol32Imm(d, imm) => regs[d as usize] = (regs[d as usize] as u32).rotate_left((imm & 31) as u32) as u64,
+                Insn::Ror32Imm(d, imm) => regs[d as usize] = (regs[d as usize] as u32).rotate_right((imm & 31) as u32) as u64,
                 Insn::Rol16Imm(d, imm) => {
                     let lo = (regs[d as usize] as u16).rotate_left((imm & 15) as u32);
                     regs[d as usize] = (regs[d as usize] & !0xFFFF) | (lo as u64);
@@ -606,11 +617,63 @@ impl SharedLibVm {
                 Insn::Store32(b, s, disp) => self.write_n(regs[b as usize].wrapping_add(disp as i64 as u64), regs[s as usize], 4, pc)?,
                 Insn::Store16(b, s, disp) => self.write_n(regs[b as usize].wrapping_add(disp as i64 as u64), regs[s as usize], 2, pc)?,
                 Insn::Store8(b, s, disp) => self.write_n(regs[b as usize].wrapping_add(disp as i64 as u64), regs[s as usize], 1, pc)?,
+                Insn::LoadSib64(d, b, idx, disp) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    regs[d as usize] = self.read_n(addr, 8, pc)?;
+                }
+                Insn::LoadSib32(d, b, idx, disp) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    regs[d as usize] = self.read_n(addr, 4, pc)?;
+                }
+                Insn::LoadSib16z(d, b, idx, disp) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    regs[d as usize] = self.read_n(addr, 2, pc)?;
+                }
+                Insn::LoadSib8z(d, b, idx, disp) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    regs[d as usize] = self.read_n(addr, 1, pc)?;
+                }
+                Insn::StoreSib64(b, idx, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, regs[s as usize], 8, pc)?;
+                }
+                Insn::StoreSib32(b, idx, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, regs[s as usize], 4, pc)?;
+                }
+                Insn::StoreSib16(b, idx, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, regs[s as usize], 2, pc)?;
+                }
+                Insn::StoreSib8(b, idx, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(regs[idx as usize]).wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, regs[s as usize], 1, pc)?;
+                }
+                Insn::LeaDisp64(d, b, disp) => {
+                    regs[d as usize] = regs[b as usize].wrapping_add(disp as i64 as u64);
+                }
+                Insn::LeaSib64(d, b, idx, scale, disp) => {
+                    let scaled = regs[idx as usize].wrapping_shl((scale & 3) as u32);
+                    regs[d as usize] = regs[b as usize].wrapping_add(scaled).wrapping_add(disp as i64 as u64);
+                }
                 Insn::SubMemImm64(b, disp, imm) => {
                     let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                     let old = self.read_n(addr, 8, pc)?;
                     let rhs = imm as i64 as u64;
                     self.write_n(addr, old.wrapping_sub(rhs), 8, pc)?;
+                    flags = Flags::sub64(old, rhs);
+                }
+                Insn::SubMemRR64(b, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    let old = self.read_n(addr, 8, pc)?;
+                    let rhs = regs[s as usize];
+                    self.write_n(addr, old.wrapping_sub(rhs), 8, pc)?;
+                    flags = Flags::sub64(old, rhs);
+                }
+                Insn::CmpMemRR64(b, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    let old = self.read_n(addr, 8, pc)?;
+                    let rhs = regs[s as usize];
                     flags = Flags::sub64(old, rhs);
                 }
                 Insn::StoreMemImm32(b, disp, imm) => {

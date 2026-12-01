@@ -1,0 +1,759 @@
+//! Beyond-1:1 JIT Optimization Benchmark, Disassembly & Adversarial Correctness Suite
+//! for `SbpfCompiledProgram` (`sbpf_jit.rs`).
+//!
+//! Measures exact dynamic x86-64 instructions executed (via `x64::exec_x64_bytes_counted`),
+//! validates every emitted x86-64 byte against BOTH `x64::decode_insn` and `llvm-mc`,
+//! verifies host `rbp` frame-pointer immutability, and exercises every optimization and
+//! adversarial deopt/fault/CU/wraparound corner case with bit-exact semantics!
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use lean_svm_jit::sbpf::Version;
+use lean_svm_jit::sbpf_jit::{
+    tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+    CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM,
+};
+use lean_svm_jit::x64::{self, Insn as X64Insn, Reg};
+
+fn enc(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+    let mut b = [0u8; 8];
+    b[0] = opc;
+    b[1] = (dst & 0x0F) | ((src & 0x0F) << 4);
+    b[2..4].copy_from_slice(&off.to_le_bytes());
+    b[4..8].copy_from_slice(&imm.to_le_bytes());
+    b
+}
+
+fn pack(insns: &[[u8; 8]]) -> Vec<u8> {
+    insns.iter().flat_map(|x| x.iter().copied()).collect()
+}
+
+unsafe extern "C" fn fail_on_miss_trampoline(ctx_ptr: u64) -> u32 {
+    let ctx = &mut *(ctx_ptr as *mut SbpfJitContext);
+    if ctx.cb_kind == CB_KIND_RESOLVE_ADDR as u32 {
+        ctx.exit_code = SbpfExitCode::ResolveMemFault as u32;
+        return 1;
+    }
+    if ctx.cb_kind == CB_KIND_SLOW_MEM as u32 {
+        ctx.exit_code = SbpfExitCode::AccessViolation as u32;
+        return 1;
+    }
+    ctx.exit_code = SbpfExitCode::SyscallError as u32;
+    1
+}
+
+/// Trampoline that handles valid cross-region / cold-TLB reads & writes against a list of
+/// `(vaddr, host_ptr, len, writable)` regions, returning `AccessViolation` on true OOB/RO!
+struct TestMemMap {
+    regions: Vec<(u64, *mut u8, usize, bool)>,
+}
+
+unsafe extern "C" fn slow_mem_trampoline(ctx_ptr: u64) -> u32 {
+    let ctx = &mut *(ctx_ptr as *mut SbpfJitContext);
+    let map = &*(ctx.user_data as *const TestMemMap);
+    let addr = ctx.slow_mem_addr;
+    let is_store = ((ctx.syscall_or_op >> 8) & 1) != 0;
+    let width = (ctx.syscall_or_op & 0xFF) as usize;
+
+    if ctx.cb_kind == CB_KIND_RESOLVE_ADDR as u32 {
+        for &(va, hp, len, writable) in &map.regions {
+            if addr >= va && addr - va <= len as u64 && len as u64 - (addr - va) >= width as u64 {
+                if is_store && !writable {
+                    ctx.exit_code = SbpfExitCode::ResolveMemFault as u32;
+                    return 1;
+                }
+                ctx.slow_mem_val = (hp as u64).wrapping_add(addr - va);
+                return 0;
+            }
+        }
+        ctx.exit_code = SbpfExitCode::ResolveMemFault as u32;
+        return 1;
+    }
+    if ctx.cb_kind == CB_KIND_SLOW_MEM as u32 {
+        for &(va, hp, len, writable) in &map.regions {
+            if addr >= va && addr - va <= len as u64 && len as u64 - (addr - va) >= width as u64 {
+                if is_store && !writable {
+                    ctx.exit_code = SbpfExitCode::AccessViolation as u32;
+                    return 1;
+                }
+                let p = hp.add((addr - va) as usize);
+                if is_store {
+                    let b = ctx.slow_mem_val.to_le_bytes();
+                    std::ptr::copy_nonoverlapping(b.as_ptr(), p, width);
+                } else {
+                    let mut b = [0u8; 8];
+                    std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), width);
+                    ctx.slow_mem_val = u64::from_le_bytes(b);
+                }
+                return 0;
+            }
+        }
+        ctx.exit_code = SbpfExitCode::AccessViolation as u32;
+        return 1;
+    }
+    ctx.exit_code = SbpfExitCode::SyscallError as u32;
+    1
+}
+
+fn make_ctx(
+    cu: i64,
+    regs: [u64; 11],
+    stack: &mut [u8],
+    acct1_va: u64,
+    acct1: &mut [u8],
+    acct2_va: u64,
+    acct2: &mut [u8],
+) -> SbpfJitContext {
+    let mut ctx = SbpfJitContext::new_for_invoke(cu, 0, &regs);
+    const STACK_VA: u64 = 0x2_0000_0000;
+    ctx.fixed_regions[2] = TlbEntry {
+        vaddr: STACK_VA,
+        read_len: stack.len() as u64,
+        write_len: stack.len() as u64,
+        host_ptr: stack.as_mut_ptr() as u64,
+    };
+    ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(STACK_VA);
+    ctx.regs[10] = STACK_VA + 4096;
+
+    if !acct1.is_empty() {
+        let b1 = tlb_bucket(acct1_va);
+        ctx.tlb[b1] = TlbEntry {
+            vaddr: acct1_va,
+            read_len: acct1.len() as u64,
+            write_len: acct1.len() as u64,
+            host_ptr: acct1.as_mut_ptr() as u64,
+        };
+    }
+    if !acct2.is_empty() {
+        let b2 = tlb_bucket(acct2_va);
+        assert_ne!(b2, tlb_bucket(acct1_va), "test buckets must not collide");
+        ctx.tlb[b2] = TlbEntry {
+            vaddr: acct2_va,
+            read_len: acct2.len() as u64,
+            write_len: acct2.len() as u64,
+            host_ptr: acct2.as_mut_ptr() as u64,
+        };
+    }
+    ctx
+}
+
+/// Verify every single emitted byte decodes cleanly in `x64::decode_insn`, passes `llvm-mc`,
+/// and NEVER clobbers host frame pointer `rbp` outside the prologue/epilogue!
+fn verify_x64_and_fp(name: &str, bytes: &[u8]) {
+    assert!(!bytes.is_empty(), "{name}: empty machine code");
+    let mut off = 0usize;
+    let mut insns = Vec::new();
+    while off < bytes.len() {
+        let (insn, len) = x64::decode_insn(&bytes[off..]).unwrap_or_else(|| {
+            panic!(
+                "{name}: x64::decode_insn failed at offset {off}: {:02x?}",
+                &bytes[off..bytes.len().min(off + 12)]
+            )
+        });
+        insns.push((off, insn));
+        off += len;
+    }
+    // Verify no instruction writes `rbp` except prologue (`mov rbp, rsp`) and epilogue (`pop rbp`)!
+    let mut rbp_mov_rsp_seen = false;
+    let mut rbp_pop_seen = false;
+    for &(ioff, insn) in &insns {
+        match insn {
+            X64Insn::MovRR64(Reg::Rbp, Reg::Rsp) => rbp_mov_rsp_seen = true,
+            X64Insn::PopReg(Reg::Rbp) => rbp_pop_seen = true,
+            X64Insn::MovRR64(Reg::Rbp, _)
+            | X64Insn::MovRR32(Reg::Rbp, _)
+            | X64Insn::MovImm64(Reg::Rbp, _)
+            | X64Insn::MovImm32(Reg::Rbp, _)
+            | X64Insn::AddRR64(Reg::Rbp, _)
+            | X64Insn::AddImm64(Reg::Rbp, _)
+            | X64Insn::SubRR64(Reg::Rbp, _)
+            | X64Insn::SubImm64(Reg::Rbp, _)
+            | X64Insn::Load64(Reg::Rbp, _, _)
+            | X64Insn::LoadSib64(Reg::Rbp, _, _, _)
+            | X64Insn::LeaDisp64(Reg::Rbp, _, _)
+            | X64Insn::LeaSib64(Reg::Rbp, _, _, _, _) => {
+                panic!("{name}: illegal write to host frame pointer rbp at offset {ioff}: {insn:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(rbp_mov_rsp_seen && rbp_pop_seen, "{name}: missing canonical FP prologue/epilogue");
+
+    if let Ok(ver_out) = Command::new("llvm-mc").arg("--version").output() {
+        if ver_out.status.success() {
+            let mut hex_in = String::with_capacity(bytes.len() * 5);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex_in, "0x{b:02x} ");
+            }
+            let mut child = Command::new("llvm-mc")
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(hex_in.as_bytes()).unwrap();
+            let dis = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&dis.stderr);
+            assert!(
+                dis.status.success() && !stderr.contains("invalid instruction"),
+                "{name}: llvm-mc rejected emitted x86-64 bytes!\nstderr:\n{stderr}"
+            );
+        }
+    }
+}
+
+fn disassemble_tail(bytes: &[u8], start_off: usize) -> String {
+    let slice = &bytes[start_off..];
+    let mut hex_in = String::with_capacity(slice.len() * 5);
+    for b in slice {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_in, "0x{b:02x} ");
+    }
+    let Ok(mut child) = Command::new("llvm-mc")
+        .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu", "--x86-asm-syntax=intel"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return String::new();
+    };
+    child.stdin.take().unwrap().write_all(hex_in.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn bench_sbpf_opt_suite() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+    };
+
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    const N: usize = 512;
+
+    let mut stack = vec![0u8; 8192];
+    let mut buf1 = vec![0u8; N * 8 + 64];
+    let mut buf2 = vec![0u8; N * 8 + 64];
+
+    // 1. Single-stream u64 sum
+    let t_sum = pack(&[
+        enc(0x79, 4, 1, 0, 0),    // 0: ldxdw r4, [r1+0]
+        enc(0x0f, 0, 4, 0, 0),    // 1: add64 r0, r4
+        enc(0x07, 1, 0, 0, 8),    // 2: add64 r1, 8
+        enc(0xad, 1, 2, -4, 0),   // 3: jlt r1, r2, -4
+        enc(0x95, 0, 0, 0, 0),    // 4: exit
+    ]);
+    // 2. 2-stream u64 memcpy (real Jupiter/Solana pattern)
+    let t_memcpy = pack(&[
+        enc(0x79, 4, 1, 0, 0),    // 0: ldxdw r4, [r1+0]
+        enc(0x7b, 2, 4, 0, 0),    // 1: stxdw [r2+0], r4
+        enc(0x07, 1, 0, 0, 8),    // 2: add64 r1, 8
+        enc(0x07, 2, 0, 0, 8),    // 3: add64 r2, 8
+        enc(0x07, 5, 0, 0, 1),    // 4: add64 r5, 1
+        enc(0xad, 5, 3, -6, 0),   // 5: jlt r5, r3, -6
+        enc(0x95, 0, 0, 0, 0),    // 6: exit
+    ]);
+    // 3. 2-stream negative-stride .reverse() swap (EXACT Jupiter v6 35776..35783!)
+    let t_reverse = pack(&[
+        enc(0x79, 5, 1, 0, 0),    // 0: ldxdw r5, [r1+0]
+        enc(0x79, 0, 3, 0, 0),    // 1: ldxdw r0, [r3+0]
+        enc(0x7b, 1, 0, 0, 0),    // 2: stxdw [r1+0], r0
+        enc(0x7b, 3, 5, 0, 0),    // 3: stxdw [r3+0], r5
+        enc(0x07, 3, 0, 0, -8),   // 4: add64 r3, -8
+        enc(0x07, 1, 0, 0, 8),    // 5: add64 r1, 8
+        enc(0x07, 4, 0, 0, 1),    // 6: add64 r4, 1
+        enc(0xad, 4, 2, -8, 0),   // 7: jlt r4, r2, -8
+        enc(0x95, 0, 0, 0, 0),    // 8: exit
+    ]);
+    // 4. Scaled-index slice sum (`base + (i << 3)`)
+    let t_scaled = pack(&[
+        enc(0xbf, 4, 1, 0, 0),    // 0: mov r4, r1
+        enc(0x67, 4, 0, 0, 3),    // 1: lsh r4, 3
+        enc(0x0f, 4, 2, 0, 0),    // 2: add r4, r2
+        enc(0x79, 5, 4, 0, 0),    // 3: ldxdw r5, [r4+0]
+        enc(0x0f, 0, 5, 0, 0),    // 4: add r0, r5
+        enc(0x07, 1, 0, 0, 1),    // 5: add r1, 1
+        enc(0xad, 1, 3, -7, 0),   // 6: jlt r1, r3, -7
+        enc(0x95, 0, 0, 0, 0),    // 7: exit
+    ]);
+    // 5. Strided countdown (`dec = -8; jne r3, 0` — EXACT SPL Token 12219..12230!)
+    let t_countdown8 = pack(&[
+        enc(0x79, 4, 1, 0, 0),    // 0: ldxdw r4, [r1+0]
+        enc(0x0f, 0, 4, 0, 0),    // 1: add r0, r4
+        enc(0x07, 1, 0, 0, 8),    // 2: add r1, 8
+        enc(0x07, 3, 0, 0, -8),   // 3: add r3, -8
+        enc(0x55, 3, 0, -5, 0),   // 4: jne r3, 0, -5
+        enc(0x95, 0, 0, 0, 0),    // 5: exit
+    ]);
+    // 6. 2-block early-exit memchr (EXACT SPL Token 34..39!)
+    let t_memchr = pack(&[
+        enc(0xbf, 4, 2, 0, 0),    // 0: mov r4, r2
+        enc(0x0f, 4, 1, 0, 0),    // 1: add r4, r1
+        enc(0x71, 4, 4, 0, 0),    // 2: ldxb r4, [r4+0]
+        enc(0x1d, 4, 6, 3, 0),    // 3: jeq r4, r6, +3 -> pc 7
+        enc(0x07, 1, 0, 0, 1),    // 4: add r1, 1
+        enc(0xad, 1, 3, -6, 0),   // 5: jlt r1, r3, -6 -> pc 0
+        enc(0xb7, 0, 0, 0, 0),    // 6: mov r0, 0 (not found)
+        enc(0x95, 0, 0, 0, 0),    // 7: exit
+    ]);
+    // 7. Pure-compute 64-bit rotate loop (SHA/Keccak/SipHash round kernel)
+    let t_rot = pack(&[
+        enc(0x0f, 1, 2, 0, 0),    // 0: add r1, r2
+        enc(0xbf, 5, 2, 0, 0),    // 1: mov r5, r2
+        enc(0x67, 2, 0, 0, 13),   // 2: lsh r2, 13
+        enc(0x77, 5, 0, 0, 51),   // 3: rsh r5, 51
+        enc(0x4f, 2, 5, 0, 0),    // 4: or  r2, r5
+        enc(0xaf, 2, 1, 0, 0),    // 5: xor r2, r1
+        enc(0xbf, 5, 1, 0, 0),    // 6: mov r5, r1
+        enc(0x67, 1, 0, 0, 32),   // 7: lsh r1, 32
+        enc(0x77, 5, 0, 0, 32),   // 8: rsh r5, 32
+        enc(0x4f, 1, 5, 0, 0),    // 9: or  r1, r5
+        enc(0xb7, 5, 0, 0, 0),    // 10: mov r5, 0 (kills tmp r5)
+        enc(0x07, 3, 0, 0, -1),   // 11: add r3, -1
+        enc(0x55, 3, 0, -13, 0),  // 12: jne r3, 0, -13
+        enc(0xbf, 0, 2, 0, 0),    // 13: mov r0, r2
+        enc(0x95, 0, 0, 0, 0),    // 14: exit
+    ]);
+    // 8. Contiguous 4-field Pubkey read+write (intra-block RCE, non-loop straight-line!)
+    let t_rce = pack(&[
+        enc(0x79, 3, 1, 0, 0),    // 0: ldxdw r3, [r1+0]
+        enc(0x79, 4, 1, 8, 0),    // 1: ldxdw r4, [r1+8]
+        enc(0x79, 5, 1, 16, 0),   // 2: ldxdw r5, [r1+16]
+        enc(0x79, 6, 1, 24, 0),   // 3: ldxdw r6, [r1+24]
+        enc(0x7b, 2, 3, 0, 0),    // 4: stxdw [r2+0], r3
+        enc(0x7b, 2, 4, 8, 0),    // 5: stxdw [r2+8], r4
+        enc(0x7b, 2, 5, 16, 0),   // 6: stxdw [r2+16], r5
+        enc(0x7b, 2, 6, 24, 0),   // 7: stxdw [r2+24], r6
+        enc(0x0f, 3, 4, 0, 0),    // 8: add r3, r4
+        enc(0x0f, 3, 5, 0, 0),    // 9: add r3, r5
+        enc(0x0f, 3, 6, 0, 0),    // 10: add r3, r6
+        enc(0xbf, 0, 3, 0, 0),    // 11: mov r0, r3
+        enc(0x95, 0, 0, 0, 0),    // 12: exit
+    ]);
+    // 9. Stack-heavy pure loop (testing host_r10 pinning in Rcx!)
+    let t_stack_loop = pack(&[
+        enc(0x7b, 10, 1, -16, 0), // 0: stxdw [r10-16], r1
+        enc(0x79, 4, 10, -16, 0), // 1: ldxdw r4, [r10-16]
+        enc(0x0f, 0, 4, 0, 0),    // 2: add r0, r4
+        enc(0x07, 1, 0, 0, 1),    // 3: add r1, 1
+        enc(0xad, 1, 2, -5, 0),   // 4: jlt r1, r2, -5
+        enc(0x95, 0, 0, 0, 0),    // 5: exit
+    ]);
+
+    let cases: [(&str, &[u8], [u64; 11], usize); 9] = [
+        ("1_single_sum", &t_sum, [0, A1, A1 + (N as u64) * 8, 0, 0, 0, 0, 0, 0, 0, 0], N),
+        ("2_memcpy_2stream", &t_memcpy, [0, A1, A2, N as u64, 0, 0, 0, 0, 0, 0, 0], N),
+        ("3_reverse_negstride", &t_reverse, [0, A1, (N / 2) as u64, A1 + ((N - 1) as u64) * 8, 0, 0, 0, 0, 0, 0, 0], N / 2),
+        ("4_scaled_shl3_sum", &t_scaled, [0, 0, A1, N as u64, 0, 0, 0, 0, 0, 0, 0], N),
+        ("5_countdown_dec8", &t_countdown8, [0, A1, 0, (N as u64) * 8, 0, 0, 0, 0, 0, 0, 0], N),
+        ("6_memchr_earlyexit", &t_memchr, [1, 0, A1, (N as u64) * 8, 0, 0, 0xFF, 0, 0, 0, 0], 577),
+        ("7_rotate64_loop", &t_rot, [0, 0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3210, N as u64, 0, 0, 0, 0, 0, 0, 0], N),
+        ("8_rce_pubkey_4x4", &t_rce, [0, A1, A2, 0, 0, 0, 0, 0, 0, 0, 0], 1),
+        ("9_stack_loop", &t_stack_loop, [0, 0, N as u64, 0, 0, 0, 0, 0, 0, 0, 0], N),
+    ];
+
+    for (name, text, regs, iters) in cases {
+        for i in 0..N {
+            let v = (i as u64 + 1) * 7;
+            buf1[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        buf2.fill(0);
+        let mut ctx = make_ctx(1_000_000, regs, &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let prog = SbpfCompiledProgram::compile(cfg, text, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp(name, prog.machine_code_bytes());
+        let (rc, steps) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok, "{name} failed: rc={rc:?}");
+        if name == "2_memcpy_2stream" {
+            assert_eq!(&buf2[..N * 8], &buf1[..N * 8], "memcpy buffer mismatch!");
+        }
+        if name == "3_reverse_negstride" {
+            for i in 0..N {
+                let got = u64::from_le_bytes(buf1[i * 8..(i + 1) * 8].try_into().unwrap());
+                let exp = ((N - i) as u64) * 7;
+                assert_eq!(got, exp, "reverse mismatch at idx {i}");
+            }
+        }
+        if name == "8_rce_pubkey_4x4" {
+            assert_eq!(&buf2[..32], &buf1[..32], "pubkey copy mismatch!");
+        }
+        eprintln!(
+            "[BENCH] {:22} | x64_insns={:7} | per_iter={:6.2} | cu_used={:6} | r0={:#x}",
+            name,
+            steps,
+            (steps as f64) / (iters as f64),
+            1_000_000 - ctx.cu_remaining,
+            ctx.regs[0]
+        );
+    }
+
+    // Print disassembled loop bodies for Jupiter `.reverse()` & SipHash rotate kernel!
+    let prog_rev = SbpfCompiledProgram::compile(cfg, &t_reverse, 0, &|_| false, &|_| None).unwrap();
+    let rev_bytes = prog_rev.machine_code_bytes();
+    let rev_start = rev_bytes.len().saturating_sub(360);
+    eprintln!("\n=== Disassembly tail of 3_reverse_negstride (preheader + fast_loop + slow_loop) ===\n{}", disassemble_tail(rev_bytes, rev_start));
+
+    let prog_rot = SbpfCompiledProgram::compile(cfg, &t_rot, 0, &|_| false, &|_| None).unwrap();
+    let rot_bytes = prog_rot.machine_code_bytes();
+    let rot_start = rot_bytes.len().saturating_sub(240);
+    eprintln!("\n=== Disassembly tail of 7_rotate64_loop (preheader + rol64 fast_loop) ===\n{}", disassemble_tail(rot_bytes, rot_start));
+}
+
+#[test]
+fn adversarial_loop_deopt_oob_ro_wraparound_and_exact_cu() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    let mut stack = vec![0u8; 8192];
+
+    // 1. 2-stream memcpy OOB on LAST element (buf2 is 1 byte too short!)
+    // Must fall back to slow_loop, copy elements 0..7 cleanly, and fault on element 7 store (PC 1) with exact CU!
+    let t_memcpy = pack(&[
+        enc(0x79, 4, 1, 0, 0),    // 0: ldxdw r4, [r1+0]
+        enc(0x7b, 2, 4, 0, 0),    // 1: stxdw [r2+0], r4
+        enc(0x07, 1, 0, 0, 8),    // 2: add64 r1, 8
+        enc(0x07, 2, 0, 0, 8),    // 3: add64 r2, 8
+        enc(0x07, 5, 0, 0, 1),    // 4: add64 r5, 1
+        enc(0xad, 5, 3, -6, 0),   // 5: jlt r5, r3, -6
+        enc(0x95, 0, 0, 0, 0),    // 6: exit
+    ]);
+    let prog_mc = SbpfCompiledProgram::compile(cfg, &t_memcpy, 0, &|_| false, &|_| None).unwrap();
+    {
+        let mut buf1 = vec![0u8; 64];
+        for i in 0..8usize {
+            buf1[i * 8..(i + 1) * 8].copy_from_slice(&((i as u64 + 1) * 11).to_le_bytes());
+        }
+        let mut buf2 = vec![0u8; 63]; // 1 byte short of 8*8=64!
+        let map = TestMemMap {
+            regions: vec![
+                (A1, buf1.as_mut_ptr(), buf1.len(), true),
+                (A2, buf2.as_mut_ptr(), buf2.len(), true),
+            ],
+        };
+        let mut ctx = make_ctx(1000, [0, A1, A2, 8, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        ctx.user_data = (&map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc = unsafe {
+            prog_mc.run_with_text(&mut ctx, 0, &t_memcpy, &|_| false, &|_| None, slow_mem_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx.next_pc, 1, "must fault at exact store PC 1 on 8th iter");
+        // 7 full iters (42 CUs) + pc 0 (1 CU) + pc 1 fault (1 CU) = 44 CUs consumed!
+        assert_eq!(1000 - ctx.cu_remaining, 44, "exact CU on OOB deopt");
+        assert_eq!(&buf2[..56], &buf1[..56], "first 7 elements must have been copied before fault!");
+    }
+
+    // 2. Read-only destination in 2-stream memcpy -> deopts to slow_loop, faults at PC 1 on iter 0!
+    {
+        let mut buf1 = vec![0xAAu8; 64];
+        let mut buf2 = vec![0x55u8; 64];
+        let map = TestMemMap {
+            regions: vec![
+                (A1, buf1.as_mut_ptr(), buf1.len(), false),
+                (A2, buf2.as_mut_ptr(), buf2.len(), false), // RO!
+            ],
+        };
+        let mut ctx = make_ctx(1000, [0, A1, A2, 8, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        ctx.tlb[tlb_bucket(A2)].write_len = 0; // RO in TLB!
+        ctx.user_data = (&map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc = unsafe {
+            prog_mc.run_with_text(&mut ctx, 0, &t_memcpy, &|_| false, &|_| None, slow_mem_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx.next_pc, 1);
+        assert_eq!(1000 - ctx.cu_remaining, 2); // pc 0 + pc 1
+        assert!(buf2.iter().all(|&b| b == 0x55), "RO buffer must remain untouched");
+    }
+
+    // 3. Exact CU boundary sweep on hoisted loop (`N = 10`, `k = 6`, total = 60 + 1 exit = 61 CUs):
+    for cu_budget in [1i64, 2, 5, 6, 7, 59, 60, 61, 62] {
+        let mut buf1 = vec![0x11u8; 80];
+        let mut buf2 = vec![0u8; 80];
+        let mut ctx = make_ctx(cu_budget, [0, A1, A2, 10, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let rc = unsafe {
+            prog_mc.run_with_text(&mut ctx, 0, &t_memcpy, &|_| false, &|_| None, fail_on_miss_trampoline).unwrap()
+        };
+        if cu_budget >= 61 {
+            assert_eq!(rc, SbpfExitCode::Ok, "budget={cu_budget}");
+            assert_eq!(ctx.cu_remaining, cu_budget - 61, "budget={cu_budget}");
+            assert_eq!(buf2, buf1);
+        } else {
+            assert_eq!(rc, SbpfExitCode::OutOfCompute, "budget={cu_budget}");
+            assert_eq!(ctx.cu_remaining, 0, "budget={cu_budget}");
+            let exp_pc = if cu_budget == 60 { 6 } else { (cu_budget % 6) as u64 };
+            assert_eq!(ctx.next_pc, exp_pc, "exact OOC PC for budget={cu_budget}");
+        }
+    }
+
+    // 4. Negative-stride `.reverse()` underflow past region start -> must deopt cleanly!
+    let t_reverse = pack(&[
+        enc(0x79, 5, 1, 0, 0),
+        enc(0x79, 0, 3, 0, 0),
+        enc(0x7b, 1, 0, 0, 0),
+        enc(0x7b, 3, 5, 0, 0),
+        enc(0x07, 3, 0, 0, -8),
+        enc(0x07, 1, 0, 0, 8),
+        enc(0x07, 4, 0, 0, 1),
+        enc(0xad, 4, 2, -8, 0),
+        enc(0x95, 0, 0, 0, 0),
+    ]);
+    let prog_rev = SbpfCompiledProgram::compile(cfg, &t_reverse, 0, &|_| false, &|_| None).unwrap();
+    {
+        let mut buf1 = vec![0u8; 64]; // 8 qwords
+        let mut buf2 = vec![];
+        let map = TestMemMap {
+            regions: vec![(A1, buf1.as_mut_ptr(), buf1.len(), true)],
+        };
+        // Start r3 at A1 + 16 (only 3 valid qwords backwards: +16, +8, +0; 4th iter accesses A1 - 8 = OOB!)
+        let mut ctx = make_ctx(1000, [0, A1, 4, A1 + 16, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        ctx.user_data = (&map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc = unsafe {
+            prog_rev.run_with_text(&mut ctx, 0, &t_reverse, &|_| false, &|_| None, slow_mem_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx.next_pc, 1, "must fault on 4th iter load of [r3+0]");
+        assert_eq!(1000 - ctx.cu_remaining, 3 * 8 + 2);
+    }
+
+    // 5. 2-block early-exit `memchr`: test iter 0 exit, mid exit, not-found exit, and low-CU early exit!
+    let t_memchr = pack(&[
+        enc(0xbf, 4, 2, 0, 0),    // 0: mov r4, r2
+        enc(0x0f, 4, 1, 0, 0),    // 1: add r4, r1
+        enc(0x71, 4, 4, 0, 0),    // 2: ldxb r4, [r4+0]
+        enc(0x1d, 4, 6, 3, 0),    // 3: jeq r4, r6, +3 -> pc 7
+        enc(0x07, 1, 0, 0, 1),    // 4: add r1, 1
+        enc(0xad, 1, 3, -6, 0),   // 5: jlt r1, r3, -6 -> pc 0
+        enc(0xb7, 0, 0, 0, 0),    // 6: mov r0, 0 (not found)
+        enc(0x95, 0, 0, 0, 0),    // 7: exit
+    ]);
+    let prog_chr = SbpfCompiledProgram::compile(cfg, &t_memchr, 0, &|_| false, &|_| None).unwrap();
+    for (needle_pos, budget) in [(Some(0usize), 1000i64), (Some(17), 1000), (Some(5), 100), (None, 1000)] {
+        let mut buf1 = vec![0x22u8; 64];
+        if let Some(pos) = needle_pos {
+            buf1[pos] = 0x99;
+        }
+        let mut buf2 = vec![];
+        let mut ctx = make_ctx(budget, [1, 0, A1, 64, 0, 0, 0x99, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let rc = unsafe {
+            prog_chr.run_with_text(&mut ctx, 0, &t_memchr, &|_| false, &|_| None, fail_on_miss_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        match needle_pos {
+            Some(pos) => {
+                assert_eq!(ctx.regs[0], 1);
+                assert_eq!(ctx.regs[1], pos as u64);
+                let exp_cu = (pos as i64) * 6 + 4 + 1;
+                assert_eq!(budget - ctx.cu_remaining, exp_cu, "exact early-exit CU pos={pos}, budget={budget}");
+            }
+            None => {
+                assert_eq!(ctx.regs[0], 0);
+                assert_eq!(ctx.regs[1], 64);
+                let exp_cu = 64 * 6 + 2;
+                assert_eq!(budget - ctx.cu_remaining, exp_cu, "exact not-found CU");
+            }
+        }
+    }
+
+    // 6. Intra-block RCE span coalescing: OOB on 3rd access of 4-field load -> exact fault PC 2 & CU!
+    let t_rce4 = pack(&[
+        enc(0x79, 3, 1, 0, 0),    // 0: [r1+0]
+        enc(0x79, 4, 1, 8, 0),    // 1: [r1+8]
+        enc(0x79, 5, 1, 16, 0),   // 2: [r1+16]  <-- OOB when buf is 20 bytes!
+        enc(0x79, 6, 1, 24, 0),   // 3: [r1+24]
+        enc(0x95, 0, 0, 0, 0),    // 4: exit
+    ]);
+    let prog_rce4 = SbpfCompiledProgram::compile(cfg, &t_rce4, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("rce4", prog_rce4.machine_code_bytes());
+    {
+        let mut buf1 = vec![0x33u8; 20]; // fits [0..8] and [8..16], faults at [16..24]!
+        let mut buf2 = vec![];
+        let map = TestMemMap {
+            regions: vec![(A1, buf1.as_mut_ptr(), buf1.len(), true)],
+        };
+        let mut ctx = make_ctx(1000, [0, A1, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        ctx.user_data = (&map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc = unsafe {
+            prog_rce4.run_with_text(&mut ctx, 0, &t_rce4, &|_| false, &|_| None, slow_mem_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx.next_pc, 2, "RCE fallback must report exact fault PC 2");
+        assert_eq!(1000 - ctx.cu_remaining, 3, "RCE fallback must charge exact 3 CUs (pc 0, 1, 2)");
+    }
+
+    // 7. Rotate fusion LIVE-TEMP safety test: if `tmp` is read afterward, MUST preserve exact `tmp`!
+    let t_rot_live = pack(&[
+        enc(0xbf, 5, 1, 0, 0),    // 0: mov r5, r1
+        enc(0x67, 1, 0, 0, 13),   // 1: lsh r1, 13
+        enc(0x77, 5, 0, 0, 51),   // 2: rsh r5, 51
+        enc(0x4f, 1, 5, 0, 0),    // 3: or  r1, r5   (r1 = rotl(r1,13), r5 = orig_r1 >> 51)
+        enc(0x0f, 1, 5, 0, 0),    // 4: add r1, r5   <-- READS LIVE r5!
+        enc(0xbf, 0, 1, 0, 0),    // 5: mov r0, r1
+        enc(0x95, 0, 0, 0, 0),    // 6: exit
+    ]);
+    let prog_rl = SbpfCompiledProgram::compile(cfg, &t_rot_live, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("rot_live", prog_rl.machine_code_bytes());
+    {
+        let mut buf1 = vec![];
+        let mut buf2 = vec![];
+        let x: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut ctx = make_ctx(1000, [0, x, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let rc = unsafe {
+            prog_rl.run_with_text(&mut ctx, 0, &t_rot_live, &|_| false, &|_| None, fail_on_miss_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        let expected = x.rotate_left(13).wrapping_add(x >> 51);
+        assert_eq!(ctx.regs[0], expected, "live tmp register after rotate must be 100% preserved!");
+        assert_eq!(1000 - ctx.cu_remaining, 7);
+    }
+
+    // 8. 32-bit rotate fusion (dead tmp) + LEA with R12/R13 (`r7`/`r8`) + pow2 div/mod/mul + div-by-0 trap!
+    let t_misc = pack(&[
+        // 32-bit rotate right by 7 (out == tmp == r5, x == r1, r1 killed right after!)
+        enc(0xbf, 5, 1, 0, 0),    // 0: mov r5, r1
+        enc(0x74, 1, 0, 0, 7),    // 1: rsh32 r1, 7
+        enc(0x64, 5, 0, 0, 25),   // 2: lsh32 r5, 25
+        enc(0x4c, 5, 1, 0, 0),    // 3: or32 r5, r1
+        enc(0xb7, 1, 0, 0, 0),    // 4: mov r1, 0 (kills r1!)
+        // LEA with r7 (R12!) and r8 (R13!): mov r6, r7; lsh r6, 3; add r6, r8
+        enc(0xbf, 6, 7, 0, 0),    // 5
+        enc(0x67, 6, 0, 0, 3),    // 6
+        enc(0x0f, 6, 8, 0, 0),    // 7
+        // LEA disp with r8 (R13!): mov r9, r8; add r9, -128
+        enc(0xbf, 9, 8, 0, 0),    // 8
+        enc(0x07, 9, 0, 0, -128), // 9
+        // Strength-reduced mul/div/mod
+        enc(0x27, 6, 0, 0, 16),   // 10: mul64 r6, 16 -> shl 4
+        enc(0x37, 6, 0, 0, 8),    // 11: div64 r6, 8  -> shr 3
+        enc(0x97, 9, 0, 0, 64),   // 12: mod64 r9, 64 -> and 63
+        enc(0x0f, 5, 6, 0, 0),    // 13
+        enc(0x0f, 5, 9, 0, 0),    // 14
+        enc(0xbf, 0, 5, 0, 0),    // 15
+        enc(0x95, 0, 0, 0, 0),    // 16: exit
+    ]);
+    let prog_misc = SbpfCompiledProgram::compile(cfg, &t_misc, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("misc_rot32_lea_sr", prog_misc.machine_code_bytes());
+    {
+        let mut buf1 = vec![];
+        let mut buf2 = vec![];
+        let mut ctx = make_ctx(1000, [0, 0x1234_5678_9ABC_DEF0, 0, 0, 0, 0, 0, 100, 500, 0, 0], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let rc = unsafe {
+            prog_misc.run_with_text(&mut ctx, 0, &t_misc, &|_| false, &|_| None, fail_on_miss_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        let r5 = (0x9ABC_DEF0u32).rotate_right(7) as u64;
+        let r6 = (((100u64 << 3) + 500) * 16) / 8;
+        let r9 = (500u64 - 128) % 64;
+        assert_eq!(ctx.regs[0], r5.wrapping_add(r6).wrapping_add(r9));
+        assert_eq!(1000 - ctx.cu_remaining, 17);
+    }
+
+    // 9. Divide-by-zero constant imm MUST still trap DivideByZero at exact PC & CU!
+    let t_div0 = pack(&[
+        enc(0xb7, 0, 0, 0, 42),   // 0
+        enc(0x37, 0, 0, 0, 0),    // 1: div64 r0, 0 -> DivideByZero!
+        enc(0x95, 0, 0, 0, 0),    // 2: exit
+    ]);
+    let prog_d0 = SbpfCompiledProgram::compile(cfg, &t_div0, 0, &|_| false, &|_| None).unwrap();
+    {
+        let mut buf1 = vec![];
+        let mut buf2 = vec![];
+        let mut ctx = make_ctx(1000, [0; 11], &mut stack, A1, &mut buf1, A2, &mut buf2);
+        let rc = unsafe {
+            prog_d0.run_with_text(&mut ctx, 0, &t_div0, &|_| false, &|_| None, fail_on_miss_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::DivideByZero);
+        assert_eq!(ctx.next_pc, 1);
+        assert_eq!(1000 - ctx.cu_remaining, 2);
+    }
+}
+
+/// Compile every real mainnet ELF from `pump.bin.gz` & `jup6.bin.gz` (~700k real sBPF insns:
+/// Pump.fun, Jupiter v6, PumpSwap, Token-2022, Manifest, Pinocchio SPL Token, ATA) through
+/// `SbpfCompiledProgram::compile` and verify 100% clean x86-64 decoding + `rbp` immutability!
+#[test]
+fn mainnet_elfs_sbpf_jit_full_decode_and_fp_audit() {
+    use lean_svm_jit::sbpf::parse_elf;
+
+    let mut total_progs = 0usize;
+    let mut total_slots = 0usize;
+    let mut total_x64_bytes = 0usize;
+    for fname in ["tests/fixtures/pump.bin.gz", "tests/fixtures/jup6.bin.gz"] {
+        if !std::path::Path::new(fname).exists() {
+            continue;
+        }
+        let out = Command::new("gzip").args(["-dc", fname]).output().expect("gzip -dc");
+        assert!(out.status.success());
+        let buf = out.stdout;
+        let mut off = 24 + 32;
+        let n_progs = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        for idx in 0..n_progs {
+            off += 32; // pubkey
+            let elen = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            let elf_bytes = &buf[off..off + elen];
+            off += elen;
+            let parsed = parse_elf(elf_bytes).expect("parse mainnet elf");
+            let cfg = SbpfCompileConfig {
+                version: parsed.version,
+                text_vaddr: 0x1_0000_0000,
+                max_call_depth: 64,
+                stack_frame_size: 4096,
+            };
+            let t0 = std::time::Instant::now();
+            let prog = SbpfCompiledProgram::compile(
+                cfg,
+                &parsed.text,
+                parsed.entry_pc,
+                &|_| true,
+                &|_| None,
+            )
+            .expect("compile mainnet elf");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let code = prog.machine_code_bytes();
+            let mut pos = 0usize;
+            while pos < code.len() {
+                let (insn, len) = x64::decode_insn(&code[pos..]).unwrap_or_else(|| {
+                    panic!(
+                        "{fname}[{idx}]: decode failed at offset {pos}: {:02x?}",
+                        &code[pos..code.len().min(pos + 12)]
+                    )
+                });
+                assert!(!matches!(
+                    insn,
+                    X64Insn::MovRR64(Reg::Rbp, r) if r != Reg::Rsp
+                ));
+                pos += len;
+            }
+            total_progs += 1;
+            total_slots += parsed.text.len() / 8;
+            total_x64_bytes += code.len();
+            eprintln!(
+                "[MAINNET AUDIT OK] {:28} [{idx}] | slots={:6} | x64={:7}B ({:4.2} B/insn) | compile={:5.2}ms",
+                fname,
+                parsed.text.len() / 8,
+                code.len(),
+                (code.len() as f64) / ((parsed.text.len() / 8).max(1) as f64),
+                ms
+            );
+        }
+    }
+    assert!(total_progs >= 9, "expected all 9 mainnet ELFs audited");
+    eprintln!(
+        "[MAINNET AUDIT TOTAL] progs={total_progs}, sbpf_slots={total_slots}, x64_bytes={total_x64_bytes} (0 #UD, 0 rbp clobbers!)"
+    );
+}

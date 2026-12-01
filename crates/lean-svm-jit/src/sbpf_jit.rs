@@ -722,9 +722,13 @@ struct FastEmitter {
     /// `(base_reg, off, width_bytes, proved_writable)`. When `!proved_writable`, `Rdx` holds
     /// `TlbEntry.write_len` (`> 0` iff writable), eliminating redundant `LBL_MEM_W_*` calls on RMW!
     last_mem_rax: Option<(u8, i16, u8, bool)>,
-    /// True inside a loop-versioned fast body where `Rdx` holds the preheader-proven region
-    /// `host_bias = region.host_ptr - region.vaddr` (skips all `LBL_MEM_*` calls & bounds checks!).
-    loop_fast_bias_in_rdx: bool,
+    /// Active loop-fast stream count (`0` = off, `1` = stream 0 in `Rdx`, `2` = stream 0 in `Rdx` + stream 1 in `Rcx`).
+    loop_fast_streams: u8,
+    loop_fast_start_pc: usize,
+    /// Per-PC stream assignment inside a loop-fast body (`0` = `Rdx`, `1` = `Rcx`, `0xFF` = stack/unhoisted).
+    loop_pc_stream: [u8; 64],
+    /// Active intra-block RCE coalesced base register (`< 10` means `Rax` holds `r_base + host_bias`; `0xFF` = off).
+    rce_base_reg: u8,
     /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
     /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
     rcx_is_host_r10: bool,
@@ -776,7 +780,10 @@ impl FastEmitter {
             use_stack_fast,
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
-            loop_fast_bias_in_rdx: false,
+            loop_fast_streams: 0,
+            loop_fast_start_pc: 0,
+            loop_pc_stream: [0xFF; 64],
+            rce_base_reg: 0xFF,
             rcx_is_host_r10: false,
             num_slots,
         }
@@ -811,7 +818,10 @@ impl FastEmitter {
             use_stack_fast,
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
-            loop_fast_bias_in_rdx: false,
+            loop_fast_streams: 0,
+            loop_fast_start_pc: 0,
+            loop_pc_stream: [0xFF; 64],
+            rce_base_reg: 0xFF,
             rcx_is_host_r10: false,
             num_slots,
         }
@@ -847,7 +857,10 @@ impl FastEmitter {
             use_stack_fast: true,
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
-            loop_fast_bias_in_rdx: false,
+            loop_fast_streams: 0,
+            loop_fast_start_pc: 0,
+            loop_pc_stream: [0xFF; 64],
+            rce_base_reg: 0xFF,
             rcx_is_host_r10: false,
             num_slots: 0,
         }
@@ -897,7 +910,9 @@ impl FastEmitter {
         self.use_stack_fast = true;
         self.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
         self.last_mem_rax = None;
-        self.loop_fast_bias_in_rdx = false;
+        self.loop_fast_streams = 0;
+        self.loop_fast_start_pc = 0;
+        self.rce_base_reg = 0xFF;
         self.rcx_is_host_r10 = false;
         self.num_slots = num_slots;
     }
@@ -962,6 +977,19 @@ impl FastEmitter {
     }
 
     #[inline(always)]
+    unsafe fn put6(&mut self, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8) {
+        let l = self.hot.len();
+        let p = self.hot.as_mut_ptr().add(l);
+        *p = b0;
+        *p.add(1) = b1;
+        *p.add(2) = b2;
+        *p.add(3) = b3;
+        *p.add(4) = b4;
+        *p.add(5) = b5;
+        self.hot.set_len(l + 6);
+    }
+
+    #[inline(always)]
     unsafe fn put1_u32(&mut self, b0: u8, v: u32) {
         let l = self.hot.len();
         let p = self.hot.as_mut_ptr().add(l);
@@ -1011,6 +1039,19 @@ impl FastEmitter {
         *p.add(3) = b3;
         std::ptr::write_unaligned(p.add(4) as *mut u32, v.to_le());
         self.hot.set_len(l + 8);
+    }
+
+    #[inline(always)]
+    unsafe fn put5_u32(&mut self, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, v: u32) {
+        let l = self.hot.len();
+        let p = self.hot.as_mut_ptr().add(l);
+        *p = b0;
+        *p.add(1) = b1;
+        *p.add(2) = b2;
+        *p.add(3) = b3;
+        *p.add(4) = b4;
+        std::ptr::write_unaligned(p.add(5) as *mut u32, v.to_le());
+        self.hot.set_len(l + 9);
     }
 
     // ---- Fast verified x86-64 emitters (bit-exact with `x64::decode_insn`) ----
@@ -1278,6 +1319,164 @@ impl FastEmitter {
                 self.fast_mov_imm64(Reg::Rax, sext32_to_64(imm));
                 self.fast_store_rcx(MemWidth::B8, Reg::Rax, disp);
             }
+        }
+    }
+
+    /// 1-instruction SIB load: `mov xd, [base + idx + disp]` (`base.lo3() != 5`, `idx != Rsp`).
+    #[inline(always)]
+    unsafe fn fast_load_sib(&mut self, w: MemWidth, xd: Reg, base: Reg, idx: Reg, disp: i32) {
+        debug_assert_ne!(base.lo3(), 5);
+        debug_assert_ne!(idx, Reg::Rsp);
+        let sib = ((idx.lo3() & 7) << 3) | (base.lo3() & 7);
+        let rx64 = rex(1, xd.hi1(), idx.hi1(), base.hi1());
+        let rx32 = rex(0, xd.hi1(), idx.hi1(), base.hi1());
+        let l = xd.lo3();
+        if disp == 0 {
+            match w {
+                MemWidth::B8 => self.put4(rx64, 0x8B, modrm(0, l, 4), sib),
+                MemWidth::B4 => self.put4(rx32, 0x8B, modrm(0, l, 4), sib),
+                MemWidth::B2 => self.put5(rx32, 0x0F, 0xB7, modrm(0, l, 4), sib),
+                MemWidth::B1 => self.put5(rx32, 0x0F, 0xB6, modrm(0, l, 4), sib),
+            }
+        } else if (-128..=127).contains(&disp) {
+            let d8 = disp as i8 as u8;
+            match w {
+                MemWidth::B8 => self.put5(rx64, 0x8B, modrm(1, l, 4), sib, d8),
+                MemWidth::B4 => self.put5(rx32, 0x8B, modrm(1, l, 4), sib, d8),
+                MemWidth::B2 => self.put6(rx32, 0x0F, 0xB7, modrm(1, l, 4), sib, d8),
+                MemWidth::B1 => self.put6(rx32, 0x0F, 0xB6, modrm(1, l, 4), sib, d8),
+            }
+        } else {
+            let d32 = disp as u32;
+            match w {
+                MemWidth::B8 => self.put4_u32(rx64, 0x8B, modrm(2, l, 4), sib, d32),
+                MemWidth::B4 => self.put4_u32(rx32, 0x8B, modrm(2, l, 4), sib, d32),
+                MemWidth::B2 => self.put5_u32(rx32, 0x0F, 0xB7, modrm(2, l, 4), sib, d32),
+                MemWidth::B1 => self.put5_u32(rx32, 0x0F, 0xB6, modrm(2, l, 4), sib, d32),
+            }
+        }
+    }
+
+    /// 1-instruction SIB store: `mov [base + idx + disp], xs` (`base.lo3() != 5`, `idx != Rsp`).
+    #[inline(always)]
+    unsafe fn fast_store_sib(&mut self, w: MemWidth, base: Reg, idx: Reg, disp: i32, xs: Reg) {
+        debug_assert_ne!(base.lo3(), 5);
+        debug_assert_ne!(idx, Reg::Rsp);
+        let sib = ((idx.lo3() & 7) << 3) | (base.lo3() & 7);
+        let rx64 = rex(1, xs.hi1(), idx.hi1(), base.hi1());
+        let rx32 = rex(0, xs.hi1(), idx.hi1(), base.hi1());
+        let l = xs.lo3();
+        if disp == 0 {
+            match w {
+                MemWidth::B8 => self.put4(rx64, 0x89, modrm(0, l, 4), sib),
+                MemWidth::B4 => self.put4(rx32, 0x89, modrm(0, l, 4), sib),
+                MemWidth::B2 => self.put5(0x66, rx32, 0x89, modrm(0, l, 4), sib),
+                MemWidth::B1 => self.put4(rx32, 0x88, modrm(0, l, 4), sib),
+            }
+        } else if (-128..=127).contains(&disp) {
+            let d8 = disp as i8 as u8;
+            match w {
+                MemWidth::B8 => self.put5(rx64, 0x89, modrm(1, l, 4), sib, d8),
+                MemWidth::B4 => self.put5(rx32, 0x89, modrm(1, l, 4), sib, d8),
+                MemWidth::B2 => self.put6(0x66, rx32, 0x89, modrm(1, l, 4), sib, d8),
+                MemWidth::B1 => self.put5(rx32, 0x88, modrm(1, l, 4), sib, d8),
+            }
+        } else {
+            let d32 = disp as u32;
+            match w {
+                MemWidth::B8 => self.put4_u32(rx64, 0x89, modrm(2, l, 4), sib, d32),
+                MemWidth::B4 => self.put4_u32(rx32, 0x89, modrm(2, l, 4), sib, d32),
+                MemWidth::B2 => self.put5_u32(0x66, rx32, 0x89, modrm(2, l, 4), sib, d32),
+                MemWidth::B1 => self.put4_u32(rx32, 0x88, modrm(2, l, 4), sib, d32),
+            }
+        }
+    }
+
+    /// Direct `[base + idx + disp] = imm` using `Rax` as temp (preserves BOTH `Rcx` and `Rdx`!).
+    #[inline(always)]
+    unsafe fn fast_store_imm_sib(&mut self, w: MemWidth, base: Reg, idx: Reg, disp: i32, imm: i32) {
+        self.last_mem_rax = None;
+        match w {
+            MemWidth::B1 => {
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_sib(MemWidth::B1, base, idx, disp, Reg::Rax);
+            }
+            MemWidth::B2 => {
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_sib(MemWidth::B2, base, idx, disp, Reg::Rax);
+            }
+            MemWidth::B4 => {
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_sib(MemWidth::B4, base, idx, disp, Reg::Rax);
+            }
+            MemWidth::B8 => {
+                self.fast_mov_imm64(Reg::Rax, sext32_to_64(imm));
+                self.fast_store_sib(MemWidth::B8, base, idx, disp, Reg::Rax);
+            }
+        }
+    }
+
+    /// 1-instruction 64-bit `lea xd, [base + disp]` (handles `R12`/`R13`/`Rbp` cleanly!).
+    #[inline(always)]
+    unsafe fn fast_lea_disp64(&mut self, xd: Reg, base: Reg, disp: i32) {
+        let rx = rex(1, xd.hi1(), 0, base.hi1());
+        let l = xd.lo3();
+        let b = base.lo3();
+        if disp == 0 && b != 5 {
+            if b == 4 {
+                self.put4(rx, 0x8D, modrm(0, l, 4), 0x24);
+            } else {
+                self.put3(rx, 0x8D, modrm(0, l, b));
+            }
+        } else if (-128..=127).contains(&disp) {
+            let d8 = disp as i8 as u8;
+            if b == 4 {
+                self.put5(rx, 0x8D, modrm(1, l, 4), 0x24, d8);
+            } else {
+                self.put4(rx, 0x8D, modrm(1, l, b), d8);
+            }
+        } else if b == 4 {
+            self.put4_u32(rx, 0x8D, modrm(2, l, 4), 0x24, disp as u32);
+        } else {
+            self.put3_u32(rx, 0x8D, modrm(2, l, b), disp as u32);
+        }
+    }
+
+    /// 1-instruction 64-bit `lea xd, [base + idx*(1<<scale) + disp]` (`idx != Rsp`, `scale <= 3`).
+    #[inline(always)]
+    unsafe fn fast_lea_sib64(&mut self, xd: Reg, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        debug_assert_ne!(idx, Reg::Rsp);
+        let rx = rex(1, xd.hi1(), idx.hi1(), base.hi1());
+        let sib = ((scale & 3) << 6) | ((idx.lo3() & 7) << 3) | (base.lo3() & 7);
+        let l = xd.lo3();
+        if disp == 0 && base.lo3() != 5 {
+            self.put4(rx, 0x8D, modrm(0, l, 4), sib);
+        } else if (-128..=127).contains(&disp) {
+            self.put5(rx, 0x8D, modrm(1, l, 4), sib, disp as i8 as u8);
+        } else {
+            self.put4_u32(rx, 0x8D, modrm(2, l, 4), sib, disp as u32);
+        }
+    }
+
+    /// 1-instruction immediate rotate (`rol`/`ror`, 32-bit or 64-bit).
+    #[inline(always)]
+    unsafe fn fast_rol_ror(&mut self, w: u8, is_ror: bool, xd: Reg, imm: u8) {
+        self.put4(
+            rex(w, 0, 0, xd.hi1()),
+            0xC1,
+            modrm(3, if is_ror { 1 } else { 0 }, xd.lo3()),
+            imm,
+        );
+    }
+
+    /// 1-instruction 3-operand immediate multiply: `imul xd, xs, imm` (preserves `Rax`/`Rcx`/`Rdx`!).
+    #[inline(always)]
+    unsafe fn fast_imul_imm(&mut self, w: u8, xd: Reg, xs: Reg, imm: i32) {
+        let rx = rex(w, xd.hi1(), 0, xs.hi1());
+        if (-128..=127).contains(&imm) {
+            self.put4(rx, 0x6B, modrm(3, xd.lo3(), xs.lo3()), imm as i8 as u8);
+        } else {
+            self.put3_u32(rx, 0x69, modrm(3, xd.lo3(), xs.lo3()), imm as u32);
         }
     }
 
@@ -2412,6 +2611,175 @@ fn emit_sdiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     }
 }
 
+/// Strength-reduced 64-bit unsigned divide/remainder by constant `d`.
+#[inline(always)]
+fn emit_udiv64_imm(e: &mut FastEmitter, dst: Reg, d: u64, is_mod: bool) {
+    if d == 0 {
+        unsafe { e.fast_mov_imm32(Reg::Rcx, 0); }
+        emit_udiv64(e, dst, is_mod);
+        return;
+    }
+    if d == 1 {
+        if is_mod {
+            unsafe { e.fast_rr(0, 0x31, dst, dst); } // xor dst32, dst32
+        }
+        return;
+    }
+    if d.is_power_of_two() {
+        if !is_mod {
+            let sh = d.trailing_zeros() as u8;
+            unsafe { e.put4(rex(1, 0, 0, dst.hi1()), 0xC1, modrm(3, 5, dst.lo3()), sh); }
+            return;
+        } else if (d - 1) <= i32::MAX as u64 {
+            unsafe { e.fast_imm32(1, 0x81, 4, dst, (d - 1) as i32); }
+            return;
+        }
+    }
+    // Non-zero constant divisor: skip runtime zero check & branch!
+    e.reserve_hot(32);
+    unsafe {
+        e.fast_mov_imm64(Reg::Rcx, d);
+        e.fast_mov64_rr(Reg::Rax, dst);
+        e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx);
+        e.put3(rex(1, 0, 0, Reg::Rcx.hi1()), 0xF7, modrm(3, 6, Reg::Rcx.lo3()));
+        e.fast_mov64_rr(dst, if is_mod { Reg::Rdx } else { Reg::Rax });
+    }
+}
+
+/// Strength-reduced 32-bit unsigned divide/remainder by constant `d`.
+#[inline(always)]
+fn emit_udiv32_imm(e: &mut FastEmitter, dst: Reg, d: u32, is_mod: bool) {
+    if d == 0 {
+        unsafe { e.fast_mov_imm32(Reg::Rcx, 0); }
+        emit_udiv32(e, dst, is_mod);
+        return;
+    }
+    if d == 1 {
+        unsafe {
+            if is_mod {
+                e.fast_rr(0, 0x31, dst, dst);
+            } else {
+                e.fast_mov32_rr(dst, dst); // zero-extend upper 32 bits
+            }
+        }
+        return;
+    }
+    if d.is_power_of_two() {
+        if !is_mod {
+            let sh = d.trailing_zeros() as u8;
+            unsafe { e.put4(rex(0, 0, 0, dst.hi1()), 0xC1, modrm(3, 5, dst.lo3()), sh); }
+            return;
+        } else {
+            unsafe { e.fast_imm32(0, 0x81, 4, dst, (d - 1) as i32); }
+            return;
+        }
+    }
+    e.reserve_hot(28);
+    unsafe {
+        e.fast_mov_imm32(Reg::Rcx, d);
+        e.fast_mov32_rr(Reg::Rax, dst);
+        e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx);
+        e.put3(rex(0, 0, 0, Reg::Rcx.hi1()), 0xF7, modrm(3, 6, Reg::Rcx.lo3()));
+        e.fast_mov32_rr(dst, if is_mod { Reg::Rdx } else { Reg::Rax });
+    }
+}
+
+/// Strength-reduced 64-bit signed divide/remainder by constant `imm_s` (skips `#DE` checks when `imm_s ∉ {0, -1}`).
+#[inline(always)]
+fn emit_sdiv64_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32, is_mod: bool) {
+    if imm_s == 0 || imm_s == -1 {
+        unsafe { e.fast_mov_imm64(Reg::Rcx, sext32_to_64(imm_s)); }
+        emit_sdiv64(e, dst, is_mod);
+        return;
+    }
+    if imm_s == 1 {
+        if is_mod {
+            unsafe { e.fast_rr(0, 0x31, dst, dst); }
+        }
+        return;
+    }
+    e.reserve_hot(32);
+    unsafe {
+        e.fast_mov_imm64(Reg::Rcx, sext32_to_64(imm_s));
+        e.fast_mov64_rr(Reg::Rax, dst);
+        e.put2(0x48, 0x99); // cqo
+        e.put3(rex(1, 0, 0, Reg::Rcx.hi1()), 0xF7, modrm(3, 7, Reg::Rcx.lo3()));
+        e.fast_mov64_rr(dst, if is_mod { Reg::Rdx } else { Reg::Rax });
+    }
+}
+
+/// Strength-reduced 32-bit signed divide/remainder by constant `imm_s` (skips `#DE` checks when `imm_s ∉ {0, -1}`).
+#[inline(always)]
+fn emit_sdiv32_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32, is_mod: bool) {
+    if imm_s == 0 || imm_s == -1 {
+        unsafe { e.fast_mov_imm32(Reg::Rcx, imm_s as u32); }
+        emit_sdiv32(e, dst, is_mod);
+        return;
+    }
+    if imm_s == 1 {
+        unsafe {
+            if is_mod {
+                e.fast_rr(0, 0x31, dst, dst);
+            } else {
+                e.fast_mov32_rr(dst, dst);
+            }
+        }
+        return;
+    }
+    e.reserve_hot(28);
+    unsafe {
+        e.fast_mov_imm32(Reg::Rcx, imm_s as u32);
+        e.fast_mov32_rr(Reg::Rax, dst);
+        e.put1(0x99); // cdq
+        e.put3(rex(0, 0, 0, Reg::Rcx.hi1()), 0xF7, modrm(3, 7, Reg::Rcx.lo3()));
+        e.fast_mov32_rr(dst, if is_mod { Reg::Rdx } else { Reg::Rax });
+    }
+}
+
+/// 1-instruction immediate multiply (strength-reduced for `0`, `1`, and powers of 2; preserves `Rax`!).
+#[inline(always)]
+fn emit_mul64_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32) {
+    unsafe {
+        if imm_s == 0 {
+            e.fast_rr(0, 0x31, dst, dst);
+        } else if imm_s == 1 {
+            // identity
+        } else if imm_s > 0 && (imm_s as u32).is_power_of_two() {
+            let sh = (imm_s as u32).trailing_zeros() as u8;
+            e.put4(rex(1, 0, 0, dst.hi1()), 0xC1, modrm(3, 4, dst.lo3()), sh);
+        } else {
+            e.fast_imul_imm(1, dst, dst, imm_s);
+        }
+    }
+}
+
+#[inline(always)]
+fn emit_mul32_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32, need_sext: bool) {
+    let imm_u = imm_s as u32;
+    unsafe {
+        if imm_u == 0 {
+            e.fast_rr(0, 0x31, dst, dst);
+        } else if imm_u == 1 {
+            if need_sext {
+                e.fast_movsx64_32(dst, dst);
+            } else {
+                e.fast_mov32_rr(dst, dst);
+            }
+        } else if imm_u.is_power_of_two() {
+            let sh = imm_u.trailing_zeros() as u8;
+            e.put4(rex(0, 0, 0, dst.hi1()), 0xC1, modrm(3, 4, dst.lo3()), sh);
+            if need_sext {
+                e.fast_movsx64_32(dst, dst);
+            }
+        } else {
+            e.fast_imul_imm(0, dst, dst, imm_s);
+            if need_sext {
+                e.fast_movsx64_32(dst, dst);
+            }
+        }
+    }
+}
+
 /// Resolve guest register `reg` as a canonical VM value.
 /// Since host `Rbp` is reserved as the System V AMD64 frame pointer, sBPF `r10` lives at
 /// `[rbp + HOST_R10_RBP_OFF]`. When `reg == 10`, loads it into `tmp` and (when `host_r10`)
@@ -2466,7 +2834,7 @@ fn static_stack_rbp_off(
 }
 
 #[inline(always)]
-fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, src: u8, off: i16) {
+fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
     let xd = map_reg(dst);
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(48);
@@ -2485,28 +2853,29 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
         }
         return;
     }
-    if e.loop_fast_bias_in_rdx {
-        let hit = matches!(e.last_mem_rax, Some((cb, co, cw, _)) if cb == src && co == off && (w.bytes() as u8) <= cw);
+    if e.rce_base_reg == src {
         unsafe {
-            if !hit {
-                e.fast_mov64_rr(Reg::Rax, map_reg(src));
-                if off != 0 {
-                    e.fast_imm32(1, 0x81, 0, Reg::Rax, off as i32);
-                }
-                e.fast_rr(1, 0x01, Reg::Rax, Reg::Rdx); // rax = vm_addr + host_bias (Rdx)
-            }
-            e.fast_load_rax(w, xd, 0);
+            e.fast_load_rax(w, xd, off as i32);
         }
         if (dst as usize) < 10 {
             e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
         }
-        e.last_mem_rax = if dst == src {
-            None
-        } else if hit {
-            e.last_mem_rax
-        } else {
-            Some((src, off, w.bytes() as u8, true))
-        };
+        return;
+    }
+    if e.loop_fast_streams > 0 {
+        let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
+        let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
+        unsafe {
+            e.fast_load_sib(w, xd, bias_reg, map_reg(src), off as i32);
+        }
+        if (dst as usize) < 10 {
+            e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
+        }
+        if let Some((cbase, _, _, _)) = e.last_mem_rax {
+            if cbase == dst {
+                e.last_mem_rax = None;
+            }
+        }
         return;
     }
     if let Some((cb, co, cw, _)) = e.last_mem_rax {
@@ -2548,7 +2917,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
 }
 
 #[inline(always)]
-fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, src: u8, off: i16) {
+fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
@@ -2564,20 +2933,17 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
         }
         return;
     }
-    if e.loop_fast_bias_in_rdx {
-        let hit = matches!(e.last_mem_rax, Some((cb, co, cw, _)) if cb == dst && co == off && (w.bytes() as u8) <= cw);
+    if e.rce_base_reg == dst {
         unsafe {
-            if !hit {
-                e.fast_mov64_rr(Reg::Rax, map_reg(dst));
-                if off != 0 {
-                    e.fast_imm32(1, 0x81, 0, Reg::Rax, off as i32);
-                }
-                e.fast_rr(1, 0x01, Reg::Rax, Reg::Rdx);
-            }
-            e.fast_store_rax(w, map_reg(src), 0);
+            e.fast_store_rax(w, map_reg(src), off as i32);
         }
-        if !hit {
-            e.last_mem_rax = Some((dst, off, w.bytes() as u8, true));
+        return;
+    }
+    if e.loop_fast_streams > 0 {
+        let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
+        let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
+        unsafe {
+            e.fast_store_sib(w, bias_reg, map_reg(dst), off as i32, map_reg(src));
         }
         return;
     }
@@ -2630,7 +2996,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
 }
 
 #[inline(always)]
-fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, off: i16, imm: i32) {
+fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, off: i16, imm: i32) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
@@ -2640,21 +3006,18 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8,
         }
         return;
     }
-    if e.loop_fast_bias_in_rdx {
-        let hit = matches!(e.last_mem_rax, Some((cb, co, cw, _)) if cb == dst && co == off && (w.bytes() as u8) <= cw);
+    if e.rce_base_reg == dst {
+        e.rcx_is_host_r10 = false;
         unsafe {
-            if !hit {
-                e.fast_mov64_rr(Reg::Rax, map_reg(dst));
-                if off != 0 {
-                    e.fast_imm32(1, 0x81, 0, Reg::Rax, off as i32);
-                }
-                e.fast_rr(1, 0x01, Reg::Rax, Reg::Rdx);
-            }
-            e.rcx_is_host_r10 = false;
-            e.fast_store_imm_rax(w, 0, imm);
+            e.fast_store_imm_rax(w, off as i32, imm);
         }
-        if !hit {
-            e.last_mem_rax = Some((dst, off, w.bytes() as u8, true));
+        return;
+    }
+    if e.loop_fast_streams > 0 {
+        let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
+        let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
+        unsafe {
+            e.fast_store_imm_sib(w, bias_reg, map_reg(dst), off as i32, imm);
         }
         return;
     }
@@ -2992,18 +3355,18 @@ fn emit_sbpf_insn(
         }
 
         // ---- Classic LDX / STX / ST_IMM (V0..V1) ----
-        0x71 if !ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B1, dst, src, o16); (1, false) }
-        0x69 if !ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B2, dst, src, o16); (1, false) }
-        0x61 if !ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B4, dst, src, o16); (1, false) }
-        0x79 if !ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B8, dst, src, o16); (1, false) }
-        0x73 if !ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B1, dst, src, o16); (1, false) }
-        0x6b if !ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B2, dst, src, o16); (1, false) }
-        0x63 if !ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B4, dst, src, o16); (1, false) }
-        0x7b if !ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B8, dst, src, o16); (1, false) }
-        0x72 if !ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B1, dst, o16, imm_s); (1, false) }
-        0x6a if !ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B2, dst, o16, imm_s); (1, false) }
-        0x62 if !ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B4, dst, o16, imm_s); (1, false) }
-        0x7a if !ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B8, dst, o16, imm_s); (1, false) }
+        0x71 if !ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
+        0x69 if !ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B2, dst, src, o16); (1, false) }
+        0x61 if !ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B4, dst, src, o16); (1, false) }
+        0x79 if !ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B8, dst, src, o16); (1, false) }
+        0x73 if !ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
+        0x6b if !ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B2, dst, src, o16); (1, false) }
+        0x63 if !ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B4, dst, src, o16); (1, false) }
+        0x7b if !ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B8, dst, src, o16); (1, false) }
+        0x72 if !ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B1, dst, o16, imm_s); (1, false) }
+        0x6a if !ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B2, dst, o16, imm_s); (1, false) }
+        0x62 if !ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B4, dst, o16, imm_s); (1, false) }
+        0x7a if !ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B8, dst, o16, imm_s); (1, false) }
 
         // ---- ALU64 REG (hottest opcodes!) + V2 moved STX ----
         0xbf => {
@@ -3052,7 +3415,7 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x2f if ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B1, dst, src, o16); (1, false) }
+        0x2f if ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
         0x2f if !ver.enable_pqr() => {
             let xd = map_reg(dst);
             unsafe {
@@ -3061,7 +3424,7 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x3f if ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B2, dst, src, o16); (1, false) }
+        0x3f if ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B2, dst, src, o16); (1, false) }
         0x3f if !ver.enable_pqr() => {
             unsafe {
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
@@ -3108,8 +3471,8 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x8f if ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B4, dst, src, o16); (1, false) }
-        0x9f if ver.move_mem_classes() => { emit_stx(cfg, e, MemWidth::B8, dst, src, o16); (1, false) }
+        0x8f if ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B4, dst, src, o16); (1, false) }
+        0x9f if ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B8, dst, src, o16); (1, false) }
         0x9f if !ver.enable_pqr() => {
             unsafe {
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
@@ -3187,20 +3550,15 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x27 if ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B1, dst, o16, imm_s); (1, false) }
+        0x27 if ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B1, dst, o16, imm_s); (1, false) }
         0x27 if !ver.enable_pqr() => {
-            let xd = map_reg(dst);
-            unsafe {
-                e.fast_mov_imm64(Reg::Rax, sext32_to_64(imm_s));
-                e.put4(rex(1, xd.hi1(), 0, 0), 0x0F, 0xAF, modrm(3, xd.lo3(), 0));
-            }
+            emit_mul64_imm(e, map_reg(dst), imm_s);
             (1, false)
         }
-        0x37 if ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B2, dst, o16, imm_s); (1, false) }
+        0x37 if ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B2, dst, o16, imm_s); (1, false) }
         0x37 if !ver.enable_pqr() => {
-            let d = if ver.enable_pqr() { zext32(sext32_to_64(imm_s)) } else { sext32_to_64(imm_s) };
-            unsafe { e.fast_mov_imm64(Reg::Rcx, d); }
-            emit_udiv64(e, map_reg(dst), false);
+            let d = sext32_to_64(imm_s);
+            emit_udiv64_imm(e, map_reg(dst), d, false);
             (1, false)
         }
         0x47 => {
@@ -3234,17 +3592,16 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x87 if ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B4, dst, o16, imm_s); (1, false) }
+        0x87 if ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B4, dst, o16, imm_s); (1, false) }
         0x87 if !ver.disable_neg() => {
             let xd = map_reg(dst);
             unsafe { e.put3(rex(1, 0, 0, xd.hi1()), 0xF7, modrm(3, 3, xd.lo3())); }
             (1, false)
         }
-        0x97 if ver.move_mem_classes() => { emit_stimm(cfg, e, MemWidth::B8, dst, o16, imm_s); (1, false) }
+        0x97 if ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B8, dst, o16, imm_s); (1, false) }
         0x97 if !ver.enable_pqr() => {
-            let d = if ver.enable_pqr() { zext32(sext32_to_64(imm_s)) } else { sext32_to_64(imm_s) };
-            unsafe { e.fast_mov_imm64(Reg::Rcx, d); }
-            emit_udiv64(e, map_reg(dst), true);
+            let d = sext32_to_64(imm_s);
+            emit_udiv64_imm(e, map_reg(dst), d, true);
             (1, false)
         }
         0xa7 => {
@@ -3295,29 +3652,59 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x24 if !ver.enable_pqr() => {
-            let xd = map_reg(dst);
-            unsafe {
-                e.fast_mov_imm32(Reg::Rax, imm_u);
-                e.put4(rex(0, xd.hi1(), 0, 0), 0x0F, 0xAF, modrm(3, xd.lo3(), 0));
-                if need_sext { e.fast_movsx64_32(xd, xd); }
-            }
+            emit_mul32_imm(e, map_reg(dst), imm_s, need_sext);
             (1, false)
         }
         0x34 if !ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_udiv32(e, map_reg(dst), false);
+            emit_udiv32_imm(e, map_reg(dst), imm_u, false);
             (1, false)
         }
-        0x44 => { unsafe { e.fast_imm32(0, 0x81, 1, map_reg(dst), imm_s); } (1, false) }
-        0x54 => { unsafe { e.fast_imm32(0, 0x81, 4, map_reg(dst), imm_s); } (1, false) }
+        0x44 => {
+            let xd = map_reg(dst);
+            unsafe {
+                if imm_s == 0 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.fast_imm32(0, 0x81, 1, xd, imm_s);
+                }
+            }
+            (1, false)
+        }
+        0x54 => {
+            let xd = map_reg(dst);
+            unsafe {
+                if imm_s == 0 {
+                    e.fast_rr(0, 0x31, xd, xd);
+                } else if imm_s == -1 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.fast_imm32(0, 0x81, 4, xd, imm_s);
+                }
+            }
+            (1, false)
+        }
         0x64 => {
             let xd = map_reg(dst);
-            unsafe { e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 4, xd.lo3()), (imm_u & 31) as u8); }
+            let sh = (imm_u & 31) as u8;
+            unsafe {
+                if sh == 0 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 4, xd.lo3()), sh);
+                }
+            }
             (1, false)
         }
         0x74 => {
             let xd = map_reg(dst);
-            unsafe { e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 5, xd.lo3()), (imm_u & 31) as u8); }
+            let sh = (imm_u & 31) as u8;
+            unsafe {
+                if sh == 0 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 5, xd.lo3()), sh);
+                }
+            }
             (1, false)
         }
         0x84 if !ver.disable_neg() => {
@@ -3326,14 +3713,30 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x94 if !ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_udiv32(e, map_reg(dst), true);
+            emit_udiv32_imm(e, map_reg(dst), imm_u, true);
             (1, false)
         }
-        0xa4 => { unsafe { e.fast_imm32(0, 0x81, 6, map_reg(dst), imm_s); } (1, false) }
+        0xa4 => {
+            let xd = map_reg(dst);
+            unsafe {
+                if imm_s == 0 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.fast_imm32(0, 0x81, 6, xd, imm_s);
+                }
+            }
+            (1, false)
+        }
         0xc4 => {
             let xd = map_reg(dst);
-            unsafe { e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 7, xd.lo3()), (imm_u & 31) as u8); }
+            let sh = (imm_u & 31) as u8;
+            unsafe {
+                if sh == 0 {
+                    e.fast_mov32_rr(xd, xd);
+                } else {
+                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 7, xd.lo3()), sh);
+                }
+            }
             (1, false)
         }
 
@@ -3368,7 +3771,7 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x2c if ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B1, dst, src, o16); (1, false) }
+        0x2c if ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
         0x2c if !ver.enable_pqr() => {
             let xd = map_reg(dst);
             unsafe {
@@ -3378,7 +3781,7 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x3c if ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B2, dst, src, o16); (1, false) }
+        0x3c if ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B2, dst, src, o16); (1, false) }
         0x3c if !ver.enable_pqr() => {
             unsafe {
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
@@ -3419,8 +3822,8 @@ fn emit_sbpf_insn(
             }
             (1, false)
         }
-        0x8c if ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B4, dst, src, o16); (1, false) }
-        0x9c if ver.move_mem_classes() => { emit_ldx(cfg, e, MemWidth::B8, dst, src, o16); (1, false) }
+        0x8c if ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B4, dst, src, o16); (1, false) }
+        0x9c if ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B8, dst, src, o16); (1, false) }
         0x9c if !ver.enable_pqr() => {
             unsafe {
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
@@ -3493,6 +3896,8 @@ fn emit_sbpf_insn(
                 let xd = emit_read_vm_reg(host_r10, e, dst, Reg::Rax);
                 if opc == 0x46 {
                     e.fast_imm32(0, 0xF7, 0, xd, imm_s);
+                } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
+                    e.fast_rr(0, 0x85, xd, xd);
                 } else {
                     e.fast_imm32(0, 0x81, 7, xd, imm_s);
                 }
@@ -3530,11 +3935,7 @@ fn emit_sbpf_insn(
         }
         // PQR ops (when `!enable_jmp32()` and `enable_pqr()`)
         0x86 if ver.enable_pqr() => {
-            let xd = map_reg(dst);
-            unsafe {
-                e.fast_mov_imm32(Reg::Rax, imm_u);
-                e.put4(rex(0, xd.hi1(), 0, 0), 0x0F, 0xAF, modrm(3, xd.lo3(), 0));
-            }
+            emit_mul32_imm(e, map_reg(dst), imm_s, false);
             (1, false)
         }
         0x8e if ver.enable_pqr() => {
@@ -3546,11 +3947,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x96 if ver.enable_pqr() => {
-            let xd = map_reg(dst);
-            unsafe {
-                e.fast_mov_imm64(Reg::Rax, sext32_to_64(imm_s));
-                e.put4(rex(1, xd.hi1(), 0, 0), 0x0F, 0xAF, modrm(3, xd.lo3(), 0));
-            }
+            emit_mul64_imm(e, map_reg(dst), imm_s);
             (1, false)
         }
         0x9e if ver.enable_pqr() => {
@@ -3582,8 +3979,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x46 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_udiv32(e, map_reg(dst), false);
+            emit_udiv32_imm(e, map_reg(dst), imm_u, false);
             (1, false)
         }
         0x4e if ver.enable_pqr() => {
@@ -3595,8 +3991,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x56 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm64(Reg::Rcx, zext32(sext32_to_64(imm_s))); }
-            emit_udiv64(e, map_reg(dst), false);
+            emit_udiv64_imm(e, map_reg(dst), zext32(sext32_to_64(imm_s)), false);
             (1, false)
         }
         0x5e if ver.enable_pqr() => {
@@ -3610,8 +4005,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x66 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_udiv32(e, map_reg(dst), true);
+            emit_udiv32_imm(e, map_reg(dst), imm_u, true);
             (1, false)
         }
         0x6e if ver.enable_pqr() => {
@@ -3623,8 +4017,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x76 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm64(Reg::Rcx, zext32(sext32_to_64(imm_s))); }
-            emit_udiv64(e, map_reg(dst), true);
+            emit_udiv64_imm(e, map_reg(dst), zext32(sext32_to_64(imm_s)), true);
             (1, false)
         }
         0x7e if ver.enable_pqr() => {
@@ -3658,8 +4051,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xc6 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_sdiv32(e, map_reg(dst), false);
+            emit_sdiv32_imm(e, map_reg(dst), imm_s, false);
             (1, false)
         }
         0xce if ver.enable_pqr() => {
@@ -3671,8 +4063,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xd6 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm64(Reg::Rcx, sext32_to_64(imm_s)); }
-            emit_sdiv64(e, map_reg(dst), false);
+            emit_sdiv64_imm(e, map_reg(dst), imm_s, false);
             (1, false)
         }
         0xde if ver.enable_pqr() => {
@@ -3686,8 +4077,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xe6 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm32(Reg::Rcx, imm_u); }
-            emit_sdiv32(e, map_reg(dst), true);
+            emit_sdiv32_imm(e, map_reg(dst), imm_s, true);
             (1, false)
         }
         0xee if ver.enable_pqr() => {
@@ -3699,8 +4089,7 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xf6 if ver.enable_pqr() => {
-            unsafe { e.fast_mov_imm64(Reg::Rcx, sext32_to_64(imm_s)); }
-            emit_sdiv64(e, map_reg(dst), true);
+            emit_sdiv64_imm(e, map_reg(dst), imm_s, true);
             (1, false)
         }
         0xfe if ver.enable_pqr() => {
@@ -3928,8 +4317,667 @@ fn finish_streaming_block(
 }
 
 // ============================================================================
-// Bytecode Loop Identification & Address-Translation Hoisting Pass
-// (Dual-Versioned Preheader Guard + Register-Pinned Host Bias in `Rdx`)
+// Beyond-1:1 Intra-Block Peephole Fusion & RCE Span Coalescing (`emit_block_body`)
+// ============================================================================
+
+#[inline(always)]
+fn read_raw_insn(text: &[u8], pc: usize) -> (u8, u8, u8, i16, u32, i32) {
+    let raw = unsafe { std::ptr::read_unaligned(text.as_ptr().add(pc * 8) as *const u64).to_le() };
+    let opc = raw as u8;
+    let regs = (raw >> 8) as u8;
+    let dst = regs & 0x0F;
+    let src = regs >> 4;
+    let o16 = (raw >> 16) as i16;
+    let imm_u = (raw >> 32) as u32;
+    (opc, dst, src, o16, imm_u, imm_u as i32)
+}
+
+/// Conservatively prove register `reg < 10` is dead at `start_pc` within `[start_pc, end_limit)`:
+/// returns `true` ONLY if `reg` is unconditionally overwritten by a non-faulting ALU/LDDW
+/// instruction before any read, branch, call, divide, or memory op (guaranteeing zero
+/// observable register difference even on traps!).
+fn is_reg_dead_in_block(ver: Version, text: &[u8], start_pc: usize, end_limit: usize, reg: u8) -> bool {
+    let disable_lddw = ver.disable_lddw();
+    let mut p = start_pc;
+    let mut steps = 0usize;
+    while p < end_limit && steps < 16 {
+        let (opc, dst, src, o16, _, imm_s) = read_raw_insn(text, p);
+        if opc == 0x18 && !disable_lddw {
+            if dst == reg {
+                return true;
+            }
+            p += 2;
+            steps += 1;
+            continue;
+        }
+        let cls = opc & 0x07;
+        if cls == 0x05 || cls == 0x06 {
+            return false;
+        }
+        if opc == 0xd4 || opc == 0xdc {
+            if dst == reg {
+                return false;
+            }
+            p += 1;
+            steps += 1;
+            continue;
+        }
+        if decode_mem_meta(ver, opc, dst, src, o16).is_some() {
+            // Stop conservatively at any memory op (could fault and expose register state).
+            return false;
+        }
+        // Check unconditional non-reading overwrites:
+        match opc {
+            0xb7 | 0xb4 => {
+                if dst == reg {
+                    return true;
+                }
+            }
+            0xbf | 0xbc => {
+                if src == reg {
+                    return false;
+                }
+                if dst == reg {
+                    return true;
+                }
+            }
+            0x57 | 0x54 if imm_s == 0 => {
+                if dst == reg {
+                    return true;
+                }
+            }
+            _ => {
+                if !is_safe_loop_alu(ver, opc) {
+                    return false;
+                }
+                if dst == reg || ((opc & 0x08) != 0 && src == reg) {
+                    return false;
+                }
+            }
+        }
+        p += 1;
+        steps += 1;
+    }
+    false
+}
+
+/// Try to match a 4-instruction 64-bit or 32-bit rotate idiom at `cur` and emit 1–2 x86-64 insns
+/// (`rol`/`ror`), ONLY when the discarded half register is proven dead in `[cur + 4, end_limit)`.
+#[inline]
+fn try_emit_rotate_fusion(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    cur: usize,
+    end_limit: usize,
+    e: &mut FastEmitter,
+) -> bool {
+    if cur + 4 > end_limit {
+        return false;
+    }
+    let ver = cfg.version;
+    let (o0, d0, s0, _, _, _) = read_raw_insn(text, cur);
+    let (o1, d1, _, _, imm1_u, _) = read_raw_insn(text, cur + 1);
+    let (o2, d2, _, _, imm2_u, _) = read_raw_insn(text, cur + 2);
+    let (o3, d3, s3, _, _, _) = read_raw_insn(text, cur + 3);
+
+    // Must start with `mov tmp, x` (`tmp != x`, both < 10)
+    let is_64 = o0 == 0xbf
+        && ((o1 == 0x67 && o2 == 0x77) || (o1 == 0x77 && o2 == 0x67))
+        && (o3 == 0x4f || o3 == 0xaf);
+    let is_32 = (o0 == 0xbf || (o0 == 0xbc && !ver.explicit_sign_ext()))
+        && ((o1 == 0x64 && o2 == 0x74) || (o1 == 0x74 && o2 == 0x64))
+        && (o3 == 0x4c || o3 == 0xac);
+    if !is_64 && !is_32 {
+        return false;
+    }
+    let tmp = d0;
+    let x = s0;
+    if tmp >= 10 || x >= 10 || tmp == x {
+        return false;
+    }
+    if !((d1 == x && d2 == tmp) || (d1 == tmp && d2 == x)) {
+        return false;
+    }
+    if !((d3 == x && s3 == tmp) || (d3 == tmp && s3 == x)) {
+        return false;
+    }
+    let (w_bit, is_ror, amt) = if is_64 {
+        let k1 = (imm1_u & 63) as u8;
+        let k2 = (imm2_u & 63) as u8;
+        if k1 == 0 || k2 == 0 || k1 + k2 != 64 {
+            return false;
+        }
+        (1u8, o1 == 0x77, k1)
+    } else {
+        let k1 = (imm1_u & 31) as u8;
+        let k2 = (imm2_u & 31) as u8;
+        if k1 == 0 || k2 == 0 || k1 + k2 != 32 {
+            return false;
+        }
+        (0u8, o1 == 0x74, k1)
+    };
+    let out = d3;
+    let other = s3;
+    if !is_reg_dead_in_block(ver, text, cur + 4, end_limit, other) {
+        return false;
+    }
+    // Emit 1-insn `rol/ror` (or 2-insn `mov + rol/ror` if `out == tmp`).
+    e.reserve_hot(16);
+    let xout = map_reg(out);
+    unsafe {
+        if out != x {
+            if is_64 {
+                e.fast_mov64_rr(xout, map_reg(x));
+            } else {
+                e.fast_mov32_rr(xout, map_reg(x));
+            }
+        }
+        e.fast_rol_ror(w_bit, is_ror, xout, amt);
+    }
+    e.stack_reg_off[out as usize] = STACK_OFF_UNKNOWN;
+    e.stack_reg_off[other as usize] = STACK_OFF_UNKNOWN;
+    if let Some((cb, _, _, _)) = e.last_mem_rax {
+        if cb == out || cb == other {
+            e.last_mem_rax = None;
+        }
+    }
+    true
+}
+
+/// Try to match 2- or 3-instruction 64-bit LEA idioms (`mov+shl+add`, `mov+add+add/sub`,
+/// `mov+add`, `mov+add/sub imm`) and emit a single `lea` instruction. Returns slots consumed (`0` on miss).
+#[inline]
+fn try_emit_lea_fusion(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    cur: usize,
+    end_limit: usize,
+    max_remaining: usize,
+    e: &mut FastEmitter,
+) -> usize {
+    if cur + 2 > end_limit || max_remaining < 2 {
+        return 0;
+    }
+    let ver = cfg.version;
+    let swap_sub = ver.swap_sub_imm();
+    let (o0, d, a, _, _, _) = read_raw_insn(text, cur);
+    if o0 != 0xbf || d >= 10 || a >= 10 || d == a {
+        return 0;
+    }
+    let (o1, d1, s1, _, imm1_u, imm1_s) = read_raw_insn(text, cur + 1);
+    if d1 != d {
+        return 0;
+    }
+    // Never fuse if inside an RCE window and `d == e.rce_base_reg` (defensive; RCE already stops).
+    if e.rce_base_reg == d {
+        return 0;
+    }
+
+    // 3-instruction patterns first:
+    if cur + 3 <= end_limit && max_remaining >= 3 {
+        let (o2, d2, s2, _, _, imm2_s) = read_raw_insn(text, cur + 2);
+        if d2 == d {
+            // Pattern A: `mov d, a; lsh d, 1..=3; add d, b` -> `lea d, [b + a*(1<<k)]`
+            if o1 == 0x67 && o2 == 0x0f && s2 < 10 && s2 != d {
+                let sh = (imm1_u & 63) as u8;
+                if (1..=3).contains(&sh) {
+                    e.reserve_hot(12);
+                    unsafe {
+                        e.fast_lea_sib64(map_reg(d), map_reg(s2), map_reg(a), sh, 0);
+                    }
+                    e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
+                    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
+                        e.last_mem_rax = None;
+                    }
+                    return 3;
+                }
+            }
+            // Pattern B: `mov d, a; add d, b; add/sub d, imm` -> `lea d, [a + b + disp]`
+            if o1 == 0x0f && s1 < 10 && s1 != d {
+                let disp = if o2 == 0x07 {
+                    Some(imm2_s)
+                } else if o2 == 0x17 && !swap_sub && imm2_s != i32::MIN {
+                    Some(-imm2_s)
+                } else {
+                    None
+                };
+                if let Some(disp) = disp {
+                    e.reserve_hot(12);
+                    unsafe {
+                        e.fast_lea_sib64(map_reg(d), map_reg(a), map_reg(s1), 0, disp);
+                    }
+                    e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
+                    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
+                        e.last_mem_rax = None;
+                    }
+                    return 3;
+                }
+            }
+        }
+    }
+
+    // Pattern C: `mov d, a; add d, b` -> `lea d, [a + b]`
+    if o1 == 0x0f && s1 < 10 && s1 != d {
+        e.reserve_hot(12);
+        unsafe {
+            e.fast_lea_sib64(map_reg(d), map_reg(a), map_reg(s1), 0, 0);
+        }
+        e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
+        if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
+            e.last_mem_rax = None;
+        }
+        return 2;
+    }
+
+    // Pattern D: `mov d, a; add/sub d, imm` -> `lea d, [a + disp]`
+    let disp = if o1 == 0x07 {
+        Some(imm1_s)
+    } else if o1 == 0x17 && !swap_sub && imm1_s != i32::MIN {
+        Some(-imm1_s)
+    } else {
+        None
+    };
+    if let Some(disp) = disp {
+        e.reserve_hot(12);
+        unsafe {
+            e.fast_lea_disp64(map_reg(d), map_reg(a), disp);
+        }
+        e.stack_reg_off[d as usize] = if e.stack_reg_off[a as usize] != STACK_OFF_UNKNOWN {
+            e.stack_reg_off[a as usize]
+                .checked_add(disp)
+                .unwrap_or(STACK_OFF_UNKNOWN)
+        } else {
+            STACK_OFF_UNKNOWN
+        };
+        if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
+            e.last_mem_rax = None;
+        }
+        return 2;
+    }
+    0
+}
+
+#[derive(Clone, Copy)]
+struct RceWindow {
+    base_r: u8,
+    end_pc_excl: usize,
+    min_off: i64,
+    max_end: i64,
+    needs_write: bool,
+}
+
+/// Scan forward up to 12 instructions in the current basic block for a same-base non-stack memory
+/// span (`>= 2` accesses off `base_r < 10`) that can be coalesced into ONE `LBL_LOOP_RESOLVE_REGION`
+/// check + 1-instruction `[rax + off]` loads/stores.
+fn find_rce_window(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    start_pc: usize,
+    end_limit: usize,
+    max_remaining: usize,
+    e: &FastEmitter,
+) -> Option<RceWindow> {
+    if max_remaining < 2 || start_pc + 2 > end_limit {
+        return None;
+    }
+    let ver = cfg.version;
+    let host_r10 = use_host_r10(cfg, e.use_stack_fast);
+    let swap_sub = ver.swap_sub_imm();
+    let rax_lut = if ver.move_mem_classes() {
+        &MEM_RAX_PRESERVE_V2_LUT
+    } else {
+        &MEM_RAX_PRESERVE_V0_LUT
+    };
+
+    let (o0, d0, s0, off0, _, _) = read_raw_insn(text, start_pc);
+    let (is_ld0, is_st0, base_r, ld_dst0, mo0, w0) = decode_mem_meta(ver, o0, d0, s0, off0)?;
+    if base_r >= 10 {
+        return None;
+    }
+    if static_stack_rbp_off(cfg, e, base_r, mo0, w0).is_some() {
+        return None;
+    }
+    // Reject if `stx` reads `r10` (clobbers `Rdx`/complex) or first load immediately overwrites `base_r`.
+    let is_stx0 = is_st0 && ((o0 & 0x07) == 0x03 || (ver.move_mem_classes() && (o0 & 0x0F) == 0x0F));
+    if (is_stx0 && s0 >= 10) || (is_ld0 && ld_dst0 == base_r) {
+        return None;
+    }
+
+    let mut stack_off = e.stack_reg_off;
+    let mut min_off = mo0 as i64;
+    let mut max_end = (mo0 as i64) + (w0.bytes() as i64);
+    let mut needs_write = is_st0;
+    let mut mem_count = 1u32;
+    let mut distinct_addr = false;
+    let mut last_mem_end = start_pc + 1;
+
+    if is_ld0 && (ld_dst0 as usize) < 10 {
+        stack_off[ld_dst0 as usize] = STACK_OFF_UNKNOWN;
+    }
+
+    let win_cap = end_limit.min(start_pc.saturating_add(12)).min(start_pc.saturating_add(max_remaining));
+    let mut p = start_pc + 1;
+    while p < win_cap {
+        let (opc, dst, src, o16, _, imm_s) = read_raw_insn(text, p);
+        if opc == 0x18 || (opc & 0x07) == 0x05 || (opc & 0x07) == 0x06 {
+            break;
+        }
+        if let Some((is_ld, is_st, br, ld_dst, mo, w)) = decode_mem_meta(ver, opc, dst, src, o16) {
+            let is_stx = is_st && ((opc & 0x07) == 0x03 || (ver.move_mem_classes() && (opc & 0x0F) == 0x0F));
+            if is_stx && src >= 10 {
+                break;
+            }
+            let is_static_stack = host_r10
+                && (br as usize) < 11
+                && stack_off[br as usize] != STACK_OFF_UNKNOWN
+                && stack_off[br as usize]
+                    .checked_add(mo as i32)
+                    .is_some_and(|tot| {
+                        tot >= -(cfg.stack_frame_size as i32)
+                            && tot.checked_add(w.bytes() as i32).is_some_and(|en| en <= 0)
+                    });
+            if is_static_stack {
+                // Static stack `stimm` clobbers `Rax`, so stop on stack `stimm`.
+                if is_st && !is_stx {
+                    break;
+                }
+                if is_ld {
+                    if ld_dst == base_r {
+                        break;
+                    }
+                    if (ld_dst as usize) < 10 {
+                        stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
+                    }
+                }
+                p += 1;
+                continue;
+            }
+            if br != base_r {
+                break;
+            }
+            let eo = mo as i64;
+            let ee = eo + (w.bytes() as i64);
+            if eo != mo0 as i64 || w.bytes() > w0.bytes() {
+                distinct_addr = true;
+            }
+            if eo < min_off {
+                min_off = eo;
+            }
+            if ee > max_end {
+                max_end = ee;
+            }
+            if is_st {
+                needs_write = true;
+            }
+            mem_count += 1;
+            last_mem_end = p + 1;
+            if is_ld {
+                if (ld_dst as usize) < 10 {
+                    stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
+                }
+                if ld_dst == base_r {
+                    break;
+                }
+            }
+            p += 1;
+            continue;
+        }
+        // Pure non-trapping ALU preserving `Rax` and not modifying `base_r` or reading `r10`:
+        if rax_lut[opc as usize] != 1
+            || dst >= 10
+            || dst == base_r
+            || (swap_sub && (opc == 0x17 || opc == 0x14))
+            || ((opc & 0x08) != 0 && src >= 10)
+        {
+            break;
+        }
+        match opc {
+            0xbf => stack_off[dst as usize] = stack_off[src as usize],
+            0x07 => {
+                if stack_off[dst as usize] != STACK_OFF_UNKNOWN {
+                    stack_off[dst as usize] = stack_off[dst as usize]
+                        .checked_add(imm_s)
+                        .unwrap_or(STACK_OFF_UNKNOWN);
+                }
+            }
+            0x17 if !swap_sub => {
+                if stack_off[dst as usize] != STACK_OFF_UNKNOWN {
+                    stack_off[dst as usize] = stack_off[dst as usize]
+                        .checked_sub(imm_s)
+                        .unwrap_or(STACK_OFF_UNKNOWN);
+                }
+            }
+            _ => stack_off[dst as usize] = STACK_OFF_UNKNOWN,
+        }
+        p += 1;
+    }
+
+    // Only coalesce when >= 2 accesses AND not a single-address RMW (already handled by `last_mem_rax` with 0 check!).
+    if mem_count < 2 || (!distinct_addr && mem_count == 2) {
+        return None;
+    }
+    let span = max_end - min_off;
+    if span <= 0 || span > 0x3FFF_FFFF {
+        return None;
+    }
+    Some(RceWindow {
+        base_r,
+        end_pc_excl: last_mem_end,
+        min_off,
+        max_end,
+        needs_write,
+    })
+}
+
+/// Unified streaming basic-block body emitter shared by Eager, Lazy, Adhoc, Loop bodies, AND
+/// `find_fault_pc_in_block` (guaranteeing 100% byte-exact fault/COW PC recovery!).
+///
+/// Returns `(final_pc, steps_emitted, terminated)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_block_body(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    start_pc: usize,
+    end_limit: usize,
+    max_insns: usize,
+    fallthrough_pc: Option<usize>,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    mut sym_cache: Option<&mut [SymCacheEntry; 256]>,
+    e: &mut FastEmitter,
+    mut fault_probe: Option<(u32, &mut Option<(usize, u32)>)>,
+) -> (usize, u32, bool) {
+    let limit = end_limit.min(num_slots);
+    let mut cur = start_pc;
+    let mut step_idx = 0u32;
+    let mut terminated = false;
+
+    while cur < limit && (step_idx as usize) < max_insns {
+        if let Some((_, ref hit)) = fault_probe {
+            if hit.is_some() {
+                break;
+            }
+        }
+        let max_rem = max_insns - (step_idx as usize);
+
+        // 1. Intra-block multi-access RCE span coalescing (only outside loop-fast & RCE modes).
+        if e.loop_fast_streams == 0 && e.rce_base_reg == 0xFF {
+            if let Some(win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
+                let const_span = (win.max_end - win.min_off) as u32;
+                let mut slow_patches = [0u32; 3];
+                let mut slow_cnt = 0usize;
+                let saved_stack_off = e.stack_reg_off;
+
+                // Pre-check: lo_vm = base_r + min_off -> call LBL_LOOP_RESOLVE_REGION
+                e.reserve_hot(64);
+                unsafe {
+                    e.fast_mov64_rr(Reg::Rax, map_reg(win.base_r));
+                    if win.min_off > 0 {
+                        e.fast_imm32(1, 0x81, 0, Reg::Rax, win.min_off as i32);
+                        let po = (e.hot.len() + 2) as u32;
+                        e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                        slow_patches[slow_cnt] = po;
+                        slow_cnt += 1;
+                    } else if win.min_off < 0 {
+                        e.fast_imm32(1, 0x81, 5, Reg::Rax, (-win.min_off) as i32);
+                        let po = (e.hot.len() + 2) as u32;
+                        e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                        slow_patches[slow_cnt] = po;
+                        slow_cnt += 1;
+                    }
+                    e.fast_mov_imm32(Reg::Rcx, const_span);
+                    e.fast_mov_imm32(Reg::Rdx, u32::from(win.needs_write));
+                }
+                e.call_hot(LBL_LOOP_RESOLVE_REGION);
+                e.reserve_hot(24);
+                unsafe {
+                    e.fast_rr(0, 0x85, Reg::Rax, Reg::Rax);
+                    let po = (e.hot.len() + 2) as u32;
+                    e.put2_u32(0x0F, Cond::E.opcode(), 0);
+                    slow_patches[slow_cnt] = po;
+                    slow_cnt += 1;
+                    // Rax = base_r + host_bias (Rdx): 1 instruction!
+                    e.fast_lea_sib64(Reg::Rax, Reg::Rdx, map_reg(win.base_r), 0, 0);
+                }
+
+                // Fast RCE body: every `[base_r + off]` is a 1-insn `[rax + off]` load/store!
+                e.last_mem_rax = None;
+                e.rcx_is_host_r10 = false;
+                e.rce_base_reg = win.base_r;
+                let mut p = cur;
+                while p < win.end_pc_excl {
+                    let rem = win.end_pc_excl - p;
+                    let fused = try_emit_lea_fusion(cfg, text, p, win.end_pc_excl, rem, e);
+                    if fused > 0 {
+                        p += fused;
+                        continue;
+                    }
+                    let (slots, _) = emit_sbpf_insn(
+                        cfg,
+                        text,
+                        num_slots,
+                        p,
+                        None,
+                        resolve_syscall,
+                        lookup_internal,
+                        sym_cache.as_deref_mut(),
+                        e,
+                    );
+                    p += slots;
+                }
+                e.rce_base_reg = 0xFF;
+
+                // Jump over slow fallback
+                e.reserve_hot(8);
+                let done_patch = (e.hot.len() + 1) as u32;
+                unsafe {
+                    e.put1_u32(0xE9, 0);
+                }
+
+                // Slow fallback (exact `LBL_MEM_*` fault/COW/TLB-miss semantics!)
+                let slow_off = e.hot.len() as u32;
+                let hot_ptr = e.hot.as_mut_ptr();
+                for &po in &slow_patches[..slow_cnt] {
+                    let rel = (slow_off as i64 - (po as i64 + 4)) as i32;
+                    unsafe {
+                        std::ptr::write_unaligned(hot_ptr.add(po as usize) as *mut u32, (rel as u32).to_le());
+                    }
+                }
+                e.stack_reg_off = saved_stack_off;
+                e.last_mem_rax = None;
+                e.rcx_is_host_r10 = false;
+                let mut sp = cur;
+                let mut s_step = step_idx;
+                while sp < win.end_pc_excl {
+                    let before = e.hot.len() as u32;
+                    let (slots, _) = emit_sbpf_insn(
+                        cfg,
+                        text,
+                        num_slots,
+                        sp,
+                        None,
+                        resolve_syscall,
+                        lookup_internal,
+                        sym_cache.as_deref_mut(),
+                        e,
+                    );
+                    let after = e.hot.len() as u32;
+                    if let Some((probe_off, ref mut hit)) = fault_probe {
+                        if hit.is_none() && probe_off > before && probe_off <= after {
+                            **hit = Some((sp, s_step));
+                        }
+                    }
+                    sp += slots;
+                    s_step += 1;
+                }
+
+                let done_off = e.hot.len() as u32;
+                let rel_done = (done_off as i64 - (done_patch as i64 + 4)) as i32;
+                unsafe {
+                    std::ptr::write_unaligned(
+                        e.hot.as_mut_ptr().add(done_patch as usize) as *mut u32,
+                        (rel_done as u32).to_le(),
+                    );
+                }
+                e.last_mem_rax = None;
+                e.rcx_is_host_r10 = false;
+                step_idx = s_step;
+                cur = win.end_pc_excl;
+                continue;
+            }
+        }
+
+        // 2. 4-instruction 64-bit / 32-bit Rotate fusion (when dead temp proven)
+        if max_rem >= 4 && try_emit_rotate_fusion(cfg, text, cur, limit, e) {
+            cur += 4;
+            step_idx += 4;
+            continue;
+        }
+
+        // 3. 2- or 3-instruction LEA fusion (`mov+shl+add`, `mov+add+add`, `mov+add`, `mov+add/sub imm`)
+        let lea_slots = try_emit_lea_fusion(cfg, text, cur, limit, max_rem, e);
+        if lea_slots > 0 {
+            cur += lea_slots;
+            step_idx += lea_slots as u32;
+            continue;
+        }
+
+        // 4. Standard single-instruction fused emit
+        let next_ft = if cur + 1 == limit { fallthrough_pc } else { None };
+        let before = e.hot.len() as u32;
+        let (slots, is_term) = emit_sbpf_insn(
+            cfg,
+            text,
+            num_slots,
+            cur,
+            next_ft,
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+        );
+        let after = e.hot.len() as u32;
+        if let Some((probe_off, ref mut hit)) = fault_probe {
+            if hit.is_none() && probe_off > before && probe_off <= after {
+                **hit = Some((cur, step_idx));
+            }
+        }
+        cur += slots;
+        step_idx += 1;
+        if is_term {
+            terminated = true;
+            break;
+        }
+    }
+
+    (cur, step_idx, terminated)
+}
+
+// ============================================================================
+// Generalized Bytecode Loop Optimizer (0/1/2-Stream Address-Translation Hoisting,
+// Scaled Indexing, Negative Strides, Pure-Compute/Stack Loops, Early-Exit Loops,
+// Hoisted Preheader CU Deduction & `host_r10` Pinning in `Rcx`)
 // ============================================================================
 
 const SYM_NONE: u8 = 0xFF;
@@ -3946,7 +4994,45 @@ enum LoopBound {
     UpperLt { iv: u8, step: u64, bound: LoopBoundOp },
     UpperLe { iv: u8, step: u64, bound: LoopBoundOp },
     UpperNe { iv: u8, step: u64, bound: LoopBoundOp },
-    CountdownNe0 { cnt: u8, ptr_iv: u8, step: u64 },
+    CountdownNe0 { cnt: u8, dec: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamPlan {
+    base_reg: Option<u8>,
+    iv_reg: Option<u8>,
+    iv_scale: u64,
+    eff_step: i64,
+    min_off: i64,
+    max_end: i64,
+    needs_write: bool,
+}
+
+impl StreamPlan {
+    const EMPTY: Self = Self {
+        base_reg: None,
+        iv_reg: None,
+        iv_scale: 1,
+        eff_step: 0,
+        min_off: 0,
+        max_end: 0,
+        needs_write: false,
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EarlyExitPlan {
+    br_pc: usize,
+    blk1_insns: u32,
+    blk2_insns: u32,
+    cond: JmpCond,
+    is_reg: bool,
+    is_jmp32: bool,
+    dst: u8,
+    src: u8,
+    imm_s: i32,
+    is_set: bool,
+    target_pc: isize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3954,14 +5040,15 @@ struct LoopPlan {
     start_pc: usize,
     end_pc: usize,
     insn_count: u32,
-    base_reg: Option<u8>,
-    iv_reg: Option<u8>,
-    min_off: i64,
-    max_end: i64,
-    needs_write: bool,
+    num_streams: u8,
+    streams: [StreamPlan; 2],
+    pc_stream: [u8; 64],
     bound: LoopBound,
+    early_exit: Option<EarlyExitPlan>,
+    pin_r10_in_rcx: bool,
     backedge_cond: JmpCond,
     backedge_is_reg: bool,
+    backedge_is_jmp32: bool,
     backedge_dst: u8,
     backedge_src: u8,
     backedge_imm_s: i32,
@@ -3971,7 +5058,7 @@ struct LoopPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SymAddr {
     Unknown,
-    Affine { base: u8, iv: u8, off: i64 },
+    Affine { base: u8, iv: u8, scale: u64, off: i64 },
 }
 
 /// Decode memory-op `(is_load, is_store, base_reg, dst_reg, off, width)` for loop analysis.
@@ -4016,6 +5103,7 @@ fn is_safe_loop_alu(ver: Version, opc: u8) -> bool {
         | 0x0c | 0x1c | 0x4c | 0x5c | 0x6c | 0x7c | 0xac | 0xbc | 0xcc
         | 0x04 | 0x14 | 0x44 | 0x54 | 0x64 | 0x74 | 0xa4 | 0xb4 | 0xc4 => true,
         0x2f | 0x27 | 0x2c | 0x24 if !ver.enable_pqr() && !ver.move_mem_classes() => true,
+        0x86 | 0x8e | 0x96 | 0x9e if ver.enable_pqr() => true,
         0x87 if !ver.disable_neg() && !ver.move_mem_classes() => true,
         0x84 if !ver.disable_neg() => true,
         0xf7 if ver.disable_lddw() => true,
@@ -4023,15 +5111,70 @@ fn is_safe_loop_alu(ver: Version, opc: u8) -> bool {
     }
 }
 
-/// Fast O(k) bytecode loop analyzer: identifies single-block natural memory loops (`Jcc64 -> start_pc`)
-/// whose non-stack memory accesses all follow a single loop-invariant or affine-IV pointer stream,
-/// enabling preheader-guarded address-translation hoisting (`Rdx = host_ptr - vaddr`)!
+#[inline(always)]
+fn decode_jcc(opc: u8, enable_jmp32: bool) -> Option<(bool, bool, JmpCond, bool)> {
+    // Returns `(is_jmp32, is_reg, cond, is_set)`
+    match opc {
+        0x15 => Some((false, false, JmpCond::Eq, false)),
+        0x25 => Some((false, false, JmpCond::Gt, false)),
+        0x35 => Some((false, false, JmpCond::Ge, false)),
+        0x45 => Some((false, false, JmpCond::Set, true)),
+        0x55 => Some((false, false, JmpCond::Ne, false)),
+        0x65 => Some((false, false, JmpCond::Sgt, false)),
+        0x75 => Some((false, false, JmpCond::Sge, false)),
+        0xa5 => Some((false, false, JmpCond::Lt, false)),
+        0xb5 => Some((false, false, JmpCond::Le, false)),
+        0xc5 => Some((false, false, JmpCond::Slt, false)),
+        0xd5 => Some((false, false, JmpCond::Sle, false)),
+        0x1d => Some((false, true, JmpCond::Eq, false)),
+        0x2d => Some((false, true, JmpCond::Gt, false)),
+        0x3d => Some((false, true, JmpCond::Ge, false)),
+        0x4d => Some((false, true, JmpCond::Set, true)),
+        0x5d => Some((false, true, JmpCond::Ne, false)),
+        0x6d => Some((false, true, JmpCond::Sgt, false)),
+        0x7d => Some((false, true, JmpCond::Sge, false)),
+        0xad => Some((false, true, JmpCond::Lt, false)),
+        0xbd => Some((false, true, JmpCond::Le, false)),
+        0xcd => Some((false, true, JmpCond::Slt, false)),
+        0xdd => Some((false, true, JmpCond::Sle, false)),
+        0x16 if enable_jmp32 => Some((true, false, JmpCond::Eq, false)),
+        0x26 if enable_jmp32 => Some((true, false, JmpCond::Gt, false)),
+        0x36 if enable_jmp32 => Some((true, false, JmpCond::Ge, false)),
+        0x46 if enable_jmp32 => Some((true, false, JmpCond::Set, true)),
+        0x56 if enable_jmp32 => Some((true, false, JmpCond::Ne, false)),
+        0x66 if enable_jmp32 => Some((true, false, JmpCond::Sgt, false)),
+        0x76 if enable_jmp32 => Some((true, false, JmpCond::Sge, false)),
+        0xa6 if enable_jmp32 => Some((true, false, JmpCond::Lt, false)),
+        0xb6 if enable_jmp32 => Some((true, false, JmpCond::Le, false)),
+        0xc6 if enable_jmp32 => Some((true, false, JmpCond::Slt, false)),
+        0xd6 if enable_jmp32 => Some((true, false, JmpCond::Sle, false)),
+        0x1e if enable_jmp32 => Some((true, true, JmpCond::Eq, false)),
+        0x2e if enable_jmp32 => Some((true, true, JmpCond::Gt, false)),
+        0x3e if enable_jmp32 => Some((true, true, JmpCond::Ge, false)),
+        0x4e if enable_jmp32 => Some((true, true, JmpCond::Set, true)),
+        0x5e if enable_jmp32 => Some((true, true, JmpCond::Ne, false)),
+        0x6e if enable_jmp32 => Some((true, true, JmpCond::Sgt, false)),
+        0x7e if enable_jmp32 => Some((true, true, JmpCond::Sge, false)),
+        0xae if enable_jmp32 => Some((true, true, JmpCond::Lt, false)),
+        0xbe if enable_jmp32 => Some((true, true, JmpCond::Le, false)),
+        0xce if enable_jmp32 => Some((true, true, JmpCond::Slt, false)),
+        0xde if enable_jmp32 => Some((true, true, JmpCond::Sle, false)),
+        _ => None,
+    }
+}
+
+/// Fast O(k) generalized bytecode loop analyzer:
+/// - Single-block natural loops (`Jcc64/Jcc32 -> start_pc`) AND 2-block early-exit loops!
+/// - Up to 2 independent memory pointer streams (`Rdx` = bias0, `Rcx` = bias1), with positive OR
+///   negative strides, scaled indexing (`lsh64` / `mul64`), and decoupled counter vs pointer IVs!
+/// - Pure-compute & stack-only counted loops (hoisted CU deduction + `host_r10` pinned in `Rcx`)!
 fn analyze_memory_loop(
     cfg: SbpfCompileConfig,
     text: &[u8],
     num_slots: usize,
     start_pc: usize,
-    end_limit: usize,
+    first_limit: usize,
+    second_limit: usize,
     use_stack_fast: bool,
 ) -> Option<LoopPlan> {
     const MAX_OPT_LOOP_INSNS: usize = 64;
@@ -4040,38 +5183,54 @@ fn analyze_memory_loop(
     let disable_lddw = ver.disable_lddw();
     let enable_jmp32 = ver.enable_jmp32();
     let swap_sub = ver.swap_sub_imm();
-    let limit = end_limit.min(num_slots);
+    let rcx_lut = if ver.move_mem_classes() {
+        &RCX_PRESERVE_V2_LUT
+    } else {
+        &RCX_PRESERVE_V0_LUT
+    };
+    let lim1 = first_limit.min(num_slots);
+    let lim2 = second_limit.max(first_limit).min(num_slots);
 
-    // Pass A: locate backedge Jcc64 -> start_pc, verify no Rdx-clobbering/trapping ops,
-    // and collect per-register write counts & single-step induction variables.
+    // Pass A: locate backedge Jcc -> start_pc (allowing at most ONE early-exit Jcc at `lim1 - 1`),
+    // verify no Rdx-clobbering/trapping ops, track `rcx_clobbered`, `stack_mem_count`, and IVs.
     let mut cur = start_pc;
     let mut insn_count = 0u32;
     let mut writes = [0u16; 11];
+    let mut writes_blk1 = [0u16; 11];
     let mut iv_step = [0i64; 11];
     let mut non_stack_mem_count = 0u32;
+    let mut stack_mem_count = 0u32;
+    let mut rcx_clobbered = false;
     let mut stack_off = [STACK_OFF_UNKNOWN; 11];
     stack_off[10] = 0;
 
-    let (end_pc, backedge_cond, backedge_is_reg, backedge_dst, backedge_src, backedge_imm_s, backedge_is_set);
+    let mut early_exit: Option<EarlyExitPlan> = None;
+    let (
+        end_pc,
+        backedge_is_jmp32,
+        backedge_cond,
+        backedge_is_reg,
+        backedge_dst,
+        backedge_src,
+        backedge_imm_s,
+        backedge_is_set,
+    );
+
     loop {
-        if cur >= limit || (insn_count as usize) >= MAX_OPT_LOOP_INSNS {
+        let cur_lim = if early_exit.is_none() { lim1 } else { lim2 };
+        if cur >= cur_lim || (cur - start_pc) >= MAX_OPT_LOOP_INSNS || (insn_count as usize) >= MAX_OPT_LOOP_INSNS {
             return None;
         }
-        let off = cur * 8;
-        let raw = unsafe { std::ptr::read_unaligned(text.as_ptr().add(off) as *const u64).to_le() };
-        let opc = raw as u8;
-        let regs = (raw >> 8) as u8;
-        let dst = regs & 0x0F;
-        let src = regs >> 4;
-        let o16 = (raw >> 16) as i16;
-        let imm_u = (raw >> 32) as u32;
-        let imm_s = imm_u as i32;
+        let (opc, dst, src, o16, imm_u, imm_s) = read_raw_insn(text, cur);
 
         if opc == 0x18 && !disable_lddw {
-            if cur + 1 >= limit || dst >= 10 {
+            if cur + 1 >= cur_lim || dst >= 10 {
                 return None;
             }
             writes[dst as usize] += 1;
+            if early_exit.is_none() {
+                writes_blk1[dst as usize] += 1;
+            }
             stack_off[dst as usize] = STACK_OFF_UNKNOWN;
             cur += 2;
             insn_count += 1;
@@ -4079,64 +5238,63 @@ fn analyze_memory_loop(
         }
 
         let cls = opc & 0x07;
-        if cls == 0x05 {
-            // Must be Jcc64 jumping back to `start_pc`!
-            if matches!(opc, 0x05 | 0x85 | 0x8d | 0x95) {
+        if cls == 0x05 || (cls == 0x06 && enable_jmp32) {
+            let Some((is_j32, is_reg, cond, is_set)) = decode_jcc(opc, enable_jmp32) else {
+                return None;
+            };
+            if dst >= 10 || (is_reg && src >= 10) {
                 return None;
             }
             let tgt = (cur as isize) + 1 + (o16 as isize);
-            if tgt != start_pc as isize {
-                return None;
+            if tgt == start_pc as isize {
+                insn_count += 1;
+                end_pc = cur;
+                backedge_is_jmp32 = is_j32;
+                backedge_cond = cond;
+                backedge_is_reg = is_reg;
+                backedge_dst = dst;
+                backedge_src = src;
+                backedge_imm_s = imm_s;
+                backedge_is_set = is_set;
+                break;
             }
-            if dst >= 10 || ((opc & 0x08) != 0 && src >= 10) {
-                return None;
+            // Allow at most ONE early-exit Jcc at the end of block 1 (`cur + 1 == lim1`) jumping
+            // strictly outside the loop!
+            if early_exit.is_none()
+                && cur + 1 == lim1
+                && lim2 > lim1
+                && (tgt < start_pc as isize || tgt >= lim2 as isize)
+            {
+                insn_count += 1;
+                early_exit = Some(EarlyExitPlan {
+                    br_pc: cur,
+                    blk1_insns: insn_count,
+                    blk2_insns: 0,
+                    cond,
+                    is_reg,
+                    is_jmp32: is_j32,
+                    dst,
+                    src,
+                    imm_s,
+                    is_set,
+                    target_pc: tgt,
+                });
+                // Reset `stack_off` at block 2 boundary so static stack proofs match slow_blk2.
+                stack_off = [STACK_OFF_UNKNOWN; 11];
+                stack_off[10] = 0;
+                cur += 1;
+                continue;
             }
-            let (is_reg, cond, is_set) = match opc {
-                0x15 => (false, JmpCond::Eq, false),
-                0x25 => (false, JmpCond::Gt, false),
-                0x35 => (false, JmpCond::Ge, false),
-                0x45 => (false, JmpCond::Set, true),
-                0x55 => (false, JmpCond::Ne, false),
-                0x65 => (false, JmpCond::Sgt, false),
-                0x75 => (false, JmpCond::Sge, false),
-                0xa5 => (false, JmpCond::Lt, false),
-                0xb5 => (false, JmpCond::Le, false),
-                0xc5 => (false, JmpCond::Slt, false),
-                0xd5 => (false, JmpCond::Sle, false),
-                0x1d => (true, JmpCond::Eq, false),
-                0x2d => (true, JmpCond::Gt, false),
-                0x3d => (true, JmpCond::Ge, false),
-                0x4d => (true, JmpCond::Set, true),
-                0x5d => (true, JmpCond::Ne, false),
-                0x6d => (true, JmpCond::Sgt, false),
-                0x7d => (true, JmpCond::Sge, false),
-                0xad => (true, JmpCond::Lt, false),
-                0xbd => (true, JmpCond::Le, false),
-                0xcd => (true, JmpCond::Slt, false),
-                0xdd => (true, JmpCond::Sle, false),
-                _ => return None,
-            };
-            insn_count += 1;
-            end_pc = cur;
-            backedge_cond = cond;
-            backedge_is_reg = is_reg;
-            backedge_dst = dst;
-            backedge_src = src;
-            backedge_imm_s = imm_s;
-            backedge_is_set = is_set;
-            break;
-        }
-        if cls == 0x06 && enable_jmp32 {
             return None;
         }
         if opc == 0xd4 || opc == 0xdc {
-            if imm_u != 16 && imm_u != 32 && imm_u != 64 {
-                return None;
-            }
-            if dst >= 10 {
+            if (imm_u != 16 && imm_u != 32 && imm_u != 64) || dst >= 10 {
                 return None;
             }
             writes[dst as usize] += 1;
+            if early_exit.is_none() {
+                writes_blk1[dst as usize] += 1;
+            }
             stack_off[dst as usize] = STACK_OFF_UNKNOWN;
             cur += 1;
             insn_count += 1;
@@ -4159,7 +5317,9 @@ fn analyze_memory_loop(
                         tot >= -(cfg.stack_frame_size as i32)
                             && tot.checked_add(w.bytes() as i32).is_some_and(|e| e <= 0)
                     });
-            if !is_static_stack {
+            if is_static_stack {
+                stack_mem_count += 1;
+            } else {
                 if base_r == 10 {
                     return None;
                 }
@@ -4170,6 +5330,9 @@ fn analyze_memory_loop(
                     return None;
                 }
                 writes[load_dst as usize] += 1;
+                if early_exit.is_none() {
+                    writes_blk1[load_dst as usize] += 1;
+                }
                 stack_off[load_dst as usize] = STACK_OFF_UNKNOWN;
             }
             cur += 1;
@@ -4177,14 +5340,19 @@ fn analyze_memory_loop(
             continue;
         }
 
-        // Pure ALU instruction: strict whitelist of safe, non-trapping, non-Rdx-clobbering ops.
         if !is_safe_loop_alu(ver, opc) || dst >= 10 {
             return None;
         }
         if (opc & 0x08) != 0 && src >= 10 {
             return None;
         }
+        if rcx_lut[opc as usize] == 0 {
+            rcx_clobbered = true;
+        }
         writes[dst as usize] += 1;
+        if early_exit.is_none() {
+            writes_blk1[dst as usize] += 1;
+        }
         if opc == 0x07 && imm_s != 0 {
             iv_step[dst as usize] = imm_s as i64;
             if stack_off[dst as usize] != STACK_OFF_UNKNOWN {
@@ -4214,8 +5382,15 @@ fn analyze_memory_loop(
         insn_count += 1;
     }
 
-    if non_stack_mem_count == 0 {
-        return None;
+    if let Some(ref mut ee) = early_exit {
+        // Verify early-exit target is strictly outside `[start_pc, end_pc]`.
+        if ee.target_pc >= start_pc as isize && ee.target_pc <= end_pc as isize {
+            return None;
+        }
+        ee.blk2_insns = insn_count - ee.blk1_insns;
+        if ee.blk2_insns == 0 {
+            return None;
+        }
     }
 
     let is_inv = |r: u8| -> bool { (r as usize) < 10 && writes[r as usize] == 0 };
@@ -4227,51 +5402,61 @@ fn analyze_memory_loop(
         }
     };
 
-    // Pass B: extract loop bound from the backedge Jcc64.
-    let mut countdown_cnt: Option<u8> = None;
-    let bound_kind = if let Some(step) = is_iv(backedge_dst) {
-        if step > 0 {
+    // Pass B: extract exact loop bound from the backedge Jcc (only 64-bit backedges for exact 64-bit trip count).
+    let bound_kind = if !backedge_is_jmp32 && !backedge_is_set {
+        // Canonicalize `jgt/jge/jne bound, iv` -> `jlt/jle/jne iv, bound`
+        let (eff_iv, eff_cond, eff_bound_op) = if is_iv(backedge_dst).is_some() {
             let b_op = if backedge_is_reg {
-                if is_inv(backedge_src) {
-                    Some(LoopBoundOp::Reg(backedge_src))
+                is_inv(backedge_src).then_some(LoopBoundOp::Reg(backedge_src))
+            } else {
+                Some(LoopBoundOp::Imm(sext32_to_64(backedge_imm_s)))
+            };
+            (Some(backedge_dst), backedge_cond, b_op)
+        } else if backedge_is_reg && is_iv(backedge_src).is_some() && is_inv(backedge_dst) {
+            let flipped = match backedge_cond {
+                JmpCond::Gt => Some(JmpCond::Lt),
+                JmpCond::Ge => Some(JmpCond::Le),
+                JmpCond::Ne => Some(JmpCond::Ne),
+                _ => None,
+            };
+            if let Some(fc) = flipped {
+                (Some(backedge_src), fc, Some(LoopBoundOp::Reg(backedge_dst)))
+            } else {
+                (None, backedge_cond, None)
+            }
+        } else {
+            (None, backedge_cond, None)
+        };
+
+        if let (Some(ctrl_iv), Some(step)) = (eff_iv, eff_iv.and_then(is_iv)) {
+            if step > 0 {
+                let valid_b = match eff_bound_op {
+                    Some(LoopBoundOp::Reg(r)) => Some(LoopBoundOp::Reg(r)),
+                    Some(LoopBoundOp::Imm(c)) if c > 0 && c <= u64::MAX - (step as u64) => {
+                        Some(LoopBoundOp::Imm(c))
+                    }
+                    _ => None,
+                };
+                match (eff_cond, valid_b) {
+                    (JmpCond::Lt, Some(b)) => LoopBound::UpperLt { iv: ctrl_iv, step: step as u64, bound: b },
+                    (JmpCond::Le, Some(b)) => LoopBound::UpperLe { iv: ctrl_iv, step: step as u64, bound: b },
+                    (JmpCond::Ne, Some(b)) => LoopBound::UpperNe { iv: ctrl_iv, step: step as u64, bound: b },
+                    _ => LoopBound::InvariantOnly,
+                }
+            } else if step < 0
+                && !backedge_is_reg
+                && backedge_imm_s == 0
+                && matches!(eff_cond, JmpCond::Ne | JmpCond::Gt)
+            {
+                let dec = (-step) as u64;
+                if dec <= 0x4000_0000 {
+                    LoopBound::CountdownNe0 { cnt: ctrl_iv, dec }
                 } else {
-                    None
+                    LoopBound::InvariantOnly
                 }
             } else {
-                let c = sext32_to_64(backedge_imm_s);
-                if c > 0 && c <= u64::MAX - (step as u64) {
-                    Some(LoopBoundOp::Imm(c))
-                } else {
-                    None
-                }
-            };
-            match (backedge_cond, b_op) {
-                (JmpCond::Lt, Some(b)) => LoopBound::UpperLt {
-                    iv: backedge_dst,
-                    step: step as u64,
-                    bound: b,
-                },
-                (JmpCond::Le, Some(b)) => LoopBound::UpperLe {
-                    iv: backedge_dst,
-                    step: step as u64,
-                    bound: b,
-                },
-                (JmpCond::Ne, Some(b)) if (step as u64).is_power_of_two() && step <= 0x4000_0000 => {
-                    LoopBound::UpperNe {
-                        iv: backedge_dst,
-                        step: step as u64,
-                        bound: b,
-                    }
-                }
-                _ => LoopBound::InvariantOnly,
+                LoopBound::InvariantOnly
             }
-        } else if step == -1
-            && !backedge_is_reg
-            && backedge_imm_s == 0
-            && matches!(backedge_cond, JmpCond::Ne | JmpCond::Gt)
-        {
-            countdown_cnt = Some(backedge_dst);
-            LoopBound::InvariantOnly // upgraded to CountdownNe0 if a positive-stride ptr_iv is used
         } else {
             LoopBound::InvariantOnly
         }
@@ -4279,46 +5464,91 @@ fn analyze_memory_loop(
         LoopBound::InvariantOnly
     };
 
-    // Pass C: symbolic affine pointer analysis over `start_pc .. end_pc`.
+    // For early-exit loops, require a bounded `ctrl_iv` that is NOT written in block 1 (only in block 2),
+    // AND no `rcx_clobbered`, AND no stack ops (so `Rcx` is free to hold `ctrl_iv_0` for exact exit CU!).
+    if early_exit.is_some() {
+        let ctrl_iv = match bound_kind {
+            LoopBound::UpperLt { iv, .. }
+            | LoopBound::UpperLe { iv, .. }
+            | LoopBound::UpperNe { iv, .. } => iv,
+            LoopBound::CountdownNe0 { cnt, .. } => cnt,
+            LoopBound::InvariantOnly => return None,
+        };
+        if writes_blk1[ctrl_iv as usize] != 0 || rcx_clobbered || stack_mem_count > 0 {
+            return None;
+        }
+    }
+
+    // Pure compute / stack-only loop: must have an exact trip count (`bound != InvariantOnly`) so
+    // preheader CU hoisting + `host_r10` pinning actually pay off!
+    if non_stack_mem_count == 0 {
+        if bound_kind == LoopBound::InvariantOnly {
+            return None;
+        }
+        let pin_r10_in_rcx = host_r10 && stack_mem_count > 0 && !rcx_clobbered && early_exit.is_none();
+        return Some(LoopPlan {
+            start_pc,
+            end_pc,
+            insn_count,
+            num_streams: 0,
+            streams: [StreamPlan::EMPTY; 2],
+            pc_stream: [0xFF; 64],
+            bound: bound_kind,
+            early_exit,
+            pin_r10_in_rcx,
+            backedge_cond,
+            backedge_is_reg,
+            backedge_is_jmp32,
+            backedge_dst,
+            backedge_src,
+            backedge_imm_s,
+            backedge_is_set,
+        });
+    }
+
+    // Pass C: symbolic affine pointer analysis over `start_pc .. end_pc` (up to 2 streams!).
+    let max_streams: usize = if !rcx_clobbered && stack_mem_count == 0 && early_exit.is_none() {
+        2
+    } else {
+        1
+    };
+
     let mut sym = [SymAddr::Unknown; 11];
     for r in 0..10u8 {
         if is_inv(r) {
             sym[r as usize] = SymAddr::Affine {
                 base: r,
                 iv: SYM_NONE,
+                scale: 1,
                 off: 0,
             };
-        } else if let Some(step) = is_iv(r) {
-            if step > 0 {
-                sym[r as usize] = SymAddr::Affine {
-                    base: SYM_NONE,
-                    iv: r,
-                    off: 0,
-                };
-            }
+        } else if is_iv(r).is_some() {
+            sym[r as usize] = SymAddr::Affine {
+                base: SYM_NONE,
+                iv: r,
+                scale: 1,
+                off: 0,
+            };
         }
     }
     let mut stack_off2 = [STACK_OFF_UNKNOWN; 11];
     stack_off2[10] = 0;
 
-    let mut stream_base: Option<u8> = None;
-    let mut stream_iv: Option<u8> = None;
-    let mut stream_set = false;
-    let mut min_off = i64::MAX;
-    let mut max_end = i64::MIN;
-    let mut needs_write = false;
+    let mut streams = [StreamPlan::EMPTY; 2];
+    let mut num_streams = 0usize;
+    let mut pc_stream = [0xFFu8; 64];
 
     let mut pc = start_pc;
     while pc < end_pc {
-        let off = pc * 8;
-        let raw = unsafe { std::ptr::read_unaligned(text.as_ptr().add(off) as *const u64).to_le() };
-        let opc = raw as u8;
-        let regs = (raw >> 8) as u8;
-        let dst = regs & 0x0F;
-        let src = regs >> 4;
-        let o16 = (raw >> 16) as i16;
-        let imm_s = ((raw >> 32) as u32) as i32;
-
+        if let Some(ee) = early_exit {
+            if pc == ee.br_pc {
+                stack_off2 = [STACK_OFF_UNKNOWN; 11];
+                stack_off2[10] = 0;
+                pc += 1;
+                continue;
+            }
+        }
+        let (opc, dst, src, o16, imm_u, imm_s) = read_raw_insn(text, pc);
         if opc == 0x18 && !disable_lddw {
             sym[dst as usize] = SymAddr::Unknown;
             stack_off2[dst as usize] = STACK_OFF_UNKNOWN;
@@ -4338,29 +5568,68 @@ fn analyze_memory_loop(
                             && tot.checked_add(w.bytes() as i32).is_some_and(|e| e <= 0)
                     });
             if !is_static_stack {
-                let SymAddr::Affine { base, iv, off: sym_off } = sym[base_r as usize] else {
+                let SymAddr::Affine { base, iv, scale, off: sym_off } = sym[base_r as usize] else {
                     return None;
                 };
                 let b_opt = if base == SYM_NONE { None } else { Some(base) };
                 let iv_opt = if iv == SYM_NONE { None } else { Some(iv) };
-                if !stream_set {
-                    stream_base = b_opt;
-                    stream_iv = iv_opt;
-                    stream_set = true;
-                } else if stream_base != b_opt || stream_iv != iv_opt {
+                let eff_step = match iv_opt {
+                    None => 0i64,
+                    Some(v) => {
+                        let st = is_iv(v)?;
+                        // Reject negative stride with scale > 1 (keeps preheader overflow proof simple)
+                        if st < 0 && scale > 1 {
+                            return None;
+                        }
+                        st.checked_mul(scale as i64)?
+                    }
+                };
+                if eff_step != 0 && bound_kind == LoopBound::InvariantOnly {
                     return None;
                 }
                 let eff_off = sym_off.checked_add(mem_off as i64)?;
                 let eff_end = eff_off.checked_add(w.bytes() as i64)?;
-                if eff_off < min_off {
-                    min_off = eff_off;
+
+                // Match existing stream or allocate a new one (up to `max_streams`).
+                let mut found_idx = None;
+                for i in 0..num_streams {
+                    if streams[i].base_reg == b_opt
+                        && streams[i].iv_reg == iv_opt
+                        && streams[i].iv_scale == scale
+                    {
+                        found_idx = Some(i);
+                        break;
+                    }
                 }
-                if eff_end > max_end {
-                    max_end = eff_end;
-                }
-                if is_store {
-                    needs_write = true;
-                }
+                let s_idx = if let Some(idx) = found_idx {
+                    if eff_off < streams[idx].min_off {
+                        streams[idx].min_off = eff_off;
+                    }
+                    if eff_end > streams[idx].max_end {
+                        streams[idx].max_end = eff_end;
+                    }
+                    if is_store {
+                        streams[idx].needs_write = true;
+                    }
+                    idx
+                } else {
+                    if num_streams >= max_streams {
+                        return None;
+                    }
+                    let idx = num_streams;
+                    streams[idx] = StreamPlan {
+                        base_reg: b_opt,
+                        iv_reg: iv_opt,
+                        iv_scale: scale,
+                        eff_step,
+                        min_off: eff_off,
+                        max_end: eff_end,
+                        needs_write: is_store,
+                    };
+                    num_streams += 1;
+                    idx
+                };
+                pc_stream[pc - start_pc] = s_idx as u8;
             }
             if is_load {
                 sym[load_dst as usize] = SymAddr::Unknown;
@@ -4375,9 +5644,9 @@ fn analyze_memory_loop(
                 stack_off2[dst as usize] = stack_off2[src as usize];
             }
             0x07 => {
-                if let SymAddr::Affine { base, iv, off: o } = sym[dst as usize] {
+                if let SymAddr::Affine { base, iv, scale, off: o } = sym[dst as usize] {
                     sym[dst as usize] = match o.checked_add(imm_s as i64) {
-                        Some(no) => SymAddr::Affine { base, iv, off: no },
+                        Some(no) => SymAddr::Affine { base, iv, scale, off: no },
                         None => SymAddr::Unknown,
                     };
                 }
@@ -4388,9 +5657,9 @@ fn analyze_memory_loop(
                 }
             }
             0x17 if !swap_sub => {
-                if let SymAddr::Affine { base, iv, off: o } = sym[dst as usize] {
+                if let SymAddr::Affine { base, iv, scale, off: o } = sym[dst as usize] {
                     sym[dst as usize] = match o.checked_sub(imm_s as i64) {
-                        Some(no) => SymAddr::Affine { base, iv, off: no },
+                        Some(no) => SymAddr::Affine { base, iv, scale, off: no },
                         None => SymAddr::Unknown,
                     };
                 }
@@ -4400,19 +5669,67 @@ fn analyze_memory_loop(
                         .unwrap_or(STACK_OFF_UNKNOWN);
                 }
             }
+            0x67 => {
+                // `lsh64 dst, sh`: scale pure IV (`base == SYM_NONE && off == 0`), e.g. `i << 3`!
+                let sh = imm_u & 63;
+                sym[dst as usize] = match sym[dst as usize] {
+                    SymAddr::Affine { base: SYM_NONE, iv, scale, off: 0 }
+                        if iv != SYM_NONE && sh <= 10 =>
+                    {
+                        scale
+                            .checked_shl(sh)
+                            .filter(|&ns| ns <= 1024)
+                            .map(|ns| SymAddr::Affine { base: SYM_NONE, iv, scale: ns, off: 0 })
+                            .unwrap_or(SymAddr::Unknown)
+                    }
+                    _ => SymAddr::Unknown,
+                };
+                stack_off2[dst as usize] = STACK_OFF_UNKNOWN;
+            }
+            0x27 if !ver.enable_pqr() && !ver.move_mem_classes() => {
+                // `mul64 dst, imm`: scale pure IV (`base == SYM_NONE && off == 0`), e.g. `i * 24`!
+                sym[dst as usize] = match sym[dst as usize] {
+                    SymAddr::Affine { base: SYM_NONE, iv, scale, off: 0 }
+                        if iv != SYM_NONE && imm_s > 0 && imm_s <= 1024 =>
+                    {
+                        scale
+                            .checked_mul(imm_s as u64)
+                            .filter(|&ns| ns <= 1024)
+                            .map(|ns| SymAddr::Affine { base: SYM_NONE, iv, scale: ns, off: 0 })
+                            .unwrap_or(SymAddr::Unknown)
+                    }
+                    _ => SymAddr::Unknown,
+                };
+                stack_off2[dst as usize] = STACK_OFF_UNKNOWN;
+            }
+            0x96 if ver.enable_pqr() => {
+                sym[dst as usize] = match sym[dst as usize] {
+                    SymAddr::Affine { base: SYM_NONE, iv, scale, off: 0 }
+                        if iv != SYM_NONE && imm_s > 0 && imm_s <= 1024 =>
+                    {
+                        scale
+                            .checked_mul(imm_s as u64)
+                            .filter(|&ns| ns <= 1024)
+                            .map(|ns| SymAddr::Affine { base: SYM_NONE, iv, scale: ns, off: 0 })
+                            .unwrap_or(SymAddr::Unknown)
+                    }
+                    _ => SymAddr::Unknown,
+                };
+                stack_off2[dst as usize] = STACK_OFF_UNKNOWN;
+            }
             0x0f => {
-                // `add64 dst, src`: combine invariant base + IV (e.g. `mov r4, r3; add r4, r7`)
+                // `add64 dst, src`: combine invariant base + scaled IV!
                 let combined = match (sym[dst as usize], sym[src as usize]) {
                     (
-                        SymAddr::Affine { base: b, iv: SYM_NONE, off: o1 },
-                        SymAddr::Affine { base: SYM_NONE, iv: v, off: o2 },
+                        SymAddr::Affine { base: b, iv: SYM_NONE, scale: 1, off: o1 },
+                        SymAddr::Affine { base: SYM_NONE, iv: v, scale: sc, off: o2 },
                     )
                     | (
-                        SymAddr::Affine { base: SYM_NONE, iv: v, off: o1 },
-                        SymAddr::Affine { base: b, iv: SYM_NONE, off: o2 },
+                        SymAddr::Affine { base: SYM_NONE, iv: v, scale: sc, off: o1 },
+                        SymAddr::Affine { base: b, iv: SYM_NONE, scale: 1, off: o2 },
                     ) if b != SYM_NONE && v != SYM_NONE => o1
                         .checked_add(o2)
-                        .map(|no| SymAddr::Affine { base: b, iv: v, off: no })
+                        .map(|no| SymAddr::Affine { base: b, iv: v, scale: sc, off: no })
                         .unwrap_or(SymAddr::Unknown),
                     _ => SymAddr::Unknown,
                 };
@@ -4427,57 +5744,38 @@ fn analyze_memory_loop(
         pc += 1;
     }
 
-    if !stream_set || min_off >= max_end {
+    if num_streams == 0 {
         return None;
     }
-    let const_span = max_end.checked_sub(min_off)?;
-    if const_span <= 0 || const_span > 0x3FFF_FFFF || min_off.unsigned_abs() > (i32::MAX as u64) {
-        return None;
+    for s in &streams[..num_streams] {
+        if s.min_off >= s.max_end {
+            return None;
+        }
+        let const_span = s.max_end.checked_sub(s.min_off)?;
+        if const_span <= 0 || const_span > 0x3FFF_FFFF || s.min_off.unsigned_abs() > (i32::MAX as u64) {
+            return None;
+        }
+        if s.base_reg.is_none() && s.iv_reg.is_none() {
+            return None;
+        }
     }
 
-    let final_bound = match stream_iv {
-        None => {
-            stream_base?;
-            LoopBound::InvariantOnly
-        }
-        Some(iv) => match bound_kind {
-            LoopBound::UpperLt { iv: biv, step, bound } if biv == iv => {
-                LoopBound::UpperLt { iv: biv, step, bound }
-            }
-            LoopBound::UpperLe { iv: biv, step, bound } if biv == iv => {
-                LoopBound::UpperLe { iv: biv, step, bound }
-            }
-            LoopBound::UpperNe { iv: biv, step, bound } if biv == iv => {
-                LoopBound::UpperNe { iv: biv, step, bound }
-            }
-            LoopBound::InvariantOnly => {
-                let cnt = countdown_cnt?;
-                let step = is_iv(iv)?;
-                if step <= 0 || step > (i32::MAX as i64) {
-                    return None;
-                }
-                LoopBound::CountdownNe0 {
-                    cnt,
-                    ptr_iv: iv,
-                    step: step as u64,
-                }
-            }
-            _ => return None,
-        },
-    };
+    let pin_r10_in_rcx =
+        host_r10 && num_streams <= 1 && stack_mem_count > 0 && !rcx_clobbered && early_exit.is_none();
 
     Some(LoopPlan {
         start_pc,
         end_pc,
         insn_count,
-        base_reg: stream_base,
-        iv_reg: stream_iv,
-        min_off,
-        max_end,
-        needs_write,
-        bound: final_bound,
+        num_streams: num_streams as u8,
+        streams,
+        pc_stream,
+        bound: bound_kind,
+        early_exit,
+        pin_r10_in_rcx,
         backedge_cond,
         backedge_is_reg,
+        backedge_is_jmp32,
         backedge_dst,
         backedge_src,
         backedge_imm_s,
@@ -4485,35 +5783,212 @@ fn analyze_memory_loop(
     })
 }
 
-/// Emit the loop-versioning preheader guard: computes exact `(lo_vm, span_len)` with full
-/// 64-bit unsigned overflow checks, calls `LBL_LOOP_RESOLVE_REGION`, and jumps to `slow_patches`
-/// on any guard failure. On fallthrough, `Rdx` holds `region.host_ptr - region.vaddr`!
+/// Emit the loop-versioning preheader guard:
+/// 1. Computes exact trip count `N >= 1` (for bounded loops) & checks `cu_remaining >= N * insn_count`.
+/// 2. Verifies every stream's `[lo_vm, lo_vm + span_len)` via `LBL_LOOP_RESOLVE_REGION` (full 64-bit
+///    overflow/underflow checks for BOTH positive and negative strides, up to 2 streams!).
+/// 3. ONLY AFTER ALL GUARDS PASS: deducts `N * insn_count` from `[r15 + 0]` once (for single-exit
+///    bounded loops), pins `host_r10` in `Rcx` (if applicable) or saves `ctrl_iv_0` in `Rcx` (early exit).
+/// Returns `(patches_depth0, patches_depth1, patches_depth2)` for exact stack-balanced fallback!
 fn emit_loop_preheader(
     e: &mut FastEmitter,
     plan: &LoopPlan,
-    slow_patches: &mut [u32; 12],
-    slow_cnt: &mut usize,
-) {
-    let jcc_slow = |e: &mut FastEmitter, cc: Cond, sp: &mut [u32; 12], cnt: &mut usize| {
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let mut sp0 = Vec::with_capacity(8);
+    let mut sp1 = Vec::with_capacity(12);
+    let mut sp2 = Vec::with_capacity(10);
+
+    let jcc_slow = |e: &mut FastEmitter, cc: Cond, sp: &mut Vec<u32>| {
         e.reserve_hot(8);
         let patch_off = (e.hot.len() + 2) as u32;
         unsafe {
             e.put2_u32(0x0F, cc.opcode(), 0);
         }
-        sp[*cnt] = patch_off;
-        *cnt += 1;
+        sp.push(patch_off);
     };
 
-    let const_span = (plan.max_end - plan.min_off) as i32;
-
-    // 1. Compute `span_len` into `Rcx`.
-    match plan.bound {
-        LoopBound::InvariantOnly => {
+    // Helper: emit region check for `stream`, reading `N` from `[rsp + n_rsp_off]` when needed.
+    // On fallthrough: `Rdx = host_bias`!
+    let emit_resolve_stream = |e: &mut FastEmitter, s: &StreamPlan, n_rsp_off: Option<i32>, sp: &mut Vec<u32>| {
+        let const_span = (s.max_end - s.min_off) as i32;
+        if s.iv_reg.is_none() || s.eff_step == 0 {
+            // Invariant stream: `lo_vm = base + min_off`, `span_len = const_span`.
+            e.reserve_hot(48);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rax, map_reg(s.base_reg.unwrap()));
+                if s.min_off > 0 {
+                    e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                } else if s.min_off < 0 {
+                    e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
+                }
+            }
+            if s.min_off != 0 {
+                jcc_slow(e, Cond::B, sp);
+            }
             e.reserve_hot(16);
             unsafe {
                 e.fast_mov_imm32(Reg::Rcx, const_span as u32);
             }
+        } else if s.eff_step > 0 {
+            let iv = s.iv_reg.unwrap();
+            let step_u = s.eff_step as u64;
+            let n_off = n_rsp_off.expect("bounded loop has N on stack");
+            // 1. max_delta = (N - 1) * step_u -> Rax (check overflow!)
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                X64Insn::SubImm64(Reg::Rax, 1),
+                X64Insn::MovImm64(Reg::Rdx, step_u),
+                X64Insn::Mul64(Reg::Rdx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+            ]);
+            jcc_slow(e, Cond::Ne, sp);
+            // Save max_delta in Rcx temporarily; compute start_iv = iv * scale in Rax
+            e.reserve_hot(64);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rcx, Reg::Rax); // rcx = max_delta
+            }
+            if s.iv_scale == 1 {
+                unsafe {
+                    e.fast_mov64_rr(Reg::Rax, map_reg(iv));
+                }
+            } else {
+                e.emit_hot_all(&[
+                    X64Insn::MovRR64(Reg::Rax, map_reg(iv)),
+                    X64Insn::MovImm64(Reg::Rdx, s.iv_scale),
+                    X64Insn::Mul64(Reg::Rdx),
+                    X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                ]);
+                jcc_slow(e, Cond::Ne, sp);
+                // Ensure `iv_0 * scale + max_delta` never wraps u64
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_mov64_rr(Reg::Rdx, Reg::Rax);
+                    e.fast_rr(1, 0x01, Reg::Rdx, Reg::Rcx);
+                }
+                jcc_slow(e, Cond::B, sp);
+            }
+            // span_len = max_delta + const_span -> Rcx
+            e.reserve_hot(24);
+            unsafe {
+                e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
+            }
+            jcc_slow(e, Cond::B, sp);
+            // lo_vm = [base] + start_iv + min_off -> Rax
+            if let Some(b) = s.base_reg {
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_rr(1, 0x01, Reg::Rax, map_reg(b));
+                }
+                jcc_slow(e, Cond::B, sp);
+            }
+            if s.min_off > 0 {
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                }
+                jcc_slow(e, Cond::B, sp);
+            } else if s.min_off < 0 {
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
+                }
+                jcc_slow(e, Cond::B, sp);
+            }
+        } else {
+            // Negative stride (`eff_step < 0`, `iv_scale == 1`):
+            let iv = s.iv_reg.unwrap();
+            let neg_step = (-s.eff_step) as u64;
+            let n_off = n_rsp_off.expect("bounded loop has N on stack");
+            // hi_delta = (N - 1) * neg_step -> Rax
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                X64Insn::SubImm64(Reg::Rax, 1),
+                X64Insn::MovImm64(Reg::Rdx, neg_step),
+                X64Insn::Mul64(Reg::Rdx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+            ]);
+            jcc_slow(e, Cond::Ne, sp);
+            // Rcx = hi_delta + const_span, Rdx = hi_delta
+            e.reserve_hot(48);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rdx, Reg::Rax);
+                e.fast_mov64_rr(Reg::Rcx, Reg::Rax);
+                e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
+            }
+            jcc_slow(e, Cond::B, sp);
+            e.reserve_hot(24);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rax, map_reg(iv));
+            }
+            if let Some(b) = s.base_reg {
+                // Ensure `iv_t` itself never underflows 0 when added to `base`
+                unsafe {
+                    e.fast_rr(1, 0x39, Reg::Rax, Reg::Rdx); // cmp iv, hi_delta
+                }
+                jcc_slow(e, Cond::B, sp);
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_rr(1, 0x01, Reg::Rax, map_reg(b));
+                }
+                jcc_slow(e, Cond::B, sp);
+            }
+            if s.min_off > 0 {
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                }
+                jcc_slow(e, Cond::B, sp);
+            } else if s.min_off < 0 {
+                e.reserve_hot(16);
+                unsafe {
+                    e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
+                }
+                jcc_slow(e, Cond::B, sp);
+            }
+            // lo_vm = start_min - hi_delta (reject on borrow!)
+            e.reserve_hot(16);
+            unsafe {
+                e.fast_rr(1, 0x29, Reg::Rax, Reg::Rdx);
+            }
+            jcc_slow(e, Cond::B, sp);
         }
+
+        // Call `LBL_LOOP_RESOLVE_REGION` -> returns `Rax = 1, Rdx = host_bias` on hit!
+        e.reserve_hot(24);
+        unsafe {
+            e.fast_mov_imm32(Reg::Rdx, u32::from(s.needs_write));
+        }
+        e.call_hot(LBL_LOOP_RESOLVE_REGION);
+        e.reserve_hot(16);
+        unsafe {
+            e.fast_rr(0, 0x85, Reg::Rax, Reg::Rax);
+        }
+        jcc_slow(e, Cond::E, sp);
+    };
+
+    // Case 0: Unbounded `InvariantOnly` memory loop (keep per-iteration CU, hoist stream bias(es)!)
+    if plan.bound == LoopBound::InvariantOnly {
+        emit_resolve_stream(e, &plan.streams[0], None, &mut sp0);
+        if plan.num_streams == 2 {
+            e.emit_hot(X64Insn::PushReg(Reg::Rdx)); // stack depth = 1 (`bias0`)
+            emit_resolve_stream(e, &plan.streams[1], None, &mut sp1);
+            e.reserve_hot(16);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rcx, Reg::Rdx);
+            }
+            e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+        } else if plan.pin_r10_in_rcx {
+            e.reserve_hot(8);
+            unsafe {
+                e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+            }
+        }
+        return (sp0, sp1, sp2);
+    }
+
+    // Bounded loop: Step 1 — Compute exact trip count `N >= 1` into `Rax`.
+    match plan.bound {
+        LoopBound::InvariantOnly => unreachable!(),
         LoopBound::UpperLt { iv, step, bound }
         | LoopBound::UpperLe { iv, step, bound }
         | LoopBound::UpperNe { iv, step, bound } => {
@@ -4527,35 +6002,48 @@ fn emit_loop_preheader(
                     e.fast_mov_imm64(Reg::Rcx, c);
                 },
             }
-            // Verify entry ordering so `delta >= 0` and no wrap occurs on `iv + step`.
             unsafe {
                 e.fast_rr(1, 0x39, xiv, Reg::Rcx); // cmp iv, bound
             }
             match plan.bound {
-                LoopBound::UpperLe { .. } => jcc_slow(e, Cond::A, slow_patches, slow_cnt),
-                _ => jcc_slow(e, Cond::Ae, slow_patches, slow_cnt),
+                LoopBound::UpperLe { .. } => jcc_slow(e, Cond::A, &mut sp0),
+                _ => jcc_slow(e, Cond::Ae, &mut sp0),
             }
             if matches!(bound, LoopBoundOp::Reg(_)) {
                 unsafe {
                     e.fast_mov_imm64(Reg::Rax, u64::MAX - step);
-                    e.fast_rr(1, 0x39, Reg::Rcx, Reg::Rax); // cmp bound, u64::MAX - step
+                    e.fast_rr(1, 0x39, Reg::Rcx, Reg::Rax);
                 }
-                jcc_slow(e, Cond::A, slow_patches, slow_cnt);
+                jcc_slow(e, Cond::A, &mut sp0);
             }
-            // Compute `max_delta` in `Rcx`:
             match plan.bound {
                 LoopBound::UpperNe { .. } => {
                     unsafe {
-                        e.fast_rr(1, 0x29, Reg::Rcx, xiv); // diff = bound - iv > 0
+                        e.fast_rr(1, 0x29, Reg::Rcx, xiv); // diff = bound - iv >= 1
                     }
-                    if step > 1 {
+                    if step == 1 {
+                        unsafe {
+                            e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
+                        }
+                    } else if step.is_power_of_two() && step <= 0x4000_0000 {
                         unsafe {
                             e.fast_imm32(1, 0xF7, 0, Reg::Rcx, (step as i32) - 1);
                         }
-                        jcc_slow(e, Cond::Ne, slow_patches, slow_cnt);
-                    }
-                    unsafe {
-                        e.fast_imm32(1, 0x81, 5, Reg::Rcx, step as i32); // max_delta = diff - step
+                        jcc_slow(e, Cond::Ne, &mut sp0);
+                        e.reserve_hot(16);
+                        unsafe {
+                            e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
+                            e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+                        }
+                    } else {
+                        e.emit_hot_all(&[
+                            X64Insn::MovRR64(Reg::Rax, Reg::Rcx),
+                            X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
+                            X64Insn::MovImm64(Reg::Rcx, step),
+                            X64Insn::Div64(Reg::Rcx),
+                            X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                        ]);
+                        jcc_slow(e, Cond::Ne, &mut sp0);
                     }
                 }
                 _ => {
@@ -4567,103 +6055,165 @@ fn emit_loop_preheader(
                     unsafe {
                         e.fast_rr(1, 0x29, Reg::Rcx, xiv); // delta = (bound [- 1]) - iv >= 0
                     }
-                    if step > 1 {
-                        if step.is_power_of_two() && step <= 0x4000_0000 {
-                            let mask = !((step as i32) - 1);
-                            unsafe {
-                                e.fast_imm32(1, 0x81, 4, Reg::Rcx, mask);
-                            }
-                        } else {
-                            // Exact `max_delta = (delta / step) * step` (runs once per loop!)
-                            e.emit_hot_all(&[
-                                X64Insn::MovRR64(Reg::Rax, Reg::Rcx),
-                                X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
-                                X64Insn::MovImm64(Reg::Rcx, step),
-                                X64Insn::Div64(Reg::Rcx),
-                                X64Insn::ImulRR64(Reg::Rax, Reg::Rcx),
-                                X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
-                            ]);
+                    if step == 1 {
+                        unsafe {
+                            e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
                         }
+                    } else if step.is_power_of_two() {
+                        unsafe {
+                            e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
+                            e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+                        }
+                    } else {
+                        e.emit_hot_all(&[
+                            X64Insn::MovRR64(Reg::Rax, Reg::Rcx),
+                            X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
+                            X64Insn::MovImm64(Reg::Rcx, step),
+                            X64Insn::Div64(Reg::Rcx),
+                        ]);
                     }
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 0, Reg::Rax, 1); // N = (delta / step) + 1
+                    }
+                    jcc_slow(e, Cond::B, &mut sp0);
                 }
             }
-            // `span_len = max_delta + const_span` (reject on carry!)
-            e.reserve_hot(24);
-            unsafe {
-                e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
-            }
-            jcc_slow(e, Cond::B, slow_patches, slow_cnt);
         }
-        LoopBound::CountdownNe0 { cnt, step, .. } => {
+        LoopBound::CountdownNe0 { cnt, dec } => {
             let xcnt = map_reg(cnt);
-            e.reserve_hot(64);
+            e.reserve_hot(48);
             unsafe {
                 e.fast_mov64_rr(Reg::Rax, xcnt);
-                e.fast_rr(1, 0x85, Reg::Rax, Reg::Rax); // test cnt, cnt
+                e.fast_rr(1, 0x85, Reg::Rax, Reg::Rax);
             }
-            jcc_slow(e, Cond::E, slow_patches, slow_cnt);
-            e.emit_hot_all(&[
-                X64Insn::SubImm64(Reg::Rax, 1), // cnt - 1
-                X64Insn::MovImm64(Reg::Rdx, step),
-                X64Insn::Mul64(Reg::Rdx), // rdx:rax = (cnt - 1) * step
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            jcc_slow(e, Cond::Ne, slow_patches, slow_cnt);
-            e.reserve_hot(24);
-            unsafe {
-                e.fast_mov64_rr(Reg::Rcx, Reg::Rax);
-                e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
+            jcc_slow(e, Cond::E, &mut sp0);
+            if dec == 1 {
+                // Rax is already N!
+            } else if dec.is_power_of_two() && dec <= 0x4000_0000 {
+                e.reserve_hot(24);
+                unsafe {
+                    e.fast_imm32(1, 0xF7, 0, Reg::Rax, (dec as i32) - 1);
+                }
+                jcc_slow(e, Cond::Ne, &mut sp0);
+                e.reserve_hot(8);
+                unsafe {
+                    e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), dec.trailing_zeros() as u8);
+                }
+            } else {
+                e.emit_hot_all(&[
+                    X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
+                    X64Insn::MovImm64(Reg::Rcx, dec),
+                    X64Insn::Div64(Reg::Rcx),
+                    X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                ]);
+                jcc_slow(e, Cond::Ne, &mut sp0);
             }
-            jcc_slow(e, Cond::B, slow_patches, slow_cnt);
         }
     }
 
-    // 2. Compute `lo_vm = [base] + [iv] + min_off` into `Rax` (reject on unsigned carry/borrow!).
-    e.reserve_hot(48);
-    match (plan.base_reg, plan.iv_reg) {
-        (Some(b), Some(iv)) => {
-            unsafe {
-                e.fast_mov64_rr(Reg::Rax, map_reg(b));
-                e.fast_rr(1, 0x01, Reg::Rax, map_reg(iv));
+    // Step 2 — Pure compute / stack-only loop (0 memory streams): zero stack pushes needed!
+    if plan.num_streams == 0 {
+        // total_cu = N * insn_count (verify no u64 overflow and fits in positive i64!)
+        e.emit_hot_all(&[
+            X64Insn::MovImm64(Reg::Rdx, plan.insn_count as u64),
+            X64Insn::Mul64(Reg::Rdx),
+            X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+        ]);
+        jcc_slow(e, Cond::Ne, &mut sp0);
+        e.emit_hot(X64Insn::TestRR64(Reg::Rax, Reg::Rax));
+        jcc_slow(e, Cond::S, &mut sp0);
+        e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+        jcc_slow(e, Cond::L, &mut sp0);
+
+        if plan.early_exit.is_none() {
+            // Deduct total_cu ONCE in preheader (all guards passed!).
+            e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+            if plan.pin_r10_in_rcx {
+                e.reserve_hot(8);
+                unsafe {
+                    e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                }
             }
-            jcc_slow(e, Cond::B, slow_patches, slow_cnt);
+        } else {
+            let ctrl_iv = match plan.bound {
+                LoopBound::UpperLt { iv, .. }
+                | LoopBound::UpperLe { iv, .. }
+                | LoopBound::UpperNe { iv, .. } => iv,
+                LoopBound::CountdownNe0 { cnt, .. } => cnt,
+                LoopBound::InvariantOnly => unreachable!(),
+            };
+            e.reserve_hot(8);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rcx, map_reg(ctrl_iv));
+            }
         }
-        (Some(b), None) => unsafe {
-            e.fast_mov64_rr(Reg::Rax, map_reg(b));
-        },
-        (None, Some(iv)) => unsafe {
-            e.fast_mov64_rr(Reg::Rax, map_reg(iv));
-        },
-        (None, None) => unreachable!(),
-    }
-    if plan.min_off > 0 {
-        unsafe {
-            e.fast_imm32(1, 0x81, 0, Reg::Rax, plan.min_off as i32);
-        }
-        jcc_slow(e, Cond::B, slow_patches, slow_cnt);
-    } else if plan.min_off < 0 {
-        let neg = (-plan.min_off) as i32;
-        unsafe {
-            e.fast_imm32(1, 0x81, 5, Reg::Rax, neg);
-        }
-        jcc_slow(e, Cond::B, slow_patches, slow_cnt);
+        return (sp0, sp1, sp2);
     }
 
-    // 3. Call shared `LBL_LOOP_RESOLVE_REGION` -> returns `Rax = 1, Rdx = host_bias` on hit!
-    e.reserve_hot(24);
-    unsafe {
-        e.fast_mov_imm32(Reg::Rdx, u32::from(plan.needs_write));
+    // Step 3 — Memory-stream bounded loop: push `N`, check CU budget (WITHOUT deducting yet!),
+    // resolve Stream 0 (and Stream 1 if present), pop `N`, then deduct exact CU ONCE!
+    e.emit_hot(X64Insn::PushReg(Reg::Rax)); // stack depth = 1 (`[rsp] = N`)
+    e.emit_hot_all(&[
+        X64Insn::MovImm64(Reg::Rdx, plan.insn_count as u64),
+        X64Insn::Mul64(Reg::Rdx),
+        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+    ]);
+    jcc_slow(e, Cond::Ne, &mut sp1);
+    e.emit_hot(X64Insn::TestRR64(Reg::Rax, Reg::Rax));
+    jcc_slow(e, Cond::S, &mut sp1);
+    e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+    jcc_slow(e, Cond::L, &mut sp1);
+
+    // Resolve Stream 0 (`N` at `[rsp + 0]`) -> `Rdx = bias0`
+    emit_resolve_stream(e, &plan.streams[0], Some(0), &mut sp1);
+
+    if plan.num_streams == 2 {
+        // Save `bias0` (`[rsp + 0] = bias0`, `[rsp + 8] = N`), resolve Stream 1 -> `Rcx = bias1`, restore `Rdx = bias0`!
+        e.emit_hot(X64Insn::PushReg(Reg::Rdx)); // stack depth = 2
+        emit_resolve_stream(e, &plan.streams[1], Some(8), &mut sp2);
+        e.reserve_hot(16);
+        unsafe {
+            e.fast_mov64_rr(Reg::Rcx, Reg::Rdx);
+        }
+        e.emit_hot(X64Insn::PopReg(Reg::Rdx)); // stack depth = 1
     }
-    e.call_hot(LBL_LOOP_RESOLVE_REGION);
-    e.reserve_hot(16);
-    unsafe {
-        e.fast_rr(0, 0x85, Reg::Rax, Reg::Rax); // test eax, eax
+
+    // ALL GUARDS PASSED! Pop `N` (`stack depth = 0`), then finalize CU & `Rcx` setup.
+    e.emit_hot(X64Insn::PopReg(Reg::Rax));
+    if plan.early_exit.is_none() {
+        // Safe non-overflowing `total_cu = N * insn_count` (already proven <= i64::MAX and <= cu_remaining!),
+        // preserves BOTH `Rdx` (`bias0`) and `Rcx` (`bias1`)!
+        e.reserve_hot(16);
+        unsafe {
+            e.fast_imul_imm(1, Reg::Rax, Reg::Rax, plan.insn_count as i32);
+        }
+        e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+        if plan.pin_r10_in_rcx {
+            e.reserve_hot(8);
+            unsafe {
+                e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+            }
+        }
+    } else {
+        let ctrl_iv = match plan.bound {
+            LoopBound::UpperLt { iv, .. }
+            | LoopBound::UpperLe { iv, .. }
+            | LoopBound::UpperNe { iv, .. } => iv,
+            LoopBound::CountdownNe0 { cnt, .. } => cnt,
+            LoopBound::InvariantOnly => unreachable!(),
+        };
+        e.reserve_hot(8);
+        unsafe {
+            e.fast_mov64_rr(Reg::Rcx, map_reg(ctrl_iv));
+        }
     }
-    jcc_slow(e, Cond::E, slow_patches, slow_cnt);
+
+    (sp0, sp1, sp2)
 }
 
-/// Emit a dual-versioned memory loop (`[preheader] -> [fast_loop (Rdx = host_bias)] | [slow_loop]`).
-/// Both Eager and Lazy call this helper; `e.fixups_hot` stays 100% untouched.
+/// Emit a dual-versioned optimized loop (`[preheader] -> [fast_loop] | [slow_loop]`).
+/// Supports 0/1/2 memory streams, hoisted CU metering, `host_r10` pinning in `Rcx`, and 2-block early exits!
 #[allow(clippy::too_many_arguments)]
 fn emit_loop_optimized_block(
     cfg: SbpfCompileConfig,
@@ -4671,6 +6221,7 @@ fn emit_loop_optimized_block(
     num_slots: usize,
     plan: &LoopPlan,
     fallthrough_pc: Option<usize>,
+    define_blk2_label: bool,
     resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
     mut sym_cache: Option<&mut [SymCacheEntry; 256]>,
@@ -4680,126 +6231,362 @@ fn emit_loop_optimized_block(
     let end_pc = plan.end_pc;
     let exit_pc = (end_pc + 1) as isize;
     let xcc = map_jmp_cond(plan.backedge_cond);
+    let cu_hoisted = plan.bound != LoopBound::InvariantOnly;
 
     // Define `LBL_BLOCK_BASE + start_pc` at the PREHEADER so external entries run the guard once.
     e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
 
-    let mut slow_patches = [0u32; 12];
-    let mut slow_cnt = 0usize;
-    emit_loop_preheader(e, plan, &mut slow_patches, &mut slow_cnt);
+    let (sp0, sp1, sp2) = emit_loop_preheader(e, plan);
 
-    // Helper to emit the backedge compare + direct backward Jcc to `loop_hot_off`.
-    let emit_backedge = |e: &mut FastEmitter, loop_hot_off: u32, exit_ft: Option<usize>| {
-        e.reserve_hot(24);
-        let xd = map_reg(plan.backedge_dst);
+    let emit_cmp_jcc_operands = |e: &mut FastEmitter,
+                                 is_jmp32: bool,
+                                 is_reg: bool,
+                                 is_set: bool,
+                                 cond: JmpCond,
+                                 dst: u8,
+                                 src: u8,
+                                 imm_s: i32| {
+        let w = if is_jmp32 { 0u8 } else { 1u8 };
+        let xd = map_reg(dst);
+        e.reserve_hot(16);
         unsafe {
-            if plan.backedge_is_reg {
-                let xs = map_reg(plan.backedge_src);
-                if plan.backedge_is_set {
-                    e.fast_rr(1, 0x85, xd, xs);
+            if is_reg {
+                let xs = map_reg(src);
+                if is_set {
+                    e.fast_rr(w, 0x85, xd, xs);
                 } else {
-                    e.fast_rr(1, 0x39, xd, xs);
+                    e.fast_rr(w, 0x39, xd, xs);
                 }
-            } else if plan.backedge_is_set {
-                e.fast_imm32(1, 0xF7, 0, xd, plan.backedge_imm_s);
-            } else if plan.backedge_imm_s == 0
-                && matches!(
-                    plan.backedge_cond,
-                    JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge
-                )
+            } else if is_set {
+                e.fast_imm32(w, 0xF7, 0, xd, imm_s);
+            } else if imm_s == 0
+                && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge)
             {
-                e.fast_rr(1, 0x85, xd, xd);
+                e.fast_rr(w, 0x85, xd, xd);
             } else {
-                e.fast_imm32(1, 0x81, 7, xd, plan.backedge_imm_s);
+                e.fast_imm32(w, 0x81, 7, xd, imm_s);
             }
-            let patch_off = (e.hot.len() + 2) as u32;
-            let rel = (loop_hot_off as i64 - (patch_off as i64 + 4)) as i32;
-            e.put2_u32(0x0F, xcc.opcode(), rel as u32);
         }
-        emit_transfer(e, exit_pc, exit_ft);
     };
 
-    // ---- 1. FAST LOOP BODY (`Rdx` holds preheader-proven `host_bias` — ZERO LBL_MEM calls!) ----
+    // Helper: emit exact deferred CU deduction for 2-block early-exit loops (`Rcx = ctrl_iv_0`).
+    let emit_early_exit_cu_deduct = |e: &mut FastEmitter, extra_cu: u32| {
+        let (ctrl_iv, step, is_countdown) = match plan.bound {
+            LoopBound::UpperLt { iv, step, .. }
+            | LoopBound::UpperLe { iv, step, .. }
+            | LoopBound::UpperNe { iv, step, .. } => (iv, step, false),
+            LoopBound::CountdownNe0 { cnt, dec } => (cnt, dec, true),
+            LoopBound::InvariantOnly => unreachable!(),
+        };
+        e.reserve_hot(48);
+        unsafe {
+            if is_countdown {
+                e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
+                e.fast_rr(1, 0x29, Reg::Rax, map_reg(ctrl_iv)); // rcx - ctrl_iv
+            } else {
+                e.fast_mov64_rr(Reg::Rax, map_reg(ctrl_iv));
+                e.fast_rr(1, 0x29, Reg::Rax, Reg::Rcx); // ctrl_iv - rcx
+            }
+            if step == 1 {
+                // Rax is already iters
+            } else if step.is_power_of_two() {
+                e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+            } else {
+                e.emit_hot_all(&[
+                    X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
+                    X64Insn::MovImm64(Reg::Rcx, step),
+                    X64Insn::Div64(Reg::Rcx),
+                ]);
+            }
+            e.fast_imul_imm(1, Reg::Rax, Reg::Rax, plan.insn_count as i32);
+            if extra_cu != 0 {
+                e.fast_imm32(1, 0x81, 0, Reg::Rax, extra_cu as i32);
+            }
+        }
+        e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+    };
+
+    // ---- 1. FAST LOOP BODY (0 LBL_MEM calls, 1-insn SIB loads/stores, hoisted CU, pinned r10!) ----
     let fast_hot_off = e.hot.len() as u32;
     e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
     e.stack_reg_off[10] = 0;
     e.last_mem_rax = None;
-    e.rcx_is_host_r10 = false;
-    e.reserve_hot(24);
-    let fast_k_patch_pos = e.hot.len() + 3;
-    unsafe {
-        e.put3_u32(0x49, 0x81, 0x2F, 0);
-        e.fast_jcc_rel8(Cond::Ns, 5);
-    }
-    e.call_hot(LBL_EXACT_OOC_RIP);
+    e.rcx_is_host_r10 = plan.pin_r10_in_rcx;
 
-    e.loop_fast_bias_in_rdx = true;
-    let mut cur = start_pc;
-    while cur < end_pc {
-        let (slots, _) = emit_sbpf_insn(
+    let fast_k_patch_pos = if !cu_hoisted {
+        e.reserve_hot(24);
+        let pos = e.hot.len() + 3;
+        unsafe {
+            e.put3_u32(0x49, 0x81, 0x2F, 0);
+            e.fast_jcc_rel8(Cond::Ns, 5);
+        }
+        e.call_hot(LBL_EXACT_OOC_RIP);
+        Some(pos)
+    } else {
+        None
+    };
+
+    e.loop_fast_streams = plan.num_streams;
+    e.loop_fast_start_pc = start_pc;
+    e.loop_pc_stream = plan.pc_stream;
+
+    let mut early_shim_patch: Option<u32> = None;
+    if let Some(ee) = plan.early_exit {
+        // Block 1 (`start_pc .. ee.br_pc`)
+        let _ = emit_block_body(
             cfg,
             text,
             num_slots,
-            cur,
+            start_pc,
+            ee.br_pc,
+            usize::MAX,
             None,
             resolve_syscall,
             lookup_internal,
             sym_cache.as_deref_mut(),
             e,
+            None,
         );
-        cur += slots;
-    }
-    e.loop_fast_bias_in_rdx = false;
-    // Exit transfer MUST pass `None` because `slow_loop` sits immediately after `fast_loop`!
-    emit_backedge(e, fast_hot_off, None);
-    finish_streaming_block(e, fast_hot_off, start_pc, plan.insn_count, fast_k_patch_pos);
+        // Conditional early exit branch -> jumps forward to `early_exit_shim`
+        emit_cmp_jcc_operands(e, ee.is_jmp32, ee.is_reg, ee.is_set, ee.cond, ee.dst, ee.src, ee.imm_s);
+        e.reserve_hot(8);
+        let po = (e.hot.len() + 2) as u32;
+        unsafe {
+            e.put2_u32(0x0F, map_jmp_cond(ee.cond).opcode(), 0);
+        }
+        early_shim_patch = Some(po);
 
-    // ---- 2. SLOW FALLBACK LOOP (standard LBL_MEM_* / COW / AccessViolation exact semantics) ----
+        // Block 2 (`ee.br_pc + 1 .. end_pc`)
+        e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+        e.stack_reg_off[10] = 0;
+        let _ = emit_block_body(
+            cfg,
+            text,
+            num_slots,
+            ee.br_pc + 1,
+            end_pc,
+            usize::MAX,
+            None,
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+            None,
+        );
+    } else {
+        let _ = emit_block_body(
+            cfg,
+            text,
+            num_slots,
+            start_pc,
+            end_pc,
+            usize::MAX,
+            None,
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+            None,
+        );
+    }
+    e.loop_fast_streams = 0;
+
+    // Fast-loop backedge compare + backward Jcc to `fast_hot_off`!
+    emit_cmp_jcc_operands(
+        e,
+        plan.backedge_is_jmp32,
+        plan.backedge_is_reg,
+        plan.backedge_is_set,
+        plan.backedge_cond,
+        plan.backedge_dst,
+        plan.backedge_src,
+        plan.backedge_imm_s,
+    );
+    e.reserve_hot(8);
+    unsafe {
+        let patch_off = (e.hot.len() + 2) as u32;
+        let rel = (fast_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+        e.put2_u32(0x0F, xcc.opcode(), rel as u32);
+    }
+    if let Some(ee) = plan.early_exit {
+        // Normal exit shim: deduct exact `N * (k1 + k2)` CU then jump to `exit_pc`.
+        emit_early_exit_cu_deduct(e, 0);
+        emit_transfer(e, exit_pc, None);
+
+        // Early exit shim: deduct exact `iters * (k1 + k2) + k1` CU then jump to `ee.target_pc`.
+        let shim_off = e.hot.len() as u32;
+        if let Some(po) = early_shim_patch {
+            let rel = (shim_off as i64 - (po as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    e.hot.as_mut_ptr().add(po as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
+        }
+        emit_early_exit_cu_deduct(e, ee.blk1_insns);
+        emit_transfer(e, ee.target_pc, None);
+    } else {
+        emit_transfer(e, exit_pc, None);
+    }
+    if let Some(pos) = fast_k_patch_pos {
+        finish_streaming_block(e, fast_hot_off, start_pc, plan.insn_count, pos);
+    }
+
+    // ---- 2. STACK-UNWIND SHIMS FOR PREHEADER FALLBACKS (0/2/4 bytes total!) ----
+    let pop2_off = e.hot.len() as u32;
+    if !sp2.is_empty() {
+        e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+    }
+    let pop1_off = e.hot.len() as u32;
+    if !sp1.is_empty() || !sp2.is_empty() {
+        e.emit_hot(X64Insn::PopReg(Reg::Rax));
+    }
+
+    // ---- 3. SLOW FALLBACK LOOP (100% exact LBL_MEM_* / OOC / COW / AccessViolation semantics!) ----
     let slow_hot_off = e.hot.len() as u32;
     let hot_ptr = e.hot.as_mut_ptr();
-    for &patch_off in &slow_patches[..slow_cnt] {
-        let rel = (slow_hot_off as i64 - (patch_off as i64 + 4)) as i32;
-        unsafe {
-            std::ptr::write_unaligned(
-                hot_ptr.add(patch_off as usize) as *mut u32,
-                (rel as u32).to_le(),
-            );
+    for (patches, target_off) in [(&sp0, slow_hot_off), (&sp1, pop1_off), (&sp2, pop2_off)] {
+        for &patch_off in patches {
+            let rel = (target_off as i64 - (patch_off as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    hot_ptr.add(patch_off as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
         }
     }
 
-    e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
-    e.stack_reg_off[10] = 0;
-    e.last_mem_rax = None;
-    e.rcx_is_host_r10 = false;
-    e.reserve_hot(24);
-    let slow_k_patch_pos = e.hot.len() + 3;
-    unsafe {
-        e.put3_u32(0x49, 0x81, 0x2F, 0);
-        e.fast_jcc_rel8(Cond::Ns, 5);
-    }
-    e.call_hot(LBL_EXACT_OOC_RIP);
+    if let Some(ee) = plan.early_exit {
+        // Slow Block 1 (`start_pc ..= ee.br_pc`)
+        e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+        e.stack_reg_off[10] = 0;
+        e.last_mem_rax = None;
+        e.rcx_is_host_r10 = false;
+        e.reserve_hot(24);
+        let slow1_k_patch = e.hot.len() + 3;
+        unsafe {
+            e.put3_u32(0x49, 0x81, 0x2F, 0);
+            e.fast_jcc_rel8(Cond::Ns, 5);
+        }
+        e.call_hot(LBL_EXACT_OOC_RIP);
 
-    let mut cur = start_pc;
-    while cur < end_pc {
-        let (slots, _) = emit_sbpf_insn(
+        let _ = emit_block_body(
             cfg,
             text,
             num_slots,
-            cur,
+            start_pc,
+            ee.br_pc + 1,
+            usize::MAX,
+            Some(ee.br_pc + 1),
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+            None,
+        );
+        finish_streaming_block(e, slow_hot_off, start_pc, ee.blk1_insns, slow1_k_patch);
+
+        // Slow Block 2 (`ee.br_pc + 1 ..= end_pc`)
+        let slow2_off = e.hot.len() as u32;
+        if define_blk2_label {
+            e.define_hot(LBL_BLOCK_BASE + ((ee.br_pc + 1) as u32));
+        }
+        e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+        e.stack_reg_off[10] = 0;
+        e.last_mem_rax = None;
+        e.rcx_is_host_r10 = false;
+        e.reserve_hot(24);
+        let slow2_k_patch = e.hot.len() + 3;
+        unsafe {
+            e.put3_u32(0x49, 0x81, 0x2F, 0);
+            e.fast_jcc_rel8(Cond::Ns, 5);
+        }
+        e.call_hot(LBL_EXACT_OOC_RIP);
+
+        let _ = emit_block_body(
+            cfg,
+            text,
+            num_slots,
+            ee.br_pc + 1,
+            end_pc,
+            usize::MAX,
             None,
             resolve_syscall,
             lookup_internal,
             sym_cache.as_deref_mut(),
             e,
+            None,
         );
-        cur += slots;
+        emit_cmp_jcc_operands(
+            e,
+            plan.backedge_is_jmp32,
+            plan.backedge_is_reg,
+            plan.backedge_is_set,
+            plan.backedge_cond,
+            plan.backedge_dst,
+            plan.backedge_src,
+            plan.backedge_imm_s,
+        );
+        e.reserve_hot(8);
+        unsafe {
+            let patch_off = (e.hot.len() + 2) as u32;
+            let rel = (slow_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+            e.put2_u32(0x0F, xcc.opcode(), rel as u32);
+        }
+        emit_transfer(e, exit_pc, fallthrough_pc);
+        finish_streaming_block(e, slow2_off, ee.br_pc + 1, ee.blk2_insns, slow2_k_patch);
+    } else {
+        e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+        e.stack_reg_off[10] = 0;
+        e.last_mem_rax = None;
+        e.rcx_is_host_r10 = false;
+        e.reserve_hot(24);
+        let slow_k_patch_pos = e.hot.len() + 3;
+        unsafe {
+            e.put3_u32(0x49, 0x81, 0x2F, 0);
+            e.fast_jcc_rel8(Cond::Ns, 5);
+        }
+        e.call_hot(LBL_EXACT_OOC_RIP);
+
+        let _ = emit_block_body(
+            cfg,
+            text,
+            num_slots,
+            start_pc,
+            end_pc,
+            usize::MAX,
+            None,
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+            None,
+        );
+        emit_cmp_jcc_operands(
+            e,
+            plan.backedge_is_jmp32,
+            plan.backedge_is_reg,
+            plan.backedge_is_set,
+            plan.backedge_cond,
+            plan.backedge_dst,
+            plan.backedge_src,
+            plan.backedge_imm_s,
+        );
+        e.reserve_hot(8);
+        unsafe {
+            let patch_off = (e.hot.len() + 2) as u32;
+            let rel = (slow_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+            e.put2_u32(0x0F, xcc.opcode(), rel as u32);
+        }
+        emit_transfer(e, exit_pc, fallthrough_pc);
+        finish_streaming_block(e, slow_hot_off, start_pc, plan.insn_count, slow_k_patch_pos);
     }
-    emit_backedge(e, slow_hot_off, fallthrough_pc);
-    finish_streaming_block(e, slow_hot_off, start_pc, plan.insn_count, slow_k_patch_pos);
 }
 
 /// Cold-only trap/COW locator: re-emits ONLY the single faulting block (`start_pc`, `insn_count`)
-/// into a tiny local `FastEmitter` to find exact `(fault_pc, step_idx)` matching `rel_hot_off`.
+/// using the exact same `emit_block_body` to find exact `(fault_pc, step_idx)` matching `rel_hot_off`.
 fn find_fault_pc_in_block(
     cfg: SbpfCompileConfig,
     text: &[u8],
@@ -4811,34 +6598,39 @@ fn find_fault_pc_in_block(
     resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
 ) -> (usize, u32) {
-    let mut e = FastEmitter::new_compact(num_slots, false, use_stack_fast);
-    // Dummy defined globals so every call/jmp has exact 5-byte length.
-    e.global_offs = [0u32; NUM_GLOBAL_LBLS];
-    let _ = begin_streaming_block(&mut e, start_pc);
-    let mut cur = start_pc;
-    for step_idx in 0..insn_count {
-        if cur >= num_slots {
+    let disable_lddw = cfg.version.disable_lddw();
+    // Compute exact exclusive slot end of this block (`insn_count` instructions from `start_pc`).
+    let mut end_limit = start_pc;
+    for _ in 0..insn_count {
+        if end_limit >= num_slots {
             break;
         }
-        let before = e.hot.len() as u32;
-        let (slots, _) = emit_sbpf_insn(
-            cfg,
-            text,
-            num_slots,
-            cur,
-            None,
-            resolve_syscall,
-            lookup_internal,
-            None,
-            &mut e,
-        );
-        let after = e.hot.len() as u32;
-        if rel_hot_off > before && rel_hot_off <= after {
-            return (cur, step_idx);
+        let opc = text[end_limit * 8];
+        if opc == 0x18 && !disable_lddw && end_limit + 1 < num_slots {
+            end_limit += 2;
+        } else {
+            end_limit += 1;
         }
-        cur += slots;
     }
-    (start_pc, 0)
+    let mut e = FastEmitter::new_compact(num_slots, false, use_stack_fast);
+    e.global_offs = [0u32; NUM_GLOBAL_LBLS];
+    let _ = begin_streaming_block(&mut e, start_pc);
+    let mut hit: Option<(usize, u32)> = None;
+    let _ = emit_block_body(
+        cfg,
+        text,
+        num_slots,
+        start_pc,
+        end_limit,
+        insn_count as usize,
+        None,
+        resolve_syscall,
+        lookup_internal,
+        None,
+        &mut e,
+        Some((rel_hot_off, &mut hit)),
+    );
+    hit.unwrap_or((start_pc, 0))
 }
 
 /// An assembled x86-64 code unit (backed by pooled strict-W^X `NativeCodeBuffer` on `x86_64`).
@@ -4890,6 +6682,15 @@ impl AssembledUnit {
         trampoline: unsafe extern "C" fn(u64) -> u32,
         pass_callx: bool,
     ) -> Result<(), x64::HardwareTrap> {
+        self.execute_at_start_counted(ctx, trampoline, pass_callx).map(|_| ())
+    }
+
+    unsafe fn execute_at_start_counted(
+        &self,
+        ctx: &mut SbpfJitContext,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+        pass_callx: bool,
+    ) -> Result<u64, x64::HardwareTrap> {
         ctx.trampoline_ptr = trampoline as usize as u64;
         ctx.num_slots = self.num_slots as u64;
         ctx.compile_cb = 0;
@@ -4902,11 +6703,11 @@ impl AssembledUnit {
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             self.native.call(ctx as *mut SbpfJitContext as *mut u8);
-            Ok(())
+            Ok(0)
         }
         #[cfg(not(all(target_arch = "x86_64", unix)))]
         {
-            x64::exec_x64_bytes(&self.bytes, ctx as *mut SbpfJitContext as u64, trampoline)
+            x64::exec_x64_bytes_counted(&self.bytes, ctx as *mut SbpfJitContext as u64, trampoline)
         }
     }
 }
@@ -5587,20 +7388,30 @@ impl LazySbpfArena {
             for idx in 0..num_leaders {
                 let b_start = leaders[idx];
                 let next_leader = leaders.get(idx + 1).copied();
-                let loop_limit = next_leader.unwrap_or(n).min(b_start.saturating_add(65));
-                if let Some(plan) = analyze_memory_loop(cfg, text, n, b_start, loop_limit, true) {
+                let next2_leader = leaders.get(idx + 2).copied();
+                let loop_limit1 = next_leader.unwrap_or(n).min(b_start.saturating_add(65));
+                let loop_limit2 = next2_leader.unwrap_or(n).min(b_start.saturating_add(65));
+                if let Some(plan) =
+                    analyze_memory_loop(cfg, text, n, b_start, loop_limit1, loop_limit2, true)
+                {
                     let body_uncompiled = (b_start + 1..=plan.end_pc)
                         .all(|p| (self.pc_offsets[p] as i32) <= 0);
                     if body_uncompiled {
                         let preheader_off = e.hot.len() as u32;
                         block_hot_offs.push(preheader_off);
                         e.lazy_cur_leader_idx = idx;
+                        let exit_ft = if plan.early_exit.is_some() {
+                            next2_leader
+                        } else {
+                            next_leader
+                        };
                         emit_loop_optimized_block(
                             cfg,
                             text,
                             n,
                             &plan,
-                            next_leader,
+                            exit_ft,
+                            false,
                             resolve_syscall,
                             lookup_internal,
                             Some(&mut self.sym_cache),
@@ -5613,38 +7424,27 @@ impl LazySbpfArena {
                 block_hot_offs.push(block_hot_off);
                 e.lazy_cur_leader_idx = idx;
 
-                let mut cur = b_start;
-                let mut step_idx = 0u32;
-                let mut terminated = false;
-                while cur < n && (step_idx as usize) < MAX_LAZY_BLOCK_INSNS {
-                    if cur != b_start {
-                        if (self.pc_offsets[cur] as i32) > 0 {
-                            break;
-                        }
-                        if let Some(nl) = next_leader {
-                            if cur >= nl {
-                                break;
-                            }
-                        }
-                    }
-                    let (slots, is_term) = emit_sbpf_insn(
-                        cfg,
-                        text,
-                        n,
-                        cur,
-                        next_leader,
-                        resolve_syscall,
-                        lookup_internal,
-                        Some(&mut self.sym_cache),
-                        e,
-                    );
-                    cur += slots;
-                    step_idx += 1;
-                    if is_term {
-                        terminated = true;
+                let mut blk_end = next_leader.unwrap_or(n).min(b_start.saturating_add(MAX_LAZY_BLOCK_INSNS * 2));
+                for p in (b_start + 1)..blk_end {
+                    if (self.pc_offsets[p] as i32) > 0 {
+                        blk_end = p;
                         break;
                     }
                 }
+                let (cur, step_idx, terminated) = emit_block_body(
+                    cfg,
+                    text,
+                    n,
+                    b_start,
+                    blk_end,
+                    MAX_LAZY_BLOCK_INSNS,
+                    next_leader,
+                    resolve_syscall,
+                    lookup_internal,
+                    Some(&mut self.sym_cache),
+                    e,
+                    None,
+                );
                 if !terminated {
                     emit_transfer(e, cur as isize, next_leader);
                 }
@@ -6059,15 +7859,21 @@ impl SbpfCompiledProgram {
                 continue;
             }
             let start_pc = pc;
-            let mut loop_limit = num_slots.min(start_pc.saturating_add(65));
-            for p in (start_pc + 1)..loop_limit {
+            let loop_cap = num_slots.min(start_pc.saturating_add(65));
+            let mut loop_limit1 = loop_cap;
+            let mut loop_limit2 = loop_cap;
+            for p in (start_pc + 1)..loop_cap {
                 if get_bit(&leaders, p) {
-                    loop_limit = p;
-                    break;
+                    if loop_limit1 == loop_cap {
+                        loop_limit1 = p;
+                    } else {
+                        loop_limit2 = p;
+                        break;
+                    }
                 }
             }
             if let Some(plan) =
-                analyze_memory_loop(cfg, text, num_slots, start_pc, loop_limit, true)
+                analyze_memory_loop(cfg, text, num_slots, start_pc, loop_limit1, loop_limit2, true)
             {
                 let next_expected = plan.end_pc + 1;
                 let ft = if next_expected < num_slots && get_bit(&leaders, next_expected) {
@@ -6089,6 +7895,7 @@ impl SbpfCompiledProgram {
                     num_slots,
                     &plan,
                     ft,
+                    true,
                     resolve_syscall,
                     lookup_internal,
                     Some(&mut sym_cache),
@@ -6098,47 +7905,45 @@ impl SbpfCompiledProgram {
                 continue;
             }
             let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, start_pc);
-            let mut cur = start_pc;
-            let mut step_idx = 0u32;
-            let mut terminated = false;
-            while cur < num_slots {
-                if cur != start_pc && get_bit(&leaders, cur) {
-                    break;
-                }
-                let next_expected = cur + 1;
-                let ft = if next_expected < num_slots && get_bit(&leaders, next_expected) {
-                    let is_lddw2 = lddw_second_slots
-                        .get(lddw_idx)
-                        .is_some_and(|&s| s == next_expected);
-                    if is_lddw2 { None } else { Some(next_expected) }
-                } else {
-                    None
-                };
-                let (slots, is_term) = emit_sbpf_insn(
-                    cfg,
-                    text,
-                    num_slots,
-                    cur,
-                    ft,
-                    resolve_syscall,
-                    lookup_internal,
-                    Some(&mut sym_cache),
-                    &mut e,
-                );
-                cur += slots;
-                step_idx += 1;
-                if is_term {
-                    terminated = true;
+            let mut blk_end = num_slots;
+            for p in (start_pc + 1)..num_slots {
+                if get_bit(&leaders, p) {
+                    blk_end = p;
                     break;
                 }
             }
+            let ft = if blk_end < num_slots && get_bit(&leaders, blk_end) {
+                while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < blk_end {
+                    lddw_idx += 1;
+                }
+                let is_lddw2 = lddw_second_slots
+                    .get(lddw_idx)
+                    .is_some_and(|&s| s == blk_end);
+                if is_lddw2 { None } else { Some(blk_end) }
+            } else {
+                None
+            };
+            let (cur, step_idx, terminated) = emit_block_body(
+                cfg,
+                text,
+                num_slots,
+                start_pc,
+                blk_end,
+                usize::MAX,
+                ft,
+                resolve_syscall,
+                lookup_internal,
+                Some(&mut sym_cache),
+                &mut e,
+                None,
+            );
             if !terminated {
-                let ft = if cur < num_slots && get_bit(&leaders, cur) {
+                let ft_end = if cur < num_slots && get_bit(&leaders, cur) {
                     Some(cur)
                 } else {
                     None
                 };
-                emit_transfer(&mut e, cur as isize, ft);
+                emit_transfer(&mut e, cur as isize, ft_end);
             }
             finish_streaming_block(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos);
             pc = cur;
@@ -6258,28 +8063,20 @@ impl SbpfCompiledProgram {
         emit_prologue(self.cfg, &mut e);
 
         let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, start_pc);
-        let mut cur = start_pc;
-        let mut step_idx = 0u32;
-        let mut terminated = false;
-        while cur < n && (step_idx as usize) < max_insns {
-            let (slots, is_term) = emit_sbpf_insn(
-                self.cfg,
-                text,
-                n,
-                cur,
-                None,
-                resolve_syscall,
-                lookup_internal,
-                None,
-                &mut e,
-            );
-            cur += slots;
-            step_idx += 1;
-            if is_term {
-                terminated = true;
-                break;
-            }
-        }
+        let (cur, step_idx, terminated) = emit_block_body(
+            self.cfg,
+            text,
+            n,
+            start_pc,
+            n,
+            max_insns,
+            None,
+            resolve_syscall,
+            lookup_internal,
+            None,
+            &mut e,
+            None,
+        );
         if !terminated {
             emit_transfer(&mut e, cur as isize, None);
         }
@@ -6319,6 +8116,51 @@ impl SbpfCompiledProgram {
             lookup_internal,
             trampoline,
         )
+    }
+
+    /// Execute via the eager compiled unit and return `(exit_code, dynamic_x64_insns)`
+    /// (on non-`x86_64` hosts, returns exact executed x86-64 instruction count from the verified
+    /// emulator; useful for instruction-level performance auditing).
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Self::run_with_text`].
+    pub unsafe fn run_with_text_counted(
+        &self,
+        ctx: &mut SbpfJitContext,
+        start_pc: usize,
+        text: &[u8],
+        lookup_syscall: &dyn Fn(u32) -> bool,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+    ) -> Result<(SbpfExitCode, u64), x64::HardwareTrap> {
+        let mut total_steps = 0u64;
+        if let Some(unit) = &self.eager_unit {
+            let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
+                vec![JitCallFrame::default(); self.cfg.max_call_depth]
+            } else {
+                Vec::new()
+            };
+            ctx.frames_ptr = if extra_frames.is_empty() {
+                ctx.frames.as_mut_ptr() as u64
+            } else {
+                extra_frames.as_mut_ptr() as u64
+            };
+            ctx.next_pc = start_pc as u64;
+            let steps = unit.execute_at_start_counted(ctx, trampoline, true)?;
+            total_steps = total_steps.saturating_add(steps);
+            let code = SbpfExitCode::from_u32(ctx.exit_code);
+            if code != SbpfExitCode::Continue
+                && code != SbpfExitCode::ExactStepOoc
+                && code != SbpfExitCode::ExactStepOocRip
+                && code != SbpfExitCode::ResolveMemFault
+                && code != SbpfExitCode::TrapDivZeroRip
+                && code != SbpfExitCode::TrapDivOverflowRip
+            {
+                return Ok((code, total_steps));
+            }
+        }
+        let code = self.run_with_text(ctx, start_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+        Ok((code, total_steps))
     }
 
     /// Execute with **compile-time syscall target resolution**: `resolve_syscall(hash)` returns
@@ -6875,15 +8717,16 @@ mod tests {
         ] {
             text_pow2.extend_from_slice(&insn);
         }
-        let plan = analyze_memory_loop(cfg, &text_pow2, 11, 2, 10, true)
+        let plan = analyze_memory_loop(cfg, &text_pow2, 11, 2, 10, 10, true)
             .expect("should detect UpperLt pow2 RMW loop");
         assert_eq!(plan.start_pc, 2);
         assert_eq!(plan.end_pc, 9);
-        assert_eq!(plan.base_reg, Some(3));
-        assert_eq!(plan.iv_reg, Some(7));
-        assert!(plan.needs_write);
-        assert_eq!(plan.min_off, 0);
-        assert_eq!(plan.max_end, 8);
+        assert_eq!(plan.num_streams, 1);
+        assert_eq!(plan.streams[0].base_reg, Some(3));
+        assert_eq!(plan.streams[0].iv_reg, Some(7));
+        assert!(plan.streams[0].needs_write);
+        assert_eq!(plan.streams[0].min_off, 0);
+        assert_eq!(plan.streams[0].max_end, 8);
         let prog = SbpfCompiledProgram::compile(cfg, &text_pow2, 0, &|_| false, &|_| None).unwrap();
         verify_all_bytes_decode(prog.machine_code_bytes());
 
@@ -6901,7 +8744,7 @@ mod tests {
             encode_sbpf(0x07, 4, 0, 0, 8),    // pc 6: add64 r4, 8
             encode_sbpf(0x07, 6, 0, 0, -1),   // pc 7: add64 r6, -1
             encode_sbpf(0x55, 6, 0, -5, 0),   // pc 8: jne r6, 0, -5 -> pc 4
-            // InvariantOnly (RMW on fixed pointer)
+            // InvariantOnly (RMW on fixed pointer with countdown)
             encode_sbpf(0x79, 5, 2, 0, 0),    // pc 9: ldxdw r5, [r2+0]
             encode_sbpf(0x07, 5, 0, 0, 1),    // pc 10: add64 r5, 1
             encode_sbpf(0x7b, 2, 5, 0, 0),    // pc 11: stxdw [r2+0], r5
@@ -6911,15 +8754,13 @@ mod tests {
         ] {
             text_misc.extend_from_slice(&insn);
         }
-        assert!(analyze_memory_loop(cfg, &text_misc, 15, 0, 4, true).is_some());
-        assert!(matches!(
-            analyze_memory_loop(cfg, &text_misc, 15, 4, 9, true).map(|p| p.bound),
-            Some(LoopBound::CountdownNe0 { cnt: 6, step: 8, .. })
-        ));
-        assert!(matches!(
-            analyze_memory_loop(cfg, &text_misc, 15, 9, 14, true).map(|p| p.bound),
-            Some(LoopBound::InvariantOnly)
-        ));
+        assert!(analyze_memory_loop(cfg, &text_misc, 15, 0, 4, 4, true).is_some());
+        let p_cd = analyze_memory_loop(cfg, &text_misc, 15, 4, 9, 9, true).expect("countdown loop");
+        assert!(matches!(p_cd.bound, LoopBound::CountdownNe0 { cnt: 6, dec: 1 }));
+        assert_eq!(p_cd.streams[0].eff_step, 8);
+        let p_inv = analyze_memory_loop(cfg, &text_misc, 15, 9, 14, 14, true).expect("inv countdown loop");
+        assert!(matches!(p_inv.bound, LoopBound::CountdownNe0 { cnt: 6, dec: 1 }));
+        assert_eq!(p_inv.streams[0].iv_reg, None);
         let prog2 =
             SbpfCompiledProgram::compile(cfg, &text_misc, 0, &|_| false, &|_| None).unwrap();
         verify_all_bytes_decode(prog2.machine_code_bytes());

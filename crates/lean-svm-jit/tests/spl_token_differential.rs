@@ -123,7 +123,8 @@ fn random_instruction(r: &mut Rng, w: &World) -> (&'static str, Instruction, Opt
     let mint = |i: usize, writable: bool| if writable { AccountMeta::new(w.mint_keys[i], false) } else { AccountMeta::new_readonly(w.mint_keys[i], false) };
     let signer = r.below(3) as usize;
     let auth = AccountMeta::new_readonly(w.people[signer].pubkey(), true);
-    let (src, dst) = (r.below(3) as usize, if r.chance(10) { 0 } else { 1 + r.below(2) as usize });
+    let src = r.below(3) as usize;
+    let dst = if r.chance(8) { src } else if r.chance(10) { 0 } else { 1 + r.below(2) as usize };
     let m = if r.chance(85) { w.accounts[src].mint } else { 1 - w.accounts[src].mint };
     let balances: Vec<u64> = w.accounts.iter().flat_map(|a| [a.amount, a.delegated]).chain(w.mints.iter().map(|m| m.supply)).collect();
     let amt = amount(r, &balances);
@@ -131,7 +132,7 @@ fn random_instruction(r: &mut Rng, w: &World) -> (&'static str, Instruction, Opt
     let with = |tag: u8, extra: &[u8]| { let mut d = vec![tag]; d.extend_from_slice(extra); d };
     let amt_bytes = amt.to_le_bytes();
     let amt_dec: Vec<u8> = amt_bytes.iter().copied().chain([dec]).collect();
-    let (name, accounts, data): (&'static str, Vec<AccountMeta>, Vec<u8>) = match r.below(11) {
+    let (name, accounts, data): (&'static str, Vec<AccountMeta>, Vec<u8>) = match r.below(13) {
         0 => ("Transfer", vec![acc(src, true), acc(dst, true), auth], with(3, &amt_bytes)),
         1 | 2 => ("TransferChecked", vec![acc(src, true), mint(m, false), acc(dst, true), auth], with(12, &amt_dec)),
         3 => ("MintTo", vec![mint(m, true), acc(dst, true), auth], with(7, &amt_bytes)),
@@ -141,7 +142,9 @@ fn random_instruction(r: &mut Rng, w: &World) -> (&'static str, Instruction, Opt
         7 => ("CloseAccount", vec![acc(src, true), AccountMeta::new(w.people[2].pubkey(), false), auth], vec![9]),
         8 => ("Approve", vec![acc(src, true), AccountMeta::new_readonly(w.people[(signer + 1) % 3].pubkey(), false), auth], with(4, &amt_bytes)),
         9 => ("Revoke", vec![acc(src, true), auth], vec![5]),
-        _ => ("FreezeAccount", vec![acc(src, true), mint(m, false), auth], vec![10]),
+        10 => ("FreezeAccount", vec![acc(src, true), mint(m, false), auth], vec![10]),
+        11 => ("ThawAccount", vec![acc(src, true), mint(m, false), auth], vec![11]),
+        _ => ("ApproveChecked", vec![acc(src, true), mint(m, false), AccountMeta::new_readonly(w.people[(signer + 1) % 3].pubkey(), false), auth], with(13, &amt_dec)),
     };
     (name, Instruction { program_id: tok, accounts, data }, Some(signer))
 }
@@ -163,7 +166,7 @@ macro_rules! execute {
             Ok(_) => "ok".to_string(),
             Err(e) => {
                 let s = format!("{:?}", e.err);
-                s.strip_prefix("InstructionError(0, ").and_then(|x| x.strip_suffix(')')).unwrap_or(&s).to_string()
+                normalize_error(s.strip_prefix("InstructionError(0, ").and_then(|x| x.strip_suffix(')')).unwrap_or(&s))
             }
         };
         let keys: Vec<(String, Address)> = $w.mint_keys.iter().enumerate().map(|(i, k)| (format!("mint{i}"), *k))
@@ -172,6 +175,24 @@ macro_rules! execute {
         let state = keys.into_iter().map(|(n, k)| (n, svm.get_account(&k).filter(|a| a.lamports > 0).map(|a| (a.lamports, hex(&a.data), a.owner.to_string())))).collect();
         (outcome, state) as Snapshot
     }};
+}
+
+/// Builtin `ProgramError`s come back from the JIT as `Custom(n << 32)` (Agave's program-return
+/// encoding) until its runtime decodes them; name them the way LiteSVM does.
+fn normalize_error(e: &str) -> String {
+    const BUILTIN: [&str; 27] = ["", "Custom(0)", "InvalidArgument", "InvalidInstructionData", "InvalidAccountData",
+        "AccountDataTooSmall", "InsufficientFunds", "IncorrectProgramId", "MissingRequiredSignature", "AccountAlreadyInitialized",
+        "UninitializedAccount", "NotEnoughAccountKeys", "AccountBorrowFailed", "MaxSeedLengthExceeded", "InvalidSeeds", "BorshIoError",
+        "AccountNotRentExempt", "UnsupportedSysvar", "IllegalOwner", "MaxAccountsDataAllocationsExceeded", "InvalidRealloc",
+        "MaxInstructionTraceLengthExceeded", "BuiltinProgramsMustConsumeComputeUnits", "InvalidAccountOwner", "ArithmeticOverflow",
+        "Immutable", "IncorrectAuthority"];
+    if let Some(n) = e.strip_prefix("Custom(").and_then(|x| x.strip_suffix(')')).and_then(|x| x.parse::<u64>().ok()) {
+        let hi = (n >> 32) as usize;
+        if hi != 0 && n & 0xffff_ffff == 0 && hi < BUILTIN.len() {
+            return BUILTIN[hi].to_string();
+        }
+    }
+    e.to_string()
 }
 
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
@@ -220,16 +241,17 @@ fn spl_token_builtin_matches_litesvm() {
     }
     println!("\n{cases} cases, {agree} identical in LiteSVM and both JIT modes\n");
     for ((name, kind, refo, jito), (count, example)) in &groups {
-        if kind == "both fail, different error" { continue; }
+        if kind == "both fail, different error" && std::env::var("SPL_FUZZ_CODES").is_err() { continue; }
         println!("{count:>5}  {name}: {kind}  (LiteSVM {refo} / JIT {jito})\n      {example}\n");
     }
     let codes: u64 = groups.iter().filter(|(k, _)| k.1 == "both fail, different error").map(|(_, v)| v.0).sum();
-    println!("{codes} cases where both reject with different error codes (not listed)");
+    println!("{codes} cases where both reject with different error codes (set SPL_FUZZ_CODES=1 to list)");
+    assert_eq!(agree, cases, "the built-in SPL Token program diverged from LiteSVM in {} of {cases} cases", cases - agree);
 }
 
-// ---- Minimal reproducers for the divergences above ------------------------------------------
-// Each builds one exact state and one instruction, and prints LiteSVM's and the JIT's outcome and
-// the state of the account that matters. They assert nothing so the full list always prints.
+// ---- Minimal reproducers ---------------------------------------------------------------------
+// Each builds one exact state and one instruction and requires both JIT modes to end with the same
+// outcome and account state as LiteSVM. All six diverged before the built-in was aligned.
 
 fn fixed_world(mints: [Mint; 2], accounts: [TokenAccount; 3]) -> World {
     World { people: (0..3).map(|_| Keypair::new()).collect(), mint_keys: vec![Address::new_unique(), Address::new_unique()],
@@ -245,10 +267,15 @@ fn compare(label: &str, w: &World, ix: Instruction, signer: usize, focus: &str) 
     // Decoded token-account fields: lamports, amount, delegate tag, delegated amount.
     let pick = |s: &Snapshot| s.1.iter().find(|(n, _)| n == focus).and_then(|(_, a)| a.clone()).map(|(l, d, _)| {
         let b: Vec<u8> = (0..d.len() / 2).map(|i| u8::from_str_radix(&d[2 * i..2 * i + 2], 16).unwrap()).collect();
+        if b.len() < 165 {
+            return format!("lamports {l}");
+        }
         let u = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         format!("lamports {l}, amount {}, delegate tag {}, delegated {}", u(64), b[72], u(121))
     });
     println!("{label}\n  LiteSVM: {}  {focus}={:?}\n  JIT:     {}  {focus}={:?}  (lazy identical: {})\n", reference.0, pick(&reference), jit.0, pick(&jit), jit == lazy);
+    assert_eq!(jit, reference, "{label}: eager JIT differs from LiteSVM");
+    assert_eq!(lazy, reference, "{label}: lazy JIT differs from LiteSVM");
 }
 
 #[test]
@@ -285,4 +312,10 @@ fn spl_token_minimal_reproducers() {
     let w = fixed_world([mint(0), mint(0)], [delegated, holder(0, 2, 0), holder(0, 2, 0)]);
     compare("5. Delegate transfers its full 400 allowance (bytes 72..76 = delegate tag, 121..129 = delegated amount)", &w,
         ix(vec![AccountMeta::new(w.account_keys[0], false), AccountMeta::new(w.account_keys[1], false), AccountMeta::new_readonly(w.people[1].pubkey(), true)], amt(3, 400)), 1, "acct0");
+
+    // 6. The owner closes their account to themselves. The destination is also the signing authority,
+    //    so one account appears in two metas; its rent must arrive rather than be lost to the other copy.
+    let w = fixed_world([mint(0), mint(0)], [holder(0, 0, 0), holder(0, 1, 0), holder(0, 1, 0)]);
+    compare("6. CloseAccount to the owner, who also signs (one account in two metas)", &w,
+        ix(vec![AccountMeta::new(w.account_keys[0], false), AccountMeta::new(w.people[0].pubkey(), false), AccountMeta::new_readonly(w.people[0].pubkey(), true)], vec![9]), 0, "person0");
 }

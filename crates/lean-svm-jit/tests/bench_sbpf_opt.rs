@@ -2717,3 +2717,420 @@ fn adversarial_round5_sib_mem_cold_pred_and_inline_memcpy_wrapper() {
         assert_eq!(ctx_dep.next_pc, 19);
     }
 }
+
+/// Round 6 adversarial regression suite covering:
+/// 1. 8-insn `memcmp` wrapper fast path: hot path (equal `0`, less `-1` sign-extended `u64::MAX`,
+///    greater `+1`, 0 `PUSH_NOR69` hits, exact CU & `r6..r10`), pre-syscall OOC, post-syscall OOC +
+///    resume, `SyscallError`, `CallDepthExceeded`, and `CALL_REG` targeting the wrapper entry!
+/// 2. RCE `0 < min_off <= 128` base-anchoring: hot path (`r1 = A1`, `[r1+8]` + `[r1+16]`) AND
+///    adversarial `r1 = A1 - 8` (must miss fast path and succeed via exact cold fallback!).
+/// 3. Backward cold-panic `Jcc` superblock coalescing (`call abort` placed BEFORE hot block,
+///    backward `Jcc -> abort` merged into superblock with exact CU on both hot & abort paths!).
+/// 4. Body fusions: 4-insn scaled+disp LEA (`mov+lsh+add+add/sub imm`), 2-insn in-place LEA
+///    (`add64+add/sub imm` and `add/sub imm+add64` including `b == d` non-fusion!), shift `zf_reg`,
+///    and flag-preserving `and r6, 1; mov r0, 0; jne r6, 0`!
+#[test]
+fn adversarial_round6_memcmp_wrapper_rce_anchor_superblock_and_fusions() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 4,
+        text_vaddr: 0x1_0000_0120,
+    };
+    let mut stack = vec![0u8; 64 * 4096];
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0030_0000;
+
+    // 1. 8-insn `memcmp` wrapper fast path + all cold/edge paths!
+    {
+        let memcmp_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcmp;
+        let h_memcmp_wrap = 0x9988_1122u32;
+        let h_rec = 0x9988_3344u32;
+
+        struct CmpMemMap {
+            regions: Vec<(u64, *mut u8, usize)>,
+        }
+        unsafe extern "C" fn memcmp_sys_trampoline(ctx_ptr: u64) -> u32 {
+            let ctx = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+            let mm = unsafe { &*(ctx.user_data as *const CmpMemMap) };
+            let translate = |vm: u64, len: usize| -> Option<*mut u8> {
+                for &(va, ptr, sz) in &mm.regions {
+                    if vm >= va && vm.saturating_sub(va).saturating_add(len as u64) <= sz as u64 {
+                        return Some(unsafe { ptr.add((vm - va) as usize) });
+                    }
+                }
+                None
+            };
+            if ctx.syscall_or_op == lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcmp as u64 {
+                ctx.cu_remaining -= 10;
+                if ctx.cu_remaining < 0 {
+                    ctx.cu_remaining = 0;
+                    ctx.exit_code = SbpfExitCode::OutOfCompute as u32;
+                    return 1;
+                }
+                let s1 = ctx.regs[1];
+                let s2 = ctx.regs[2];
+                let n = ctx.regs[3] as usize;
+                let res_vm = ctx.regs[4];
+                if let (Some(p1), Some(p2), Some(pr)) =
+                    (translate(s1, n), translate(s2, n), translate(res_vm, 4))
+                {
+                    let a = unsafe { std::slice::from_raw_parts(p1, n) };
+                    let b = unsafe { std::slice::from_raw_parts(p2, n) };
+                    let mut diff = 0i32;
+                    for i in 0..n {
+                        if a[i] != b[i] {
+                            diff = (a[i] as i32) - (b[i] as i32);
+                            break;
+                        }
+                    }
+                    unsafe {
+                        std::ptr::write_unaligned(pr as *mut i32, diff);
+                    }
+                    ctx.regs[0] = 0;
+                    return 0;
+                }
+            }
+            ctx.exit_code = SbpfExitCode::SyscallError as u32;
+            1
+        }
+
+        // pc 0: mov r6, 0x3344
+        // pc 1: call memcmp_wrap (pc 3)
+        // pc 2: exit
+        // --- memcmp_wrap (pc 3..=10, 8 insns, NoR69) ---
+        // pc 3: stimm32 [r10-4], 0
+        // pc 4: mov r4, r10
+        // pc 5: add r4, -4
+        // pc 6: call sol_memcmp_
+        // pc 7: ldxw r0, [r10-4]
+        // pc 8: lsh64 r0, 32
+        // pc 9: arsh64 r0, 32
+        // pc 10: exit
+        // --- depth recursion caller (pc 11..=16) ---
+        // pc 11: jeq r5, 0, +3 (-> 15)
+        // pc 12: sub r5, 1
+        // pc 13: call rec (pc 11)
+        // pc 14: exit
+        // pc 15: call memcmp_wrap (pc 3)
+        // pc 16: exit
+        // --- CALL_REG caller (pc 17..=19) ---
+        // pc 17: mov r6, 0x7788
+        // pc 18: callx r5   (r5 = text_vaddr + 3*8 -> memcmp_wrap entry!)
+        // pc 19: exit
+        let t_cmp = pack(&[
+            enc(0xb7, 6, 0, 0, 0x3344),
+            enc(0x85, 0, 0, 0, h_memcmp_wrap as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 3..=10: memcmp_wrap
+            enc(0x62, 10, 0, -4, 0),
+            enc(0xbf, 4, 10, 0, 0),
+            enc(0x07, 4, 0, 0, -4),
+            enc(0x85, 0, 0, 0, memcmp_h as i32),
+            enc(0x61, 0, 10, -4, 0),
+            enc(0x67, 0, 0, 0, 32),
+            enc(0xc7, 0, 0, 0, 32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 11..=16: depth recursion
+            enc(0x15, 5, 0, 3, 0),
+            enc(0x17, 5, 0, 0, 1),
+            enc(0x85, 0, 0, 0, h_rec as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, h_memcmp_wrap as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 17..=19: CALL_REG targeting memcmp_wrap!
+            enc(0xb7, 6, 0, 0, 0x7788),
+            enc(0x8d, 0, 0, 0, 5),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let is_sys = |h: u32| h == memcmp_h;
+        let lookup_int = |h: u32| match h {
+            x if x == h_memcmp_wrap => Some(3usize),
+            x if x == h_rec => Some(11usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_cmp, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("round6_memcmp_wrapper", prog.machine_code_bytes());
+
+        let mut b1 = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
+        let mut b2 = vec![10u8, 20, 35, 40, 50, 60, 70, 80]; // b1[2] - b2[2] = -5!
+        let stack_vaddr = 0x2_0000_0000u64;
+        let mem_map = CmpMemMap {
+            regions: vec![
+                (A1, b1.as_mut_ptr(), b1.len()),
+                (A2, b2.as_mut_ptr(), b2.len()),
+                (stack_vaddr, stack.as_mut_ptr(), stack.len()),
+            ],
+        };
+
+        // 1a. Hot path: negative diff (-5 -> sign-extended u64 = (-5i64) as u64!), 0 PUSH_NOR69 hits!
+        let helpers = prog.debug_helper_offsets();
+        let push_nor69_off = helpers.iter().find(|&&(n, _)| n == "PUSH_NOR69").unwrap().1;
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 8;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx.regs[10];
+        ctx.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let mut nor69_pushes = 0u32;
+        let (rc, _) = unsafe {
+            prog.run_with_text_profiled(
+                &mut ctx,
+                0,
+                &t_cmp,
+                &is_sys,
+                &lookup_int,
+                memcmp_sys_trampoline,
+                |off, _| {
+                    if off as u32 == push_nor69_off {
+                        nor69_pushes += 1;
+                    }
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(nor69_pushes, 0, "hot memcmp wrapper must use 0-push/pop fast path!");
+        assert_eq!(ctx.regs[0], (-5i64) as u64, "negative i32 diff must sign-extend to 64-bit!");
+        assert_eq!(ctx.regs[6], 0x3344);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(1000 - ctx.cu_remaining, 21); // caller 2 + pre 4 + sys 10 + post 4 + exit 1
+
+        // 1b. Hot path: equal (0) & positive (+5)
+        regs[1] = A1;
+        regs[2] = A1;
+        let mut ctx_eq = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_eq.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_eq = unsafe {
+            prog.run_with_text(&mut ctx_eq, 0, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_eq, SbpfExitCode::Ok);
+        assert_eq!(ctx_eq.regs[0], 0);
+        regs[1] = A2;
+        regs[2] = A1;
+        let mut ctx_gt = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_gt.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_gt = unsafe {
+            prog.run_with_text(&mut ctx_gt, 0, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_gt, SbpfExitCode::Ok);
+        assert_eq!(ctx_gt.regs[0], 5);
+
+        // 1c. Pre-syscall OOC (`cu = 5`: caller 2 + pc 3,4,5 [3] = 5 -> OOC at pc=6 `call sol_memcmp_`!)
+        regs[1] = A1;
+        regs[2] = A2;
+        let mut ctx_pre = make_ctx(5, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_pre.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_pre = unsafe {
+            prog.run_with_text(&mut ctx_pre, 0, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_pre, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_pre.cu_remaining, 0);
+        assert_eq!(ctx_pre.call_depth, 1);
+        assert_eq!(ctx_pre.next_pc, 6);
+        assert_eq!(ctx_pre.regs[10], init_r10 + 4096);
+
+        // 1d. Post-syscall OOC (`cu = 18`: caller 2 + pre 4 + sys 10 + pc 7,8 [2] = 18 -> OOC at pc=9 `arsh64`!) + resume!
+        let mut ctx_post = make_ctx(18, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_post.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_post = unsafe {
+            prog.run_with_text(&mut ctx_post, 0, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_post, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_post.cu_remaining, 0);
+        assert_eq!(ctx_post.call_depth, 1);
+        assert_eq!(ctx_post.next_pc, 9);
+        assert_eq!(ctx_post.regs[10], init_r10 + 4096);
+        ctx_post.cu_remaining = 100;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_post, 9, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_post.regs[0], (-5i64) as u64);
+        assert_eq!(ctx_post.regs[6], 0x3344);
+        assert_eq!(ctx_post.regs[10], init_r10);
+        assert_eq!(ctx_post.call_depth, 0);
+
+        // 1e. SyscallError (len = 99 -> OOB in sol_memcmp_ -> exact SyscallError at sys_pc = 6!)
+        regs[3] = 99;
+        let mut ctx_err = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_err.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_err = unsafe {
+            prog.run_with_text(&mut ctx_err, 0, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_err, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_err.next_pc, 6);
+        assert_eq!(1000 - ctx_err.cu_remaining, 16);
+
+        // 1f. CallDepthExceeded at max_call_depth = 4 (pc=11, r5=3 -> depth 3 -> call memcmp_wrap at pc=15 traps!)
+        let prog_dep = SbpfCompiledProgram::compile(cfg, &t_cmp, 11, &is_sys, &lookup_int).unwrap();
+        regs[3] = 8;
+        regs[5] = 3;
+        let mut ctx_dep = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_dep.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_dep = unsafe {
+            prog_dep
+                .run_with_text(&mut ctx_dep, 11, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_dep, SbpfExitCode::CallDepthExceeded);
+        assert_eq!(ctx_dep.call_depth, 4);
+        assert_eq!(ctx_dep.next_pc, 15);
+
+        // 1g. CALL_REG targeting memcmp_wrap entry (pc=17, r5 = text_vaddr + 3*8) must deopt cleanly!
+        let prog_cx = SbpfCompiledProgram::compile(cfg, &t_cmp, 17, &is_sys, &lookup_int).unwrap();
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 8;
+        regs[5] = cfg.text_vaddr + 3 * 8;
+        let mut ctx_cx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_cx.user_data = (&mem_map as *const CmpMemMap) as *mut std::ffi::c_void;
+        let rc_cx = unsafe {
+            prog_cx
+                .run_with_text(&mut ctx_cx, 17, &t_cmp, &is_sys, &lookup_int, memcmp_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_cx, SbpfExitCode::Ok);
+        assert_eq!(ctx_cx.regs[0], (-5i64) as u64);
+        assert_eq!(ctx_cx.regs[6], 0x7788);
+        assert_eq!(ctx_cx.regs[10], init_r10);
+        assert_eq!(ctx_cx.call_depth, 0);
+    }
+
+    // 2. RCE `0 < min_off <= 128` base-anchoring (hot `r1 = A1` AND adversarial `r1 = A1 - 8`!)
+    {
+        let t_anchor = pack(&[
+            enc(0x79, 2, 1, 8, 0),  // ldxdw r2, [r1+8]
+            enc(0x79, 3, 1, 16, 0), // ldxdw r3, [r1+16]
+            enc(0x0f, 2, 3, 0, 0),  // add64 r2, r3
+            enc(0xbf, 0, 2, 0, 0),  // mov64 r0, r2
+            enc(0x95, 0, 0, 0, 0),  // exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_anchor, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round6_rce_anchor", prog.machine_code_bytes());
+
+        let mut buf = vec![0u8; 32];
+        buf[0..8].copy_from_slice(&111u64.to_le_bytes());
+        buf[8..16].copy_from_slice(&222u64.to_le_bytes());
+        buf[16..24].copy_from_slice(&333u64.to_le_bytes());
+        let mut b2 = vec![0u8; 8];
+
+        // 2a. Hot path: r1 = A1 -> reads buf[8..16] (222) + buf[16..24] (333) = 555!
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_anchor, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 555);
+        assert_eq!(1000 - ctx.cu_remaining, 5);
+
+        // 2b. Adversarial `r1 = A1 - 8`: anchored `[r1+0]` is OOB, MUST miss fast RCE and succeed via cold fallback!
+        regs[1] = A1 - 8;
+        let mut ctx_edge = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc_edge = unsafe {
+            prog.run_with_text(&mut ctx_edge, 0, &t_anchor, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_edge, SbpfExitCode::Ok, "r1 = A1 - 8 must succeed via cold RCE fallback!");
+        assert_eq!(ctx_edge.regs[0], 333, "buf[0..8] (111) + buf[8..16] (222) = 333!");
+        assert_eq!(1000 - ctx_edge.cu_remaining, 5);
+    }
+
+    // 3. Backward cold-panic `Jcc` superblock coalescing + 4-insn LEA + 2-insn LEA + shift ZF + flag-preserving `mov dst, 0`!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        // pc 0: ja +1 (-> pc 2)
+        // pc 1: call abort           <-- cold panic placed BEFORE hot superblock!
+        // pc 2: jeq r1, 0, -2 (-> 1) <-- backward cold-panic Jcc!
+        // pc 3: mov r2, r1           } 4-insn LEA: r2 = r3 + r1*8 + 16
+        // pc 4: lsh64 r2, 3          }
+        // pc 5: add64 r2, r3         }
+        // pc 6: add64 r2, 16         }
+        // pc 7: add64 r2, r4         } 2-insn in-place LEA: r2 = r2 + r4 - 4
+        // pc 8: sub64 r2, 4          }
+        // pc 9: add64 r5, 10         } 2-insn non-fusable (`b == d`!): r5 = (r5 + 10) + (r5 + 10) = 2*r5 + 20!
+        // pc 10: add64 r5, r5        }
+        // pc 11: add64 r2, r5
+        // pc 12: rsh64 r1, 1         <-- sets shift ZF for r1!
+        // pc 13: mov64 r0, 0         <-- flag-preserving `mov r0, 0` keeps ZF(r1) live!
+        // pc 14: jne r1, 0, +1 (-> 16)
+        // pc 15: exit                (returns 0 when (r1 >> 1) == 0!)
+        // pc 16: mov64 r0, r2
+        // pc 17: exit                (returns r2 when (r1 >> 1) != 0!)
+        let t_fuse = pack(&[
+            enc(0x05, 0, 0, 1, 0),
+            enc(0x85, 0, 0, 0, abort_h as i32),
+            enc(0x15, 1, 0, -2, 0),
+            enc(0xbf, 2, 1, 0, 0),
+            enc(0x67, 2, 0, 0, 3),
+            enc(0x0f, 2, 3, 0, 0),
+            enc(0x07, 2, 0, 0, 16),
+            enc(0x0f, 2, 4, 0, 0),
+            enc(0x17, 2, 0, 0, 4),
+            enc(0x07, 5, 0, 0, 10),
+            enc(0x0f, 5, 5, 0, 0),
+            enc(0x0f, 2, 5, 0, 0),
+            enc(0x77, 1, 0, 0, 1),
+            enc(0xb7, 0, 0, 0, 0),
+            enc(0x55, 1, 0, 1, 0),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xbf, 0, 2, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let prog = SbpfCompiledProgram::compile(cfg, &t_fuse, 0, &is_sys, &|_| None).unwrap();
+        verify_x64_and_fp("round6_superblock_lea_and_zf", prog.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 8];
+        let mut b2 = vec![0u8; 8];
+
+        // 3a. Hot path with r1=4 (r1>>1 = 2 != 0 -> takes jne -> pc 16):
+        //     r2 = (r3 + r1*8 + 16) + r4 - 4 + (2*r5 + 20) = (100 + 32 + 16) + 50 - 4 + (2*7 + 20) = 228!
+        let mut regs = [0u64; 11];
+        regs[1] = 4;
+        regs[3] = 100;
+        regs[4] = 50;
+        regs[5] = 7;
+        let mut ctx1 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc1 = unsafe {
+            prog.run_with_text(&mut ctx1, 0, &t_fuse, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc1, SbpfExitCode::Ok);
+        assert_eq!(ctx1.regs[0], 228);
+        assert_eq!(1000 - ctx1.cu_remaining, 16); // pc 0 [1] + pc 2..=14 [13] + pc 16,17 [2] = 16
+
+        // 3b. Hot path with r1=1 (r1>>1 = 0 -> NOT taken jne -> pc 15, returns 0!):
+        regs[1] = 1;
+        let mut ctx2 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc2 = unsafe {
+            prog.run_with_text(&mut ctx2, 0, &t_fuse, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc2, SbpfExitCode::Ok);
+        assert_eq!(ctx2.regs[0], 0, "mov64 r0, 0 must zero r0 while preserving ZF(r1>>1 == 0)!");
+        assert_eq!(1000 - ctx2.cu_remaining, 15); // pc 0 [1] + pc 2..=15 [14] = 15
+
+        // 3c. Backward cold-panic Jcc taken (`r1 == 0` -> pc 1 `call abort`, exact CU = 3!):
+        regs[1] = 0;
+        let mut ctx3 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc3 = unsafe {
+            prog.run_with_text(&mut ctx3, 0, &t_fuse, &is_sys, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc3, SbpfExitCode::SyscallError);
+        assert_eq!(ctx3.next_pc, 1);
+        assert_eq!(1000 - ctx3.cu_remaining, 3); // pc 0 + pc 2 + pc 1 = 3
+    }
+}

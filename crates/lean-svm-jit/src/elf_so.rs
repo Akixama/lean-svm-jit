@@ -579,15 +579,45 @@ impl SharedLibVm {
                 Insn::Cdq => {
                     regs[Reg::Rdx as usize] = if (regs[Reg::Rax as usize] as u32 as i32) < 0 { 0xFFFF_FFFF } else { 0 };
                 }
-                Insn::ShlImm64(d, imm) => regs[d as usize] = regs[d as usize].wrapping_shl((imm & 63) as u32),
-                Insn::ShrImm64(d, imm) => regs[d as usize] = regs[d as usize].wrapping_shr((imm & 63) as u32),
-                Insn::SarImm64(d, imm) => regs[d as usize] = ((regs[d as usize] as i64).wrapping_shr((imm & 63) as u32)) as u64,
+                Insn::ShlImm64(d, imm) => {
+                    let c = (imm & 63) as u32;
+                    let r = regs[d as usize].wrapping_shl(c);
+                    regs[d as usize] = r;
+                    if c != 0 { flags = Flags::logic64(r); }
+                }
+                Insn::ShrImm64(d, imm) => {
+                    let c = (imm & 63) as u32;
+                    let r = regs[d as usize].wrapping_shr(c);
+                    regs[d as usize] = r;
+                    if c != 0 { flags = Flags::logic64(r); }
+                }
+                Insn::SarImm64(d, imm) => {
+                    let c = (imm & 63) as u32;
+                    let r = ((regs[d as usize] as i64).wrapping_shr(c)) as u64;
+                    regs[d as usize] = r;
+                    if c != 0 { flags = Flags::logic64(r); }
+                }
                 Insn::ShlCl64(d) => regs[d as usize] = regs[d as usize].wrapping_shl((regs[Reg::Rcx as usize] & 63) as u32),
                 Insn::ShrCl64(d) => regs[d as usize] = regs[d as usize].wrapping_shr((regs[Reg::Rcx as usize] & 63) as u32),
                 Insn::SarCl64(d) => regs[d as usize] = ((regs[d as usize] as i64).wrapping_shr((regs[Reg::Rcx as usize] & 63) as u32)) as u64,
-                Insn::ShlImm32(d, imm) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shl((imm & 31) as u32) as u64,
-                Insn::ShrImm32(d, imm) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shr((imm & 31) as u32) as u64,
-                Insn::SarImm32(d, imm) => regs[d as usize] = ((regs[d as usize] as u32 as i32).wrapping_shr((imm & 31) as u32) as u32) as u64,
+                Insn::ShlImm32(d, imm) => {
+                    let c = (imm & 31) as u32;
+                    let r = (regs[d as usize] as u32).wrapping_shl(c);
+                    regs[d as usize] = r as u64;
+                    if c != 0 { flags = Flags::logic32(r); }
+                }
+                Insn::ShrImm32(d, imm) => {
+                    let c = (imm & 31) as u32;
+                    let r = (regs[d as usize] as u32).wrapping_shr(c);
+                    regs[d as usize] = r as u64;
+                    if c != 0 { flags = Flags::logic32(r); }
+                }
+                Insn::SarImm32(d, imm) => {
+                    let c = (imm & 31) as u32;
+                    let r = ((regs[d as usize] as u32 as i32).wrapping_shr(c)) as u32;
+                    regs[d as usize] = r as u64;
+                    if c != 0 { flags = Flags::logic32(r); }
+                }
                 Insn::ShlCl32(d) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shl((regs[Reg::Rcx as usize] & 31) as u32) as u64,
                 Insn::ShrCl32(d) => regs[d as usize] = (regs[d as usize] as u32).wrapping_shr((regs[Reg::Rcx as usize] & 31) as u32) as u64,
                 Insn::SarCl32(d) => regs[d as usize] = ((regs[d as usize] as u32 as i32).wrapping_shr((regs[Reg::Rcx as usize] & 31) as u32) as u32) as u64,

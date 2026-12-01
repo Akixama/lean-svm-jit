@@ -128,14 +128,16 @@ def emitStoreGuestRegs (s : EmitState) : EmitState :=
   allGuestRegs.foldl (fun acc (idx, xr) =>
     acc.emit (.store64 .r15 xr (CTX_REGS_OFF + Int32.ofInt (idx * 8)))) s
 
-/-- Standard System V AMD64 entry prologue:
-    - saves `rbx, rbp, r12..r15` + `rax` (7 pushes + 8B retaddr = 64B → 16-byte aligned `rsp`!)
+/-- Standard System V AMD64 entry prologue with canonical frame pointer (`push rbp; mov rbp, rsp`):
+    - establishes `[rbp + 0] = saved caller rbp`, `[rbp + 8] = return address`
+    - saves `rbp, rbx, r12..r15` + `rax` (7 pushes + 8B retaddr = 64B → 16-byte aligned `rsp`!)
     - moves `rdi` (`ctx`) into immutable `r15`
     - loads all 11 sBPF registers from `ctx.regs`. -/
 def emitPrologue (s : EmitState) : EmitState :=
   let s := s.emitAll
-    [ .pushReg .rbx
-    , .pushReg .rbp
+    [ .pushReg .rbp
+    , .movRR64 .rbp .rsp
+    , .pushReg .rbx
     , .pushReg .r12
     , .pushReg .r13
     , .pushReg .r14
@@ -155,8 +157,8 @@ def emitEpilogueAndTraps (s : EmitState) : EmitState :=
     , .popReg .r14
     , .popReg .r13
     , .popReg .r12
-    , .popReg .rbp
     , .popReg .rbx
+    , .popReg .rbp
     , .ret ]
   let emitTrap (s : EmitState) (lbl : Nat) (code : ExitCode) : EmitState :=
     (s.emitLabel lbl)
@@ -586,6 +588,8 @@ def compileInsn (ver : Version) (mode : JitMode) (pc : Nat) (insn : Sbpf.Insn)
       , .store64 .r15 .rax CTX_SYSCALL_OFF
       , .movImm64 .rax (UInt64.ofNat nextPc)
       , .store64 .r15 .rax CTX_NEXT_PC_OFF
+      , .movRR64 .rbp .rsp
+      , .addImm64 .rbp 48
       , .movRR64 .rdi .r15
       , .load64 .rax .r15 CTX_TRAMPOLINE_OFF
       , .callReg .rax

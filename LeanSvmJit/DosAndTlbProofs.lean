@@ -789,11 +789,13 @@ theorem compileInsn_items_le_90 (ver : Version) (mode : JitMode) (pc : Nat)
       , .store64 .r15 .rax CTX_SYSCALL_OFF
       , .movImm64 .rax (UInt64.ofNat (pc + 1))
       , .store64 .r15 .rax CTX_NEXT_PC_OFF
+      , .movRR64 .rbp .rsp
+      , .addImm64 .rbp 48
       , .movRR64 .rdi .r15
       , .load64 .rax .r15 CTX_TRAMPOLINE_OFF
       , .callReg .rax
       , .testRR32 .rax .rax ]).emitJcc .ne LBL_EPILOGUE_NOSTORE)
-    have hPost : sPost.items.size = s.items.size + 31 := by
+    have hPost : sPost.items.size = s.items.size + 33 := by
       simp [sPost, emitLoadGuestRegs_size, emitJcc_size_eq, emitAll_size_eq, emitStoreGuestRegs_size]
     cases mode with
     | eager =>

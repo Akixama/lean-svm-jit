@@ -229,13 +229,15 @@ fn emit_store_guest_regs(e: &mut OptEmitter) {
 }
 
 /// Build the 1-time shared native entry trampoline (`extern "C" fn(ctx_ptr: *mut u8, body_addr: u64)`):
-/// saves System V callee-saved regs, sets `r15 = ctx`, loads guest regs `r0..r10`, and jumps to `body_addr`.
+/// sets up a standard System V AMD64 frame pointer (`push rbp; mov rbp, rsp`), saves callee-saved regs,
+/// sets `r15 = ctx`, loads guest regs `r0..r10`, and jumps to `body_addr`.
 #[cfg(all(target_arch = "x86_64", unix))]
 fn build_shared_entry_trampoline() -> Vec<u8> {
     let mut e = OptEmitter::with_capacity(32);
     e.emit_all(&[
-        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::Rbp),
+        X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::R12),
         X64Insn::PushReg(Reg::R13),
         X64Insn::PushReg(Reg::R14),
@@ -257,8 +259,9 @@ fn build_shared_entry_trampoline() -> Vec<u8> {
 
 fn emit_prologue(e: &mut OptEmitter) {
     e.emit_all(&[
-        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::Rbp),
+        X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::R12),
         X64Insn::PushReg(Reg::R13),
         X64Insn::PushReg(Reg::R14),
@@ -366,8 +369,8 @@ fn emit_miss_stubs_and_epilogue(e: &mut OptEmitter) {
         X64Insn::PopReg(Reg::R14),
         X64Insn::PopReg(Reg::R13),
         X64Insn::PopReg(Reg::R12),
-        X64Insn::PopReg(Reg::Rbp),
         X64Insn::PopReg(Reg::Rbx),
+        X64Insn::PopReg(Reg::Rbp),
         X64Insn::Ret,
     ]);
     for &(lbl, code) in &[
@@ -1337,6 +1340,8 @@ fn compile_block_opt(
                     X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SYSCALL_OFF),
                     X64Insn::MovImm64(Reg::Rax, next_pc as u64),
                     X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                    X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+                    X64Insn::AddImm64(Reg::Rbp, 48),
                     X64Insn::MovRR64(Reg::Rdi, Reg::R15),
                     X64Insn::Load64(Reg::Rax, Reg::R15, CTX_TRAMPOLINE_OFF),
                     X64Insn::CallReg(Reg::Rax),

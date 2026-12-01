@@ -269,7 +269,13 @@ enum MemFaultOp {
     Other,
 }
 
-const ALL_GUEST_REGS: [(usize, Reg); 11] = [
+/// Stack-frame slot holding active sBPF `r10` (`vm_r10 + stack_bias` when `use_host_r10` is
+/// active, or canonical `vm_r10` otherwise), positioned at `[rbp - 48]` inside the 64-byte
+/// JIT entry frame so host `rbp` remains an unbroken System V AMD64 frame pointer for the
+/// entire duration of JIT execution (enabling `perf --call-graph fp` / `samply` / `gdb` unwinding).
+const HOST_R10_RBP_OFF: i32 = -48;
+
+const ALL_GUEST_REGS_R0_R9: [(usize, Reg); 10] = [
     (0, Reg::R8),
     (1, Reg::Rdi),
     (2, Reg::Rsi),
@@ -280,7 +286,6 @@ const ALL_GUEST_REGS: [(usize, Reg); 11] = [
     (7, Reg::R12),
     (8, Reg::R13),
     (9, Reg::R14),
-    (10, Reg::Rbp),
 ];
 
 // Global label IDs (< NUM_GLOBAL_LBLS)
@@ -458,6 +463,45 @@ const fn build_mem_rax_preserve_lut(move_mem: bool) -> [u8; 256] {
 
 const MEM_RAX_PRESERVE_V0_LUT: [u8; 256] = build_mem_rax_preserve_lut(false);
 const MEM_RAX_PRESERVE_V2_LUT: [u8; 256] = build_mem_rax_preserve_lut(true);
+
+/// 256-byte LUT for per-block `rcx_is_host_r10` caching:
+/// 0 = clobbers `Rcx` or terminates block (clear `rcx_is_host_r10`),
+/// 1 = pure ALU/endian/LDDW preserving `Rcx` (keep unless `src == 10` on a reg-src op != `0xbf`),
+/// 2 = memory op (managed directly inside `emit_ldx`/`emit_stx`/`emit_stimm`).
+const fn build_rcx_preserve_lut(move_mem: bool) -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let pure_rcx: [usize; 34] = [
+        0x18, 0xbf, 0x0f, 0x1f, 0x4f, 0x5f, 0xaf,
+        0xb7, 0x07, 0x17, 0x47, 0x57, 0x67, 0x77, 0xa7, 0xc7, 0xf7,
+        0xb4, 0x04, 0x14, 0x24, 0x44, 0x54, 0x64, 0x74, 0x84, 0xa4, 0xc4,
+        0xbc, 0x0c, 0x1c, 0x4c, 0x5c, 0xac,
+    ];
+    let mut i = 0usize;
+    while i < pure_rcx.len() {
+        t[pure_rcx[i]] = 1;
+        i += 1;
+    }
+    t[0xd4] = 1;
+    t[0xdc] = 1;
+    if !move_mem {
+        t[0x27] = 1; // mul64 imm
+        t[0x2f] = 1; // mul64 reg
+        t[0x2c] = 1; // mul32 reg
+        t[0x87] = 1; // neg64
+    }
+    let mem_v0: [usize; 12] = [0x71, 0x69, 0x61, 0x79, 0x73, 0x6b, 0x63, 0x7b, 0x72, 0x6a, 0x62, 0x7a];
+    let mem_v2: [usize; 12] = [0x2c, 0x3c, 0x8c, 0x9c, 0x2f, 0x3f, 0x8f, 0x9f, 0x27, 0x37, 0x87, 0x97];
+    let mem = if move_mem { mem_v2 } else { mem_v0 };
+    let mut j = 0usize;
+    while j < mem.len() {
+        t[mem[j]] = 2;
+        j += 1;
+    }
+    t
+}
+
+const RCX_PRESERVE_V0_LUT: [u8; 256] = build_rcx_preserve_lut(false);
+const RCX_PRESERVE_V2_LUT: [u8; 256] = build_rcx_preserve_lut(true);
 
 #[inline(always)]
 const fn mem_resolve_lbl(w: MemWidth, is_store: bool) -> u32 {
@@ -681,6 +725,9 @@ struct FastEmitter {
     /// True inside a loop-versioned fast body where `Rdx` holds the preheader-proven region
     /// `host_bias = region.host_ptr - region.vaddr` (skips all `LBL_MEM_*` calls & bounds checks!).
     loop_fast_bias_in_rdx: bool,
+    /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
+    /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
+    rcx_is_host_r10: bool,
     num_slots: usize,
 }
 
@@ -730,6 +777,7 @@ impl FastEmitter {
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
             loop_fast_bias_in_rdx: false,
+            rcx_is_host_r10: false,
             num_slots,
         }
     }
@@ -764,6 +812,7 @@ impl FastEmitter {
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
             loop_fast_bias_in_rdx: false,
+            rcx_is_host_r10: false,
             num_slots,
         }
     }
@@ -799,6 +848,7 @@ impl FastEmitter {
             stack_reg_off: [STACK_OFF_UNKNOWN; 11],
             last_mem_rax: None,
             loop_fast_bias_in_rdx: false,
+            rcx_is_host_r10: false,
             num_slots: 0,
         }
     }
@@ -848,6 +898,7 @@ impl FastEmitter {
         self.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
         self.last_mem_rax = None;
         self.loop_fast_bias_in_rdx = false;
+        self.rcx_is_host_r10 = false;
         self.num_slots = num_slots;
     }
 
@@ -1139,24 +1190,93 @@ impl FastEmitter {
         }
     }
 
+    /// Ensure `Rcx` holds active `host_r10` loaded from `[rbp + HOST_R10_RBP_OFF]` (4 B, L1 hit).
     #[inline(always)]
-    unsafe fn fast_store_imm_rbp(&mut self, w: MemWidth, disp: i32, imm: i32) {
+    unsafe fn ensure_rcx_host_r10(&mut self) {
+        if !self.rcx_is_host_r10 {
+            self.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+            self.rcx_is_host_r10 = true;
+        }
+    }
+
+    /// Direct `[rcx + disp]` host-stack load (`Rcx.lo3() == 1`: 3B disp0, 4B disp8, 7B disp32).
+    #[inline(always)]
+    unsafe fn fast_load_rcx(&mut self, w: MemWidth, xd: Reg, disp: i32) {
+        let (r, l) = (xd.hi1(), xd.lo3());
+        if disp == 0 {
+            match w {
+                MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x8B, modrm(0, l, 1)),
+                MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x8B, modrm(0, l, 1)),
+                MemWidth::B2 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(0, l, 1)),
+                MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(0, l, 1)),
+            }
+        } else if (-128..=127).contains(&disp) {
+            let d8 = disp as i8 as u8;
+            match w {
+                MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x8B, modrm(1, l, 1), d8),
+                MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x8B, modrm(1, l, 1), d8),
+                MemWidth::B2 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(1, l, 1), d8),
+                MemWidth::B1 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(1, l, 1), d8),
+            }
+        } else {
+            match w {
+                MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x8B, modrm(2, l, 1), disp as u32),
+                MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x8B, modrm(2, l, 1), disp as u32),
+                MemWidth::B2 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(2, l, 1), disp as u32),
+                MemWidth::B1 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(2, l, 1), disp as u32),
+            }
+        }
+    }
+
+    /// Direct `[rcx + disp]` host-stack store (`Rcx.lo3() == 1`).
+    #[inline(always)]
+    unsafe fn fast_store_rcx(&mut self, w: MemWidth, xs: Reg, disp: i32) {
+        let (r, l) = (xs.hi1(), xs.lo3());
+        if disp == 0 {
+            match w {
+                MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x89, modrm(0, l, 1)),
+                MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x89, modrm(0, l, 1)),
+                MemWidth::B2 => self.put4(0x66, rex(0, r, 0, 0), 0x89, modrm(0, l, 1)),
+                MemWidth::B1 => self.put3(rex(0, r, 0, 0), 0x88, modrm(0, l, 1)),
+            }
+        } else if (-128..=127).contains(&disp) {
+            let d8 = disp as i8 as u8;
+            match w {
+                MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x89, modrm(1, l, 1), d8),
+                MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x89, modrm(1, l, 1), d8),
+                MemWidth::B2 => self.put5(0x66, rex(0, r, 0, 0), 0x89, modrm(1, l, 1), d8),
+                MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x88, modrm(1, l, 1), d8),
+            }
+        } else {
+            match w {
+                MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
+                MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
+                MemWidth::B2 => self.put4_u32(0x66, rex(0, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
+                MemWidth::B1 => self.put3_u32(rex(0, r, 0, 0), 0x88, modrm(2, l, 1), disp as u32),
+            }
+        }
+    }
+
+    /// Direct `[rcx + disp] = imm` store using `Rax` as temp (preserves BOTH `Rcx` and `Rdx`).
+    #[inline(always)]
+    unsafe fn fast_store_imm_rcx(&mut self, w: MemWidth, disp: i32, imm: i32) {
+        self.last_mem_rax = None;
         match w {
             MemWidth::B1 => {
-                self.fast_mov_imm32(Reg::Rcx, imm as u32);
-                self.fast_store_rbp(MemWidth::B1, Reg::Rcx, disp);
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_rcx(MemWidth::B1, Reg::Rax, disp);
             }
             MemWidth::B2 => {
-                self.fast_mov_imm32(Reg::Rcx, imm as u32);
-                self.fast_store_rbp(MemWidth::B2, Reg::Rcx, disp);
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_rcx(MemWidth::B2, Reg::Rax, disp);
             }
             MemWidth::B4 => {
-                self.fast_mov_imm32(Reg::Rcx, imm as u32);
-                self.fast_store_rbp(MemWidth::B4, Reg::Rcx, disp);
+                self.fast_mov_imm32(Reg::Rax, imm as u32);
+                self.fast_store_rcx(MemWidth::B4, Reg::Rax, disp);
             }
             MemWidth::B8 => {
-                self.fast_mov_imm64(Reg::Rcx, sext32_to_64(imm));
-                self.fast_store_rbp(MemWidth::B8, Reg::Rcx, disp);
+                self.fast_mov_imm64(Reg::Rax, sext32_to_64(imm));
+                self.fast_store_rcx(MemWidth::B8, Reg::Rax, disp);
             }
         }
     }
@@ -1550,40 +1670,48 @@ const fn use_host_r10(cfg: SbpfCompileConfig, use_stack_fast: bool) -> bool {
 }
 
 fn emit_load_guest_regs_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
-    for &(idx, xr) in &ALL_GUEST_REGS {
+    for &(idx, xr) in &ALL_GUEST_REGS_R0_R9 {
         e.emit_hot(X64Insn::Load64(xr, Reg::R15, CTX_REGS_OFF + (idx as i32) * 8));
     }
+    // Keep host `Rbp` strictly intact as the System V AMD64 frame pointer, and store active
+    // sBPF `r10` (`vm_r10 + stack_bias` when `use_host_r10` is active, else `vm_r10`) in
+    // `[rbp + HOST_R10_RBP_OFF]`. Uses `Rcx`/`Rdx` (dead at all 4 call sites; `Rax` is live
+    // with `body_addr` in the lazy trampoline).
+    e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_REGS_OFF + 80));
     if use_host_r10(cfg, e.use_stack_fast) {
-        // Keep `Rbp` (`r10`) directly in host stack address space (`vm_r10 + stack_bias`) so every
-        // stack load/store is a single `[rbp + off]` instruction with zero bias load/add!
-        // Uses `Rcx` (dead at all 4 call sites; `Rax` is live with `body_addr` in lazy trampoline).
         e.emit_hot_all(&[
-            X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
-            X64Insn::AddRR64(Reg::Rbp, Reg::Rcx),
+            X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_STACK_BIAS_OFF),
+            X64Insn::AddRR64(Reg::Rcx, Reg::Rdx),
         ]);
     }
+    e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
 }
 
 fn emit_store_guest_regs_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
-    for &(idx, xr) in &ALL_GUEST_REGS {
-        if idx == 10 && host_r10 {
-            e.emit_hot_all(&[
-                X64Insn::MovRR64(Reg::Rax, Reg::Rbp),
-                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
-                X64Insn::SubRR64(Reg::Rax, Reg::Rcx),
-                X64Insn::Store64(Reg::R15, Reg::Rax, CTX_REGS_OFF + 80),
-            ]);
-        } else {
-            e.emit_hot(X64Insn::Store64(Reg::R15, xr, CTX_REGS_OFF + (idx as i32) * 8));
-        }
+    for &(idx, xr) in &ALL_GUEST_REGS_R0_R9 {
+        e.emit_hot(X64Insn::Store64(Reg::R15, xr, CTX_REGS_OFF + (idx as i32) * 8));
     }
+    e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF));
+    if host_r10 {
+        e.emit_hot_all(&[
+            X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
+            X64Insn::SubRR64(Reg::Rax, Reg::Rcx),
+        ]);
+    }
+    e.emit_hot(X64Insn::Store64(Reg::R15, Reg::Rax, CTX_REGS_OFF + 80));
 }
 
 fn emit_prologue(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
+    // Standard System V AMD64 frame pointer prologue (`push rbp; mov rbp, rsp`):
+    // `[rbp + 8]` = caller return address, `[rbp + 0]` = saved caller `rbp`,
+    // `[rbp - 48]` = active guest `r10` slot (7 pushes + 8B retaddr = 64B, 16-byte aligned).
+    // `rbp` is NEVER clobbered during JIT execution so profilers (`perf --call-graph fp`,
+    // `samply`, `gdb`) unwind cleanly across the JIT entry point from any JIT PC or host call!
     e.emit_hot_all(&[
-        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::Rbp),
+        X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::R12),
         X64Insn::PushReg(Reg::R13),
         X64Insn::PushReg(Reg::R14),
@@ -1861,8 +1989,8 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         X64Insn::PopReg(Reg::R14),
         X64Insn::PopReg(Reg::R13),
         X64Insn::PopReg(Reg::R12),
-        X64Insn::PopReg(Reg::Rbp),
         X64Insn::PopReg(Reg::Rbx),
+        X64Insn::PopReg(Reg::Rbp),
         X64Insn::Ret,
     ]);
 
@@ -2034,11 +2162,15 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
                 X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
-                X64Insn::Store64(Reg::Rdx, Reg::Rbp, 32),
+                X64Insn::Load64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 32),
                 X64Insn::Store64(Reg::Rdx, Reg::Rcx, 40),
             ]);
             if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
-                e.emit_hot(X64Insn::AddImm64(Reg::Rbp, cfg.stack_frame_size as i32));
+                e.emit_hot_all(&[
+                    X64Insn::AddImm64(Reg::Rax, cfg.stack_frame_size as i32),
+                    X64Insn::Store64(Reg::Rbp, Reg::Rax, HOST_R10_RBP_OFF),
+                ]);
             }
             e.emit_hot(X64Insn::Ret);
         }
@@ -2182,7 +2314,8 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             X64Insn::Load64(Reg::R12, Reg::Rcx, 8),
             X64Insn::Load64(Reg::R13, Reg::Rcx, 16),
             X64Insn::Load64(Reg::R14, Reg::Rcx, 24),
-            X64Insn::Load64(Reg::Rbp, Reg::Rcx, 32),
+            X64Insn::Load64(Reg::Rdx, Reg::Rcx, 32),
+            X64Insn::Store64(Reg::Rbp, Reg::Rdx, HOST_R10_RBP_OFF),
             X64Insn::Load64(Reg::Rax, Reg::Rcx, 40),
             X64Insn::Ret,
         ]);
@@ -2279,20 +2412,27 @@ fn emit_sdiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     }
 }
 
-/// Resolve guest register `reg` as a canonical VM value when `host_r10` holds `Rbp = vm_r10 + stack_bias`.
-/// When `host_r10 && reg == 10`, materializes `vm_r10 = rbp - ctx.stack_bias` into `tmp` using `Rdx` as scratch.
+/// Resolve guest register `reg` as a canonical VM value.
+/// Since host `Rbp` is reserved as the System V AMD64 frame pointer, sBPF `r10` lives at
+/// `[rbp + HOST_R10_RBP_OFF]`. When `reg == 10`, loads it into `tmp` and (when `host_r10`)
+/// subtracts `ctx.stack_bias` using `Rdx` as scratch.
 #[inline(always)]
 unsafe fn emit_read_vm_reg(host_r10: bool, e: &mut FastEmitter, reg: u8, tmp: Reg) -> Reg {
-    if host_r10 && reg == 10 {
-        e.fast_mov64_rr(tmp, Reg::Rbp);
-        // Load64(Rdx, R15, CTX_STACK_BIAS_OFF): 49 8B 97 <disp32>
-        e.put3_u32(
-            rex(1, Reg::Rdx.hi1(), 0, 1),
-            0x8B,
-            modrm(2, Reg::Rdx.lo3(), 7),
-            CTX_STACK_BIAS_OFF as u32,
-        );
-        e.fast_rr(1, 0x29, tmp, Reg::Rdx);
+    if reg == 10 {
+        if tmp == Reg::Rcx {
+            e.rcx_is_host_r10 = false;
+        }
+        e.fast_load_rbp(MemWidth::B8, tmp, HOST_R10_RBP_OFF);
+        if host_r10 {
+            // Load64(Rdx, R15, CTX_STACK_BIAS_OFF): 49 8B 97 <disp32>
+            e.put3_u32(
+                rex(1, Reg::Rdx.hi1(), 0, 1),
+                0x8B,
+                modrm(2, Reg::Rdx.lo3(), 7),
+                CTX_STACK_BIAS_OFF as u32,
+            );
+            e.fast_rr(1, 0x29, tmp, Reg::Rdx);
+        }
         tmp
     } else {
         map_reg(reg)
@@ -2332,7 +2472,8 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
     e.reserve_hot(48);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, src, off, w) {
         unsafe {
-            e.fast_load_rbp(w, xd, rbp_off);
+            e.ensure_rcx_host_r10();
+            e.fast_load_rcx(w, xd, rbp_off);
         }
         if (dst as usize) < 10 {
             e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
@@ -2392,6 +2533,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
         }
     }
     e.call_hot(mem_resolve_lbl(w, false));
+    e.rcx_is_host_r10 = false;
     unsafe {
         e.fast_load_rax(w, xd, 0);
     }
@@ -2411,11 +2553,14 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
         unsafe {
-            let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
-            e.fast_store_rbp(w, xs, rbp_off);
-        }
-        if host_r10 && src == 10 {
-            e.last_mem_rax = None;
+            let xs = if src == 10 {
+                e.last_mem_rax = None;
+                emit_read_vm_reg(host_r10, e, src, Reg::Rax)
+            } else {
+                map_reg(src)
+            };
+            e.ensure_rcx_host_r10();
+            e.fast_store_rcx(w, xs, rbp_off);
         }
         return;
     }
@@ -2452,6 +2597,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
                         e.fast_imm32(1, 0x81, 0, Reg::Rax, off as i32);
                     }
                     e.call_hot(mem_resolve_lbl(w, true));
+                    e.rcx_is_host_r10 = false;
                     let skip = (e.hot.len() - after_jnz) as i8;
                     e.hot[jnz_pos + 1] = skip as u8;
                 }
@@ -2475,6 +2621,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8, s
         }
     }
     e.call_hot(mem_resolve_lbl(w, true));
+    e.rcx_is_host_r10 = false;
     unsafe {
         let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
         e.fast_store_rax(w, xs, 0);
@@ -2488,7 +2635,8 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8,
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
         unsafe {
-            e.fast_store_imm_rbp(w, rbp_off, imm);
+            e.ensure_rcx_host_r10();
+            e.fast_store_imm_rcx(w, rbp_off, imm);
         }
         return;
     }
@@ -2502,6 +2650,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8,
                 }
                 e.fast_rr(1, 0x01, Reg::Rax, Reg::Rdx);
             }
+            e.rcx_is_host_r10 = false;
             e.fast_store_imm_rax(w, 0, imm);
         }
         if !hit {
@@ -2529,6 +2678,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8,
                     e.hot[jnz_pos + 1] = skip as u8;
                 }
             }
+            e.rcx_is_host_r10 = false;
             unsafe {
                 e.fast_store_imm_rax(w, 0, imm);
             }
@@ -2547,6 +2697,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, w: MemWidth, dst: u8,
         }
     }
     e.call_hot(mem_resolve_lbl(w, true));
+    e.rcx_is_host_r10 = false;
     unsafe {
         e.fast_store_imm_rax(w, 0, imm);
     }
@@ -2791,12 +2942,20 @@ fn emit_sbpf_insn(
     let need_sext = !ver.explicit_sign_ext();
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
 
-    // 1-load LUT maintenance of per-block `r10`-alias offsets (`stack_reg_off`)
-    // and same-address RMW host-pointer CSE (`last_mem_rax`).
-    let (alias_kind, mem_kind) = if ver.move_mem_classes() {
-        (STACK_ALIAS_V2_LUT[opc as usize], MEM_RAX_PRESERVE_V2_LUT[opc as usize])
+    // 1-load LUT maintenance of per-block `r10`-alias offsets (`stack_reg_off`),
+    // same-address RMW host-pointer CSE (`last_mem_rax`), and cached `host_r10` (`rcx_is_host_r10`).
+    let (alias_kind, mem_kind, rcx_kind) = if ver.move_mem_classes() {
+        (
+            STACK_ALIAS_V2_LUT[opc as usize],
+            MEM_RAX_PRESERVE_V2_LUT[opc as usize],
+            RCX_PRESERVE_V2_LUT[opc as usize],
+        )
     } else {
-        (STACK_ALIAS_V0_LUT[opc as usize], MEM_RAX_PRESERVE_V0_LUT[opc as usize])
+        (
+            STACK_ALIAS_V0_LUT[opc as usize],
+            MEM_RAX_PRESERVE_V0_LUT[opc as usize],
+            RCX_PRESERVE_V0_LUT[opc as usize],
+        )
     };
     if alias_kind == 0 && (dst as usize) < 10 {
         e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
@@ -2810,6 +2969,11 @@ fn emit_sbpf_insn(
         {
             e.last_mem_rax = None;
         }
+    }
+    if rcx_kind == 0
+        || (rcx_kind == 1 && src == 10 && opc != 0x18 && opc != 0xbf && (opc & 0x08) != 0)
+    {
+        e.rcx_is_host_r10 = false;
     }
 
     match opc {
@@ -2846,17 +3010,20 @@ fn emit_sbpf_insn(
             if dst != src {
                 let xd = map_reg(dst);
                 unsafe {
-                    if host_r10 && src == 10 {
-                        // Materialize canonical VM `r10 = rbp - ctx.stack_bias` into `xd`,
-                        // while recording `stack_reg_off[dst] = 0` so `[dst + off]` skips TLB!
-                        e.fast_mov64_rr(xd, Reg::Rbp);
-                        e.put3_u32(
-                            rex(1, Reg::Rdx.hi1(), 0, 1),
-                            0x8B,
-                            modrm(2, Reg::Rdx.lo3(), 7),
-                            CTX_STACK_BIAS_OFF as u32,
-                        );
-                        e.fast_rr(1, 0x29, xd, Reg::Rdx);
+                    if src == 10 {
+                        // Load guest `r10` from `[rbp + HOST_R10_RBP_OFF]` (subtracting
+                        // `ctx.stack_bias` when `host_r10` is active to materialize canonical
+                        // VM `r10` into `xd`), while recording `stack_reg_off[dst] = 0`!
+                        e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
+                        if host_r10 {
+                            e.put3_u32(
+                                rex(1, Reg::Rdx.hi1(), 0, 1),
+                                0x8B,
+                                modrm(2, Reg::Rdx.lo3(), 7),
+                                CTX_STACK_BIAS_OFF as u32,
+                            );
+                            e.fast_rr(1, 0x29, xd, Reg::Rdx);
+                        }
                     } else {
                         e.fast_mov64_rr(xd, map_reg(src));
                     }
@@ -2976,11 +3143,25 @@ fn emit_sbpf_insn(
         0xb7 => { unsafe { e.fast_mov_imm64(map_reg(dst), sext32_to_64(imm_s)); } (1, false) }
         0x07 => {
             if imm_s != 0 {
-                unsafe { e.fast_imm32(1, 0x81, 0, map_reg(dst), imm_s); }
-                if (dst as usize) < 10 && e.stack_reg_off[dst as usize] != STACK_OFF_UNKNOWN {
-                    e.stack_reg_off[dst as usize] = e.stack_reg_off[dst as usize]
-                        .checked_add(imm_s)
-                        .unwrap_or(STACK_OFF_UNKNOWN);
+                if dst == 10 {
+                    // sBPF v3/v4 manual stack frame bump (`add64 r10, imm`) updates `[rbp - 48]`
+                    // without ever clobbering the host frame pointer `rbp`!
+                    unsafe {
+                        e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                        e.fast_imm32(1, 0x81, 0, Reg::Rcx, imm_s);
+                        e.fast_store_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                    }
+                    e.rcx_is_host_r10 = host_r10;
+                    for s in &mut e.stack_reg_off[..10] {
+                        *s = STACK_OFF_UNKNOWN;
+                    }
+                } else {
+                    unsafe { e.fast_imm32(1, 0x81, 0, map_reg(dst), imm_s); }
+                    if (dst as usize) < 10 && e.stack_reg_off[dst as usize] != STACK_OFF_UNKNOWN {
+                        e.stack_reg_off[dst as usize] = e.stack_reg_off[dst as usize]
+                            .checked_add(imm_s)
+                            .unwrap_or(STACK_OFF_UNKNOWN);
+                    }
                 }
             }
             (1, false)
@@ -3357,8 +3538,11 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x8e if ver.enable_pqr() => {
-            let (xd, xs) = (map_reg(dst), map_reg(src));
-            unsafe { e.put4(rex(0, xd.hi1(), 0, xs.hi1()), 0x0F, 0xAF, modrm(3, xd.lo3(), xs.lo3())); }
+            let xd = map_reg(dst);
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.put4(rex(0, xd.hi1(), 0, xs.hi1()), 0x0F, 0xAF, modrm(3, xd.lo3(), xs.lo3()));
+            }
             (1, false)
         }
         0x96 if ver.enable_pqr() => {
@@ -3370,8 +3554,11 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x9e if ver.enable_pqr() => {
-            let (xd, xs) = (map_reg(dst), map_reg(src));
-            unsafe { e.put4(rex(1, xd.hi1(), 0, xs.hi1()), 0x0F, 0xAF, modrm(3, xd.lo3(), xs.lo3())); }
+            let xd = map_reg(dst);
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.put4(rex(1, xd.hi1(), 0, xs.hi1()), 0x0F, 0xAF, modrm(3, xd.lo3(), xs.lo3()));
+            }
             (1, false)
         }
         0x36 if ver.enable_pqr() => {
@@ -3385,8 +3572,9 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x3e if ver.enable_pqr() => {
-            let (xd, xs) = (map_reg(dst), map_reg(src));
+            let xd = map_reg(dst);
             unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_mov64_rr(Reg::Rax, xd);
                 e.put3(rex(1, 0, 0, xs.hi1()), 0xF7, modrm(3, 4, xs.lo3()));
                 e.fast_mov64_rr(xd, Reg::Rdx);
@@ -3399,7 +3587,10 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x4e if ver.enable_pqr() => {
-            unsafe { e.fast_mov32_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.fast_mov32_rr(Reg::Rcx, xs);
+            }
             emit_udiv32(e, map_reg(dst), false);
             (1, false)
         }
@@ -3409,7 +3600,12 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x5e if ver.enable_pqr() => {
-            unsafe { e.fast_mov64_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                if xs != Reg::Rcx {
+                    e.fast_mov64_rr(Reg::Rcx, xs);
+                }
+            }
             emit_udiv64(e, map_reg(dst), false);
             (1, false)
         }
@@ -3419,7 +3615,10 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x6e if ver.enable_pqr() => {
-            unsafe { e.fast_mov32_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.fast_mov32_rr(Reg::Rcx, xs);
+            }
             emit_udiv32(e, map_reg(dst), true);
             (1, false)
         }
@@ -3429,7 +3628,12 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0x7e if ver.enable_pqr() => {
-            unsafe { e.fast_mov64_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                if xs != Reg::Rcx {
+                    e.fast_mov64_rr(Reg::Rcx, xs);
+                }
+            }
             emit_udiv64(e, map_reg(dst), true);
             (1, false)
         }
@@ -3444,8 +3648,9 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xbe if ver.enable_pqr() => {
-            let (xd, xs) = (map_reg(dst), map_reg(src));
+            let xd = map_reg(dst);
             unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_mov64_rr(Reg::Rax, xd);
                 e.put3(rex(1, 0, 0, xs.hi1()), 0xF7, modrm(3, 5, xs.lo3()));
                 e.fast_mov64_rr(xd, Reg::Rdx);
@@ -3458,7 +3663,10 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xce if ver.enable_pqr() => {
-            unsafe { e.fast_mov32_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.fast_mov32_rr(Reg::Rcx, xs);
+            }
             emit_sdiv32(e, map_reg(dst), false);
             (1, false)
         }
@@ -3468,7 +3676,12 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xde if ver.enable_pqr() => {
-            unsafe { e.fast_mov64_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                if xs != Reg::Rcx {
+                    e.fast_mov64_rr(Reg::Rcx, xs);
+                }
+            }
             emit_sdiv64(e, map_reg(dst), false);
             (1, false)
         }
@@ -3478,7 +3691,10 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xee if ver.enable_pqr() => {
-            unsafe { e.fast_mov32_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                e.fast_mov32_rr(Reg::Rcx, xs);
+            }
             emit_sdiv32(e, map_reg(dst), true);
             (1, false)
         }
@@ -3488,7 +3704,12 @@ fn emit_sbpf_insn(
             (1, false)
         }
         0xfe if ver.enable_pqr() => {
-            unsafe { e.fast_mov64_rr(Reg::Rcx, map_reg(src)); }
+            unsafe {
+                let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
+                if xs != Reg::Rcx {
+                    e.fast_mov64_rr(Reg::Rcx, xs);
+                }
+            }
             emit_sdiv64(e, map_reg(dst), true);
             (1, false)
         }
@@ -3673,6 +3894,7 @@ fn begin_streaming_block(e: &mut FastEmitter, start_pc: usize) -> (u32, usize) {
     e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
     e.stack_reg_off[10] = 0;
     e.last_mem_rax = None;
+    e.rcx_is_host_r10 = false;
     let block_hot_off = e.hot.len() as u32;
     e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
     e.reserve_hot(24);
@@ -3866,10 +4088,7 @@ fn analyze_memory_loop(
             if tgt != start_pc as isize {
                 return None;
             }
-            if dst > 10 || ((opc & 0x08) != 0 && src > 10) {
-                return None;
-            }
-            if host_r10 && (dst == 10 || ((opc & 0x08) != 0 && src == 10)) {
+            if dst >= 10 || ((opc & 0x08) != 0 && src >= 10) {
                 return None;
             }
             let (is_reg, cond, is_set) = match opc {
@@ -3928,10 +4147,7 @@ fn analyze_memory_loop(
         {
             let is_stx = is_store
                 && ((opc & 0x07) == 0x03 || (ver.move_mem_classes() && (opc & 0x0F) == 0x0F));
-            if base_r > 10 || (is_stx && src > 10) {
-                return None;
-            }
-            if is_stx && host_r10 && src == 10 {
+            if base_r > 10 || (is_stx && src >= 10) {
                 return None;
             }
             let is_static_stack = host_r10
@@ -3944,7 +4160,7 @@ fn analyze_memory_loop(
                             && tot.checked_add(w.bytes() as i32).is_some_and(|e| e <= 0)
                     });
             if !is_static_stack {
-                if host_r10 && base_r == 10 {
+                if base_r == 10 {
                     return None;
                 }
                 non_stack_mem_count += 1;
@@ -3965,7 +4181,7 @@ fn analyze_memory_loop(
         if !is_safe_loop_alu(ver, opc) || dst >= 10 {
             return None;
         }
-        if (opc & 0x08) != 0 && (src > 10 || (host_r10 && src == 10)) {
+        if (opc & 0x08) != 0 && src >= 10 {
             return None;
         }
         writes[dst as usize] += 1;
@@ -4508,6 +4724,7 @@ fn emit_loop_optimized_block(
     e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
     e.stack_reg_off[10] = 0;
     e.last_mem_rax = None;
+    e.rcx_is_host_r10 = false;
     e.reserve_hot(24);
     let fast_k_patch_pos = e.hot.len() + 3;
     unsafe {
@@ -4553,6 +4770,7 @@ fn emit_loop_optimized_block(
     e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
     e.stack_reg_off[10] = 0;
     e.last_mem_rax = None;
+    e.rcx_is_host_r10 = false;
     e.reserve_hot(24);
     let slow_k_patch_pos = e.hot.len() + 3;
     unsafe {
@@ -4840,9 +5058,13 @@ impl LazySbpfArena {
 
     fn emit_preamble_into(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
         // Shared entry trampoline at offset 0 (`extern "C" fn(ctx: *mut u8, body_addr: u64)`).
+        // Standard System V AMD64 frame pointer prologue (`push rbp; mov rbp, rsp`):
+        // `[rbp + 8]` = caller return address, `[rbp + 0]` = saved caller `rbp`,
+        // `[rbp - 48]` = active guest `r10` slot (7 pushes + 8B retaddr = 64B, 16-byte aligned).
         e.emit_hot_all(&[
-            X64Insn::PushReg(Reg::Rbx),
             X64Insn::PushReg(Reg::Rbp),
+            X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+            X64Insn::PushReg(Reg::Rbx),
             X64Insn::PushReg(Reg::R12),
             X64Insn::PushReg(Reg::R13),
             X64Insn::PushReg(Reg::R14),
@@ -6832,5 +7054,294 @@ mod tests {
         assert!(ctx.fixed_regions.iter().all(|e| e.read_len == 0 && e.write_len == 0));
         assert!(ctx.tlb.iter().all(|e| e.read_len == 0 && e.write_len == 0));
         assert!(ctx.small_tlb.iter().all(|e| e.read_len == 0 && e.write_len == 0));
+    }
+
+    #[test]
+    fn test_jit_entry_frame_pointer_prologue_epilogue_and_no_rbp_clobber() {
+        // Rich program exercising stack spills, r10 alias, stxdw [r10-16], r10, stimm,
+        // internal call/exit, syscall, and V0/V3 stack handling.
+        let mut text = Vec::new();
+        for insn in [
+            encode_sbpf(0xb7, 0, 0, 0, 42),        // pc 0: mov64 r0, 42
+            encode_sbpf(0x7b, 10, 0, -8, 0),       // pc 1: stxdw [r10-8], r0
+            encode_sbpf(0x7b, 10, 10, -16, 0),     // pc 2: stxdw [r10-16], r10
+            encode_sbpf(0x7a, 10, 0, -24, 0x1234), // pc 3: stdw [r10-24], 0x1234
+            encode_sbpf(0xbf, 1, 10, 0, 0),        // pc 4: mov64 r1, r10
+            encode_sbpf(0x07, 1, 0, 0, -64),       // pc 5: add64 r1, -64
+            encode_sbpf(0x7b, 1, 0, 0, 0),         // pc 6: stxdw [r1+0], r0
+            encode_sbpf(0x79, 2, 1, 0, 0),         // pc 7: ldxdw r2, [r1+0]
+            encode_sbpf(0x85, 0, 0, 0, 0x11223344u32 as i32), // pc 8: syscall
+            encode_sbpf(0x85, 0, 0, 0, 1),         // pc 9: internal call -> pc 11
+            encode_sbpf(0x95, 0, 0, 0, 0),         // pc 10: exit
+            // callee at pc 11:
+            encode_sbpf(0x7b, 10, 2, -8, 0),       // pc 11: stxdw [r10-8], r2
+            encode_sbpf(0x79, 0, 10, -8, 0),       // pc 12: ldxdw r0, [r10-8]
+            encode_sbpf(0x07, 0, 0, 0, 100),       // pc 13: add64 r0, 100
+            encode_sbpf(0x95, 0, 0, 0, 0),         // pc 14: exit
+        ] {
+            text.extend_from_slice(&insn);
+        }
+        let cfg = SbpfCompileConfig {
+            version: Version::V0,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+        };
+        let prog = SbpfCompiledProgram::compile(
+            cfg,
+            &text,
+            0,
+            &|h| h == 0x11223344,
+            &|h| (h == 1).then_some(11),
+        )
+        .unwrap();
+        let bytes = prog.machine_code_bytes();
+
+        // Decode all emitted instructions with their offsets.
+        let mut insns: Vec<(usize, X64Insn)> = Vec::new();
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let (ins, n) = x64::decode_insn(&bytes[off..])
+                .unwrap_or_else(|| panic!("decode failed at {off}"));
+            insns.push((off, ins));
+            off += n;
+        }
+
+        // Offset 0 jumps over shared helpers straight to the JIT entry prologue.
+        let entry_off = match insns[0].1 {
+            X64Insn::JmpRel32(rel) => (5isize + rel as isize) as usize,
+            other => panic!("expected JmpRel32 at offset 0, got {other:?}"),
+        };
+        let entry_idx = insns
+            .iter()
+            .position(|&(o, _)| o == entry_off)
+            .expect("entry offset must align with decoded instruction");
+
+        // Verify canonical System V AMD64 frame pointer prologue at JIT entry!
+        let pro: Vec<X64Insn> = insns[entry_idx..entry_idx + 10]
+            .iter()
+            .map(|&(_, i)| i)
+            .collect();
+        assert_eq!(
+            pro,
+            vec![
+                X64Insn::PushReg(Reg::Rbp),
+                X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+                X64Insn::PushReg(Reg::Rbx),
+                X64Insn::PushReg(Reg::R12),
+                X64Insn::PushReg(Reg::R13),
+                X64Insn::PushReg(Reg::R14),
+                X64Insn::PushReg(Reg::R15),
+                X64Insn::PushReg(Reg::Rax),
+                X64Insn::MovRR64(Reg::R15, Reg::Rdi),
+                X64Insn::Store64(Reg::R15, Reg::Rsp, CTX_HOST_RSP_OFF),
+            ],
+            "JIT entry prologue must establish canonical frame pointer (push rbp; mov rbp, rsp)"
+        );
+
+        // Verify matching epilogue teardown ending in `pop rbx; pop rbp; ret`!
+        let epilogue_seq = [
+            X64Insn::Load64(Reg::Rsp, Reg::R15, CTX_HOST_RSP_OFF),
+            X64Insn::PopReg(Reg::Rax),
+            X64Insn::PopReg(Reg::R15),
+            X64Insn::PopReg(Reg::R14),
+            X64Insn::PopReg(Reg::R13),
+            X64Insn::PopReg(Reg::R12),
+            X64Insn::PopReg(Reg::Rbx),
+            X64Insn::PopReg(Reg::Rbp),
+            X64Insn::Ret,
+        ];
+        assert!(
+            insns
+                .windows(epilogue_seq.len())
+                .any(|w| w.iter().zip(&epilogue_seq).all(|(&(_, a), &b)| a == b)),
+            "expected matching frame pointer epilogue teardown"
+        );
+
+        // Verify NO instruction anywhere in the entire compiled binary writes to `Reg::Rbp`
+        // except `MovRR64(Rbp, Rsp)` at entry and `PopReg(Rbp)` in the epilogue!
+        let writes_rbp = |ins: X64Insn| -> bool {
+            match ins {
+                X64Insn::MovRR64(d, _)
+                | X64Insn::MovRR32(d, _)
+                | X64Insn::MovImm64(d, _)
+                | X64Insn::MovImm32(d, _)
+                | X64Insn::Movsx64_32(d, _)
+                | X64Insn::AddRR64(d, _)
+                | X64Insn::AddRR32(d, _)
+                | X64Insn::AddImm64(d, _)
+                | X64Insn::AddImm32(d, _)
+                | X64Insn::SubRR64(d, _)
+                | X64Insn::SubRR32(d, _)
+                | X64Insn::SubImm64(d, _)
+                | X64Insn::SubImm32(d, _)
+                | X64Insn::ImulRR64(d, _)
+                | X64Insn::ImulRR32(d, _)
+                | X64Insn::OrRR64(d, _)
+                | X64Insn::OrRR32(d, _)
+                | X64Insn::OrImm64(d, _)
+                | X64Insn::OrImm32(d, _)
+                | X64Insn::AndRR64(d, _)
+                | X64Insn::AndRR32(d, _)
+                | X64Insn::AndImm64(d, _)
+                | X64Insn::AndImm32(d, _)
+                | X64Insn::XorRR64(d, _)
+                | X64Insn::XorRR32(d, _)
+                | X64Insn::XorImm64(d, _)
+                | X64Insn::XorImm32(d, _)
+                | X64Insn::Neg64(d)
+                | X64Insn::Neg32(d)
+                | X64Insn::ShlImm64(d, _)
+                | X64Insn::ShrImm64(d, _)
+                | X64Insn::SarImm64(d, _)
+                | X64Insn::ShlCl64(d)
+                | X64Insn::ShrCl64(d)
+                | X64Insn::SarCl64(d)
+                | X64Insn::ShlImm32(d, _)
+                | X64Insn::ShrImm32(d, _)
+                | X64Insn::SarImm32(d, _)
+                | X64Insn::ShlCl32(d)
+                | X64Insn::ShrCl32(d)
+                | X64Insn::SarCl32(d)
+                | X64Insn::Rol16Imm(d, _)
+                | X64Insn::Bswap32(d)
+                | X64Insn::Bswap64(d)
+                | X64Insn::Load64(d, _, _)
+                | X64Insn::Load32(d, _, _)
+                | X64Insn::Load16z(d, _, _)
+                | X64Insn::Load8z(d, _, _)
+                | X64Insn::LeaRip(d, _)
+                | X64Insn::PopReg(d) => d == Reg::Rbp,
+                _ => false,
+            }
+        };
+        let rbp_writers: Vec<(usize, X64Insn)> = insns
+            .iter()
+            .copied()
+            .filter(|&(_, ins)| writes_rbp(ins))
+            .collect();
+        assert_eq!(
+            rbp_writers.len(),
+            2,
+            "host `rbp` must ONLY be written by `mov rbp, rsp` (prologue) and `pop rbp` (epilogue); found: {rbp_writers:?}"
+        );
+        assert!(matches!(rbp_writers[0].1, X64Insn::PopReg(Reg::Rbp)));
+        assert_eq!(rbp_writers[1], (insns[entry_idx + 1].0, X64Insn::MovRR64(Reg::Rbp, Reg::Rsp)));
+
+        // Execute end-to-end with `host_r10` active (`stack_bias != 0`) and verify exact state!
+        unsafe extern "C" fn ok_syscall(ctx_ptr: u64) -> u32 {
+            let c = &mut *(ctx_ptr as *mut SbpfJitContext);
+            assert_eq!(c.cb_kind, CB_KIND_SYSCALL as u32);
+            assert_eq!(c.syscall_or_op, 0x11223344);
+            assert_eq!(c.regs[10], 0x2_0000_1000);
+            c.regs[0] = 77;
+            0
+        }
+        let mut stack_buf = vec![0u8; 4096 * 4];
+        let stack_vaddr = 0x2_0000_0000u64;
+        let init_r10 = stack_vaddr + 4096;
+        let mut ctx = SbpfJitContext::default();
+        ctx.cu_remaining = 10_000;
+        ctx.regs[10] = init_r10;
+        ctx.stack_bias = (stack_buf.as_mut_ptr() as u64).wrapping_sub(stack_vaddr);
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: stack_vaddr,
+            read_len: stack_buf.len() as u64,
+            write_len: stack_buf.len() as u64,
+            host_ptr: stack_buf.as_mut_ptr() as u64,
+        };
+        let exit = unsafe { prog.run(&mut ctx, 0, ok_syscall) }.unwrap();
+        assert_eq!(exit, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 142); // callee loaded r2=42, added 100
+        assert_eq!(ctx.regs[10], init_r10);
+        // Check stack writes in caller frame (offset 4096 - 8, 4096 - 16, 4096 - 24, 4096 - 64)
+        assert_eq!(u64::from_le_bytes(stack_buf[4088..4096].try_into().unwrap()), 42);
+        assert_eq!(u64::from_le_bytes(stack_buf[4080..4088].try_into().unwrap()), init_r10);
+        assert_eq!(u64::from_le_bytes(stack_buf[4072..4080].try_into().unwrap()), 0x1234);
+        assert_eq!(u64::from_le_bytes(stack_buf[4032..4040].try_into().unwrap()), 42);
+        // Check callee frame write (r10 bumped by +4096 -> offset 8192 - 8)
+        assert_eq!(u64::from_le_bytes(stack_buf[8184..8192].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn test_v2_manual_stack_bump_and_v3_preserve_host_frame_pointer() {
+        // 1. sBPF V2 program using manual `add64 r10, -64` / `add64 r10, 64` + moved mem ops (`0x9f`/`0x9c`).
+        let mut text_v2 = Vec::new();
+        for insn in [
+            encode_sbpf(0x07, 10, 0, 0, -64),      // pc 0: add64 r10, -64
+            encode_sbpf(0xb7, 0, 0, 0, 99),        // pc 1: mov64 r0, 99
+            encode_sbpf(0x9f, 10, 0, 0, 0),        // pc 2: stxdw [r10+0], r0 (V2 opcode 0x9f)
+            encode_sbpf(0xbf, 1, 10, 0, 0),        // pc 3: mov64 r1, r10
+            encode_sbpf(0x9c, 2, 1, 0, 0),         // pc 4: ldxdw r2, [r1+0] (V2 opcode 0x9c)
+            encode_sbpf(0x0f, 0, 2, 0, 0),         // pc 5: add64 r0, r2
+            encode_sbpf(0x07, 10, 0, 0, 64),       // pc 6: add64 r10, 64
+            encode_sbpf(0x95, 0, 0, 0, 0),         // pc 7: exit
+        ] {
+            text_v2.extend_from_slice(&insn);
+        }
+        let cfg_v2 = SbpfCompileConfig {
+            version: Version::V2,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+        };
+        let prog_v2 = SbpfCompiledProgram::compile(cfg_v2, &text_v2, 0, &|_| false, &|_| None).unwrap();
+        verify_all_bytes_decode(prog_v2.machine_code_bytes());
+
+        unsafe extern "C" fn fail_tramp(_ctx_ptr: u64) -> u32 {
+            1
+        }
+        let mut stack_buf = vec![0u8; 4096];
+        let stack_vaddr = 0x2_0000_0000u64;
+        let init_r10 = stack_vaddr + 4096;
+        let mut ctx = SbpfJitContext::default();
+        ctx.cu_remaining = 10_000;
+        ctx.regs[10] = init_r10;
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: stack_vaddr,
+            read_len: stack_buf.len() as u64,
+            write_len: stack_buf.len() as u64,
+            host_ptr: stack_buf.as_mut_ptr() as u64,
+        };
+        let exit = unsafe { prog_v2.run(&mut ctx, 0, fail_tramp) }.unwrap();
+        assert_eq!(exit, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 198);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(u64::from_le_bytes(stack_buf[4032..4040].try_into().unwrap()), 99);
+
+        // 2. sBPF V3 program with `host_r10` active + classic `stxdw`/`ldxdw` + `jmp32`.
+        let mut text_v3 = Vec::new();
+        for insn in [
+            encode_sbpf(0xb7, 0, 0, 0, 55),        // pc 0: mov64 r0, 55
+            encode_sbpf(0x7b, 10, 0, -8, 0),       // pc 1: stxdw [r10-8], r0
+            encode_sbpf(0x79, 1, 10, -8, 0),       // pc 2: ldxdw r1, [r10-8]
+            encode_sbpf(0x16, 1, 0, 1, 55),        // pc 3: jeq32 r1, 55, +1 -> pc 5
+            encode_sbpf(0xb7, 0, 0, 0, 0),         // pc 4: mov64 r0, 0 (skipped)
+            encode_sbpf(0x95, 0, 0, 0, 0),         // pc 5: exit
+        ] {
+            text_v3.extend_from_slice(&insn);
+        }
+        let cfg_v3 = SbpfCompileConfig {
+            version: Version::V3,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+        };
+        let prog_v3 = SbpfCompiledProgram::compile(cfg_v3, &text_v3, 0, &|_| false, &|_| None).unwrap();
+        verify_all_bytes_decode(prog_v3.machine_code_bytes());
+        let mut ctx3 = SbpfJitContext::default();
+        ctx3.cu_remaining = 10_000;
+        ctx3.regs[10] = init_r10;
+        ctx3.stack_bias = (stack_buf.as_mut_ptr() as u64).wrapping_sub(stack_vaddr);
+        ctx3.fixed_regions[2] = TlbEntry {
+            vaddr: stack_vaddr,
+            read_len: stack_buf.len() as u64,
+            write_len: stack_buf.len() as u64,
+            host_ptr: stack_buf.as_mut_ptr() as u64,
+        };
+        let exit3 = unsafe { prog_v3.run(&mut ctx3, 0, fail_tramp) }.unwrap();
+        assert_eq!(exit3, SbpfExitCode::Ok);
+        assert_eq!(ctx3.regs[0], 55);
+        assert_eq!(ctx3.regs[10], init_r10);
     }
 }

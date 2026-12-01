@@ -906,6 +906,27 @@ theorem jit_host_stack_constant_64 :
     7 * 8 + 8 = 64 := by
   decide
 
+/-- **Theorem (`jit_entry_frame_pointer_setup`)**:
+    The JIT entry prologue (`emitPrologue`) begins with the canonical System V AMD64 frame-pointer
+    setup `push rbp; mov rbp, rsp` (placing `saved_caller_rbp` at `[rbp + 0]` immediately adjacent
+    to the caller's return address at `[rbp + 8]`), and `LBL_EPILOGUE_NOSTORE` restores `rbp` last
+    right before `ret`, enabling standard frame-pointer stack unwinding (`perf --call-graph fp`,
+    `samply`, `gdb`). -/
+theorem jit_entry_frame_pointer_setup :
+    (emitPrologue {}).items.toList.take 2 =
+      [ .insn (.pushReg .rbp), .insn (.movRR64 .rbp .rsp) ] ∧
+    ((emitEpilogueAndTraps {}).items.toList.dropWhile (· != .label LBL_EPILOGUE_NOSTORE)).take 9 =
+      [ .label LBL_EPILOGUE_NOSTORE
+      , .insn (.popReg .rax)
+      , .insn (.popReg .r15)
+      , .insn (.popReg .r14)
+      , .insn (.popReg .r13)
+      , .insn (.popReg .r12)
+      , .insn (.popReg .rbx)
+      , .insn (.popReg .rbp)
+      , .insn .ret ] := by
+  decide
+
 /-- Fixed-capacity upfront W^X code arena model (mirrors `FixedNativeArena` / `NativeArena::reset`
     with deterministic reset-on-wrap so `mmap` is called **ONCE** upfront and **0 times** per tx!). -/
 structure FixedArenaState where

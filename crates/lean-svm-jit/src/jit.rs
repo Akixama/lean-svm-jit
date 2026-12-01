@@ -269,8 +269,9 @@ fn emit_store_guest_regs(e: &mut Emitter) {
 
 fn emit_prologue(e: &mut Emitter) {
     e.emit_all(&[
-        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::Rbp),
+        X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+        X64Insn::PushReg(Reg::Rbx),
         X64Insn::PushReg(Reg::R12),
         X64Insn::PushReg(Reg::R13),
         X64Insn::PushReg(Reg::R14),
@@ -291,8 +292,8 @@ fn emit_epilogue_and_traps(e: &mut Emitter) {
         X64Insn::PopReg(Reg::R14),
         X64Insn::PopReg(Reg::R13),
         X64Insn::PopReg(Reg::R12),
-        X64Insn::PopReg(Reg::Rbp),
         X64Insn::PopReg(Reg::Rbx),
+        X64Insn::PopReg(Reg::Rbp),
         X64Insn::Ret,
     ]);
     for &(lbl, code) in &[
@@ -891,6 +892,8 @@ fn compile_insn(ver: Version, mode: JitMode, text_vaddr: u64, pc: usize, insn: S
                 X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SYSCALL_OFF),
                 X64Insn::MovImm64(Reg::Rax, next_pc as u64),
                 X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                X64Insn::MovRR64(Reg::Rbp, Reg::Rsp),
+                X64Insn::AddImm64(Reg::Rbp, 48),
                 X64Insn::MovRR64(Reg::Rdi, Reg::R15),
                 X64Insn::Load64(Reg::Rax, Reg::R15, CTX_TRAMPOLINE_OFF),
                 X64Insn::CallReg(Reg::Rax),

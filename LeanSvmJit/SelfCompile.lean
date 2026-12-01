@@ -220,8 +220,8 @@ private def jitEpilogueInsns : List X64.Insn :=
   , .popReg .r14
   , .popReg .r13
   , .popReg .r12
-  , .popReg .rbp
   , .popReg .rbx
+  , .popReg .rbp
   , .ret ]
 
 private def jitEpilogueLen : Int32 := Int32.ofInt (encodeInsns jitEpilogueInsns).length
@@ -230,10 +230,13 @@ private def jitEpilogueLen : Int32 := Int32.ofInt (encodeInsns jitEpilogueInsns)
     `storeMemImm32 .r12 0x60 code` (12B) + `jmpRel32 rel` (5B) = 17 bytes. -/
 private def jitTrapLen : Int32 := 17
 
-/-- Prologue emitted right after `jitEpilogueInsns` at offset `5 + jitEpilogueLen`. -/
+/-- Prologue emitted right after `jitEpilogueInsns` at offset `5 + jitEpilogueLen`.
+    Sets up a standard System V AMD64 frame pointer (`push rbp; mov rbp, rsp`) and never
+    clobbers `rbp` inside the JIT block. -/
 private def jitProloguePrefixInsns : List X64.Insn :=
-  [ .pushReg .rbx
-  , .pushReg .rbp
+  [ .pushReg .rbp
+  , .movRR64 .rbp .rsp
+  , .pushReg .rbx
   , .pushReg .r12
   , .pushReg .r13
   , .pushReg .r14

@@ -160,6 +160,12 @@ fn lean_rust_bit_exact_x64_conformance() {
     assert_eq!(hex_encode(&rust_eager.bytes), lean_eager_hex, "Eager x86-64 bytes diverged!");
     assert_eq!(hex_encode(&rust_otf.bytes), lean_otf_hex, "On-the-Fly x86-64 bytes diverged!");
 
+    // Verify canonical System V AMD64 frame pointer prologue (`push rbp; mov rbp, rsp`) at entry!
+    let (i0, n0) = x64::decode_insn(&rust_eager.bytes).expect("decode entry insn 0");
+    let (i1, _n1) = x64::decode_insn(&rust_eager.bytes[n0..]).expect("decode entry insn 1");
+    assert_eq!(i0, Insn::PushReg(Reg::Rbp), "JIT entry must start with push rbp");
+    assert_eq!(i1, Insn::MovRR64(Reg::Rbp, Reg::Rsp), "JIT entry must follow with mov rbp, rsp");
+
     // Validate every single emitted x86-64 byte via BOTH verified decoder AND `llvm-mc --disassemble --triple=x86_64`!
     let mut off = 0usize;
     while off < rust_eager.bytes.len() {

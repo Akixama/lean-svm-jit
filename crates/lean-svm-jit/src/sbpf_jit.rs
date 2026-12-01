@@ -7425,11 +7425,14 @@ impl LazySbpfArena {
                 e.lazy_cur_leader_idx = idx;
 
                 let mut blk_end = next_leader.unwrap_or(n).min(b_start.saturating_add(MAX_LAZY_BLOCK_INSNS * 2));
-                for p in (b_start + 1)..blk_end {
+                let disable_lddw = cfg.version.disable_lddw();
+                let mut p = b_start + if !disable_lddw && b_start < n && text[b_start * 8] == 0x18 { 2 } else { 1 };
+                while p < blk_end {
                     if (self.pc_offsets[p] as i32) > 0 {
                         blk_end = p;
                         break;
                     }
+                    p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
                 }
                 let (cur, step_idx, terminated) = emit_block_body(
                     cfg,
@@ -7859,10 +7862,13 @@ impl SbpfCompiledProgram {
                 continue;
             }
             let start_pc = pc;
+            let disable_lddw = cfg.version.disable_lddw();
+            let first_next = start_pc + if !disable_lddw && text[start_pc * 8] == 0x18 { 2 } else { 1 };
             let loop_cap = num_slots.min(start_pc.saturating_add(65));
             let mut loop_limit1 = loop_cap;
             let mut loop_limit2 = loop_cap;
-            for p in (start_pc + 1)..loop_cap {
+            let mut p = first_next;
+            while p < loop_cap {
                 if get_bit(&leaders, p) {
                     if loop_limit1 == loop_cap {
                         loop_limit1 = p;
@@ -7871,6 +7877,7 @@ impl SbpfCompiledProgram {
                         break;
                     }
                 }
+                p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
             }
             if let Some(plan) =
                 analyze_memory_loop(cfg, text, num_slots, start_pc, loop_limit1, loop_limit2, true)
@@ -7906,11 +7913,13 @@ impl SbpfCompiledProgram {
             }
             let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, start_pc);
             let mut blk_end = num_slots;
-            for p in (start_pc + 1)..num_slots {
+            let mut p = first_next;
+            while p < num_slots {
                 if get_bit(&leaders, p) {
                     blk_end = p;
                     break;
                 }
+                p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
             }
             let ft = if blk_end < num_slots && get_bit(&leaders, blk_end) {
                 while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < blk_end {

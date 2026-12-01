@@ -1553,3 +1553,399 @@ fn adversarial_superblock_cross_block_rce_pure_leaf_and_dealloc() {
         assert_eq!(ctx_dooc.next_pc, 13);
     }
 }
+
+/// Round 3 adversarial regression suite covering:
+/// 1. `LDDW` (`0x18`) + `mul64` (`0x2f`) inside 1-base RCE windows (hot, cold OOB, cold RO).
+/// 2. Borsh slice-cursor single-bypass inside 1-base RCE (hot, bypassed-load OOB fault, alias invalidation).
+/// 3. Generalized Chow '88 shrink-wrapping (`R6Only` + `NoR69`): hot calls, nested `NoR69 -> R6Only`,
+///    cold panic `LBL_MATERIALIZE_R6ONLY`, nested mid-callee OOC + resume (`sync_live_frames_after_exec`),
+///    `CALL_REG` (`0x8d`) directly into `NoR69` & `R6Only`, and `CallDepthExceeded`.
+/// 4. `e.zf_reg` redundant `test` elimination across ALU64 + `mov imm`/`lddw`/`stxdw`, specifically
+///    verifying `mov rX, 0` and `lddw rX, 0` (`xor r32, r32` EFLAGS clobber) safety!
+#[test]
+fn adversarial_round3_rce_shrinkwrap_zf_and_loop_rce() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 8,
+        text_vaddr: 0x1_0000_0120,
+    };
+    let mut stack = vec![0u8; 64 * 4096];
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0030_0000;
+
+    // 1. LDDW + mul64 inside RCE window (hot, cold OOB, cold RO).
+    {
+        // pc 0: ldxdw r2, [r1+0]
+        // pc 1..2: lddw r3, 0x0000_0002_0000_0003
+        // pc 3: mul64 r2, r3
+        // pc 4: ldxdw r4, [r1+8]
+        // pc 5: add64 r2, r4
+        // pc 6: stxdw [r1+16], r2
+        // pc 7: mov r0, r2
+        // pc 8: exit
+        let t_rce = pack(&[
+            enc(0x79, 2, 1, 0, 0),
+            enc(0x18, 3, 0, 0, 3),
+            enc(0x00, 0, 0, 0, 2),
+            enc(0x2f, 2, 3, 0, 0),
+            enc(0x79, 4, 1, 8, 0),
+            enc(0x0f, 2, 4, 0, 0),
+            enc(0x7b, 1, 2, 16, 0),
+            enc(0xbf, 0, 2, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_rce, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round3_lddw_mul_rce", prog.machine_code_bytes());
+
+        let mut buf = vec![0u8; 32];
+        buf[0..8].copy_from_slice(&5u64.to_le_bytes());
+        buf[8..16].copy_from_slice(&100u64.to_le_bytes());
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+
+        // 1a. Hot RCE path: 8 sBPF insns (pc 1..2 is 1 LDDW insn!), exact CU = 8!
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_rce, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        let expected = 5u64.wrapping_mul(0x0000_0002_0000_0003).wrapping_add(100);
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], expected);
+        assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), expected);
+        assert_eq!(1000 - ctx.cu_remaining, 8);
+
+        // 1b. Cold OOB fallback (16-byte buffer: reads [r1+0],[r1+8] OK, faults on [r1+16] at pc=6, CU=6!)
+        let mut short = vec![0u8; 16];
+        short[0..8].copy_from_slice(&5u64.to_le_bytes());
+        short[8..16].copy_from_slice(&100u64.to_le_bytes());
+        let mut ctx_oob = make_ctx(1000, regs, &mut stack, A1, &mut short, A2, &mut b2);
+        let rc_oob = unsafe {
+            prog.run_with_text(&mut ctx_oob, 0, &t_rce, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_oob.next_pc, 6);
+        assert_eq!(1000 - ctx_oob.cu_remaining, 6);
+
+        // 1c. Cold RO fallback (24-byte read-only buffer: faults on [r1+16] store at pc=6, CU=6!)
+        let mut ro_buf = vec![0u8; 24];
+        ro_buf[0..8].copy_from_slice(&5u64.to_le_bytes());
+        ro_buf[8..16].copy_from_slice(&100u64.to_le_bytes());
+        let mut ctx_ro = make_ctx(1000, regs, &mut stack, A1, &mut ro_buf, A2, &mut b2);
+        ctx_ro.tlb[tlb_bucket(A1)].write_len = 0;
+        let rc_ro = unsafe {
+            prog.run_with_text(&mut ctx_ro, 0, &t_rce, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ro, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_ro.next_pc, 6);
+        assert_eq!(1000 - ctx_ro.cu_remaining, 6);
+    }
+
+    // 2. Borsh slice-cursor single-bypass inside 1-base RCE (hot + bypassed OOB + alias invalidation).
+    {
+        // pc 0: ldxdw r2, [r1+0]   (cursor pointer -> A2)
+        // pc 1: mov r5, r1         (r5 aliases r1+0!)
+        // pc 2: add r5, 8          (r5 aliases r1+8!)
+        // pc 3: ldxdw r3, [r1+8]   (len)
+        // pc 4: ldxdw r5, [r2+0]   (bypassed load overwrites r5 -> MUST invalidate alias r5!)
+        // pc 5: ldxdw r4, [r5+0]   (must NOT treat r5 as r1+8; dereferences loaded ptr if A2!)
+        // Wait: keep pc 5 as `stxdw [r1+16], r5` so pc 4 is the single bypass and pc 5 resumes RCE on r1,
+        // then pc 6 uses r5 as an ALU operand + verifies r5 == loaded value!
+        // pc 0: ldxdw r2, [r1+0]   (ptr)
+        // pc 1: mov r5, r1
+        // pc 2: add r5, 8          (r5 = r1+8 alias)
+        // pc 3: ldxdw r3, [r5+0]   (reads [r1+8] via RCE alias!)
+        // pc 4: ldxdw r5, [r2+0]   (Borsh cursor bypass -> clobbers r5!)
+        // pc 5: stxdw [r1+16], r5  (resumes RCE on r1!)
+        // pc 6: add r3, r5
+        // pc 7: mov r0, r3
+        // pc 8: exit
+        let t_byp = pack(&[
+            enc(0x79, 2, 1, 0, 0),
+            enc(0xbf, 5, 1, 0, 0),
+            enc(0x07, 5, 0, 0, 8),
+            enc(0x79, 3, 5, 0, 0),
+            enc(0x79, 5, 2, 0, 0),
+            enc(0x7b, 1, 5, 16, 0),
+            enc(0x0f, 3, 5, 0, 0),
+            enc(0xbf, 0, 3, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_byp, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round3_borsh_bypass_rce", prog.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 32];
+        b1[0..8].copy_from_slice(&A2.to_le_bytes());
+        b1[8..16].copy_from_slice(&1000u64.to_le_bytes());
+        let mut b2 = vec![0u8; 16];
+        b2[0..8].copy_from_slice(&0x55AAu64.to_le_bytes());
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+
+        // 2a. Hot bypass path: exact r0 = 1000 + 0x55AA, [A1+16] = 0x55AA, CU = 9!
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_byp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 1000 + 0x55AA);
+        assert_eq!(u64::from_le_bytes(b1[16..24].try_into().unwrap()), 0x55AA);
+        assert_eq!(1000 - ctx.cu_remaining, 9);
+
+        // 2b. Bypassed load OOB fault (`[A1+0] = 0x5_0000_0000` unmapped): faults at pc=4, exact CU=5!
+        b1[0..8].copy_from_slice(&0x5_0000_0000u64.to_le_bytes());
+        let mut ctx_oob = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_oob = unsafe {
+            prog.run_with_text(&mut ctx_oob, 0, &t_byp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_oob.next_pc, 4);
+        assert_eq!(1000 - ctx_oob.cu_remaining, 5);
+    }
+
+    // 3. Generalized shrink-wrapping (`R6Only` + `NoR69`): hot, nested, cold panic, OOC+resume, CALL_REG, depth!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        // pc 0..6: caller (sets r6..r9 sentinels, calls nor69_fn at pc=8, adds r6+r7+r8+r9, exit)
+        //   0: mov r6, 0x1111
+        //   1: mov r7, 0x2222
+        //   2: mov r8, 0x3333
+        //   3: mov r9, 0x4444
+        //   4: call nor69_fn (0x1001 -> pc 8)
+        //   5: add r0, r6
+        //   6: add r0, r7
+        //   7: exit
+        // pc 8..13: nor69_fn (`NoR69`: uses r10 stack + calls r6only_fn at pc=14, never writes r6..r9!)
+        //   8: stw [r10-4], 42
+        //   9: ldxw r2, [r10-4]
+        //  10: add r1, r2
+        //  11: call r6only_fn (0x1002 -> pc 14)
+        //  12: add r0, 100
+        //  13: exit
+        // pc 14..19: r6only_fn (`R6Only`: writes r6, no r7..r9, no r10, cold abort on r1 == 0!)
+        //  14: jeq r1, 0, +5 (-> pc 20: cold abort!)
+        //  15: mov r6, r1
+        //  16: add r6, 7
+        //  17: mov r0, r6
+        //  18: add r0, 1
+        //  19: exit
+        // pc 20: cold abort
+        //  20: call abort
+        // pc 21..25: indirect CALL_REG harness (entry_pc=21; calls reg r2 via callx!)
+        //  21: mov r6, 0x5555
+        //  22: mov r7, 0x6666
+        //  23: callx r2
+        //  24: add r0, r6
+        //  25: exit
+        let t_sw = pack(&[
+            enc(0xb7, 6, 0, 0, 0x1111),          // 0
+            enc(0xb7, 7, 0, 0, 0x2222),          // 1
+            enc(0xb7, 8, 0, 0, 0x3333),          // 2
+            enc(0xb7, 9, 0, 0, 0x4444),          // 3
+            enc(0x85, 0, 0, 0, 0x1001),          // 4: call nor69_fn (pc 8)
+            enc(0x0f, 0, 6, 0, 0),               // 5
+            enc(0x0f, 0, 7, 0, 0),               // 6
+            enc(0x95, 0, 0, 0, 0),               // 7: exit
+            enc(0x62, 10, 0, -4, 42),            // 8: stw [r10-4], 42
+            enc(0x61, 2, 10, -4, 0),             // 9: ldxw r2, [r10-4]
+            enc(0x0f, 1, 2, 0, 0),               // 10: add r1, r2
+            enc(0x85, 0, 0, 0, 0x1002),          // 11: call r6only_fn (pc 14)
+            enc(0x07, 0, 0, 0, 100),             // 12: add r0, 100
+            enc(0x95, 0, 0, 0, 0),               // 13: exit
+            enc(0x15, 1, 0, 5, 0),               // 14: jeq r1, 0, -> 20 (cold abort)
+            enc(0xbf, 6, 1, 0, 0),               // 15: mov r6, r1
+            enc(0x07, 6, 0, 0, 7),               // 16: add r6, 7
+            enc(0xbf, 0, 6, 0, 0),               // 17: mov r0, r6
+            enc(0x07, 0, 0, 0, 1),               // 18: add r0, 1
+            enc(0x95, 0, 0, 0, 0),               // 19: exit
+            enc(0x85, 0, 0, 0, abort_h as i32),  // 20: call abort
+            enc(0xb7, 6, 0, 0, 0x5555),          // 21: callx test entry
+            enc(0xb7, 7, 0, 0, 0x6666),          // 22
+            enc(0x8d, 0, 0, 0, 2),               // 23: callx r2 (V0 encodes reg in imm)
+            enc(0x0f, 0, 6, 0, 0),               // 24
+            enc(0x95, 0, 0, 0, 0),               // 25: exit
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let lookup_int = |h: u32| match h {
+            0x1001 => Some(8usize),
+            0x1002 => Some(14usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_sw, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("round3_shrinkwrap_r6only_nor69", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+
+        // 3a. Hot nested `NoR69 -> R6Only` path: r1=10 -> r1+42=52 -> 52+7+1=60 -> +100=160 -> +0x1111+0x2222!
+        // Exact CU = 5 (pc 0..4) + 4 (pc 8..11) + 6 (pc 14..19) + 2 (pc 12..13) + 3 (pc 5..7) = 20!
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx.regs[10];
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 160 + 0x1111 + 0x2222);
+        assert_eq!(ctx.regs[6], 0x1111);
+        assert_eq!(ctx.regs[7], 0x2222);
+        assert_eq!(ctx.regs[8], 0x3333);
+        assert_eq!(ctx.regs[9], 0x4444);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(1000 - ctx.cu_remaining, 20);
+
+        // 3b. Cold panic side-exit from `R6Only` (`r1 = -42i64 as u64`, so `r1 + 42 == 0` at pc 14!):
+        // Exercises `LBL_MATERIALIZE_R6ONLY` (depth=2, r10 = init_r10 + 8192, frames[0..2] valid)!
+        regs[1] = (-42i64) as u64;
+        let mut ctx_p = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_p = unsafe {
+            prog.run_with_text(&mut ctx_p, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_p, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_p.call_depth, 2);
+        assert_eq!(ctx_p.next_pc, 20);
+        assert_eq!(ctx_p.regs[10], init_r10 + 2 * 4096);
+        assert_eq!(ctx_p.frames[0].saved_r6, 0x1111);
+        assert_eq!(ctx_p.frames[1].saved_r6, 0x1111);
+
+        // 3c. Nested mid-`R6Only` OOC after `r6` was overwritten (cu=12: runs pc 0..4 [5], 8..11 [4],
+        // 14,15,16 [3] -> OOC at pc=17 with `r6 == 59` != `0x1111`!). Top-down `sync_live_frames_after_exec`
+        // MUST recover `frames[1].saved_r6 == 0x1111` AND propagate `0x1111` down to `frames[0].saved_r6`!
+        regs[1] = 10;
+        let mut ctx_ooc = make_ctx(12, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_ooc = unsafe {
+            prog.run_with_text(&mut ctx_ooc, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ooc.cu_remaining, 0);
+        assert_eq!(ctx_ooc.call_depth, 2);
+        assert_eq!(ctx_ooc.next_pc, 17);
+        assert_eq!(ctx_ooc.regs[6], 59);
+        assert_eq!(ctx_ooc.regs[10], init_r10 + 2 * 4096);
+        assert_eq!(ctx_ooc.frames[0].saved_r6, 0x1111);
+        assert_eq!(ctx_ooc.frames[1].saved_r6, 0x1111);
+        // Resume to completion via `LBL_DEOPT_RETURN` and verify bit-exact result!
+        let resume_pc = ctx_ooc.next_pc as usize;
+        ctx_ooc.cu_remaining = 1000;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_ooc, resume_pc, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_ooc.regs[0], 160 + 0x1111 + 0x2222);
+        assert_eq!(ctx_ooc.regs[6], 0x1111);
+        assert_eq!(ctx_ooc.regs[10], init_r10);
+        assert_eq!(ctx_ooc.call_depth, 0);
+
+        // 3d. `CALL_REG` directly into `NoR69` (pc=8 -> stays in Eager JIT, 0 deopts!) AND into `R6Only` (pc=14 -> adhoc fallback!):
+        let prog_cx = SbpfCompiledProgram::compile(cfg, &t_sw, 21, &is_sys, &lookup_int).unwrap();
+        for &(target_slot, expected_r0, expected_cu) in &[
+            (8usize, 160u64 + 0x5555, 17i64), // pc 21..23 [3] + nor69 [4] + r6only [6] + nor69_tail [2] + pc 24..25 [2] = 17
+            (14usize, 18u64 + 0x5555, 11i64), // pc 21..23 [3] + r6only [6] + pc 24..25 [2] = 11
+        ] {
+            let mut r_cx = [0u64; 11];
+            r_cx[1] = 10;
+            r_cx[2] = cfg.text_vaddr + (target_slot as u64) * 8;
+            let mut ctx_cx = make_ctx(1000, r_cx, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc_cx = unsafe {
+                prog_cx
+                    .run_with_text(&mut ctx_cx, 21, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_cx, SbpfExitCode::Ok);
+            assert_eq!(ctx_cx.regs[0], expected_r0);
+            assert_eq!(ctx_cx.regs[6], 0x5555);
+            assert_eq!(ctx_cx.regs[7], 0x6666);
+            assert_eq!(ctx_cx.regs[10], init_r10);
+            assert_eq!(ctx_cx.call_depth, 0);
+            assert_eq!(1000 - ctx_cx.cu_remaining, expected_cu);
+        }
+
+        // 3e. `CallDepthExceeded` from `NoR69 -> R6Only` with `max_call_depth = 2`:
+        let mut cfg_d2 = cfg;
+        cfg_d2.max_call_depth = 2;
+        let prog_d2 = SbpfCompiledProgram::compile(cfg_d2, &t_sw, 0, &is_sys, &lookup_int).unwrap();
+        regs[1] = 10;
+        let mut ctx_d2 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_d2 = unsafe {
+            prog_d2
+                .run_with_text(&mut ctx_d2, 0, &t_sw, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_d2, SbpfExitCode::CallDepthExceeded);
+        assert_eq!(ctx_d2.call_depth, 2);
+        assert_eq!(ctx_d2.next_pc, 11);
+        assert_eq!(ctx_d2.frames[0].saved_r6, 0x1111);
+    }
+
+    // 4. `e.zf_reg` redundant `test` elimination + `mov rX, 0` / `lddw rX, 0` `xor`-clobber safety!
+    {
+        // pc 0: and r1, 0xFF        (sets zf_reg = r1)
+        // pc 1: mov r2, 0           (emits `xor r2d, r2d` -> MUST invalidate zf_reg!)
+        // pc 2: jeq r1, 0, +10      (-> pc 13: fail=100; MUST NOT take if r1 != 0!)
+        // pc 3: and r1, 0x0F        (sets zf_reg = r1)
+        // pc 4..5: lddw r3, 0       (emits `xor r3d, r3d` -> MUST invalidate zf_reg!)
+        // pc 6: jeq r1, 0, +6       (-> pc 13: fail=100; MUST NOT take if r1 != 0!)
+        // pc 7: add r1, -1          (sets zf_reg = r1)
+        // pc 8: mov r4, 7           (non-zero mov preserves zf_reg = r1!)
+        // pc 9: stxdw [r10-8], r4   (stack store preserves zf_reg = r1!)
+        // pc 10: jne r1, 0, +4      (-> pc 15: r0 = 200; elides `test r1, r1`!)
+        // pc 11: mov r0, 100
+        // pc 12: exit
+        // pc 13: mov r0, 999
+        // pc 14: exit
+        // pc 15: mov r0, 200
+        // pc 16: exit
+        let t_zf = pack(&[
+            enc(0x57, 1, 0, 0, 0xFF),
+            enc(0xb7, 2, 0, 0, 0),
+            enc(0x15, 1, 0, 10, 0),
+            enc(0x57, 1, 0, 0, 0x0F),
+            enc(0x18, 3, 0, 0, 0),
+            enc(0x00, 0, 0, 0, 0),
+            enc(0x15, 1, 0, 6, 0),
+            enc(0x07, 1, 0, 0, -1),
+            enc(0xb7, 4, 0, 0, 7),
+            enc(0x7b, 10, 4, -8, 0),
+            enc(0x55, 1, 0, 4, 0),
+            enc(0xb7, 0, 0, 0, 100),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xb7, 0, 0, 0, 999),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xb7, 0, 0, 0, 200),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_zf, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round3_zf_reg_xor_clobber_safety", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        for &(r1_in, expected_r0) in &[
+            (0x00u64, 999u64), // pc 2 taken
+            (0x10u64, 999u64), // pc 2 not taken, pc 6 taken (`0x10 & 0x0F == 0`)
+            (0x11u64, 100u64), // pc 2,6 not taken, `1 - 1 == 0` -> pc 10 not taken -> 100
+            (0x12u64, 200u64), // pc 2,6 not taken, `2 - 1 == 1` -> pc 10 taken -> 200
+        ] {
+            let mut regs = [0u64; 11];
+            regs[1] = r1_in;
+            let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &t_zf, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok);
+            assert_eq!(ctx.regs[0], expected_r0, "zf_reg mismatch for r1_in=0x{r1_in:x}");
+        }
+    }
+}

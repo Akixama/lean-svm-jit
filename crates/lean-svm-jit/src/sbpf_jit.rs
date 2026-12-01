@@ -321,14 +321,43 @@ const LBL_EXACT_OOC_COLD8: u32 = 28;
 const LBL_EXACT_OOC_COLD32: u32 = 29;
 const LBL_PUSH_LEAF_HELPER: u32 = 30;
 const LBL_MATERIALIZE_LEAF: u32 = 31;
-const NUM_GLOBAL_LBLS: usize = 32;
+const LBL_PUSH_R6ONLY_HELPER: u32 = 32;
+const LBL_MATERIALIZE_R6ONLY: u32 = 33;
+const LBL_PUSH_NOR69_HELPER: u32 = 34;
+const LBL_MATERIALIZE_NOR69: u32 = 35;
+const NUM_GLOBAL_LBLS: usize = 36;
 
-/// Bit-63 tag stored in `JitCallFrame.return_pc` by `LBL_PUSH_LEAF_HELPER` so pure-leaf calls
-/// skip saving/restoring `r6..r10` on the hot path and materialize them ONLY on a rare mid-leaf
-/// trap/OOC/deopt exit to Rust!
+/// High-bit tags stored in `JitCallFrame.return_pc` by shrink-wrapped push helpers (`Chow '88`)
+/// so specialized callees skip unnecessary `r6..r10` spills/reloads on the hot path and materialize
+/// canonical `JitCallFrame`s ONLY on a rare mid-callee trap/OOC/panic exit!
 const LEAF_FRAME_TAG: u64 = 1u64 << 63;
+const NOR69_FRAME_TAG: u64 = 1u64 << 62;
+const R6ONLY_FRAME_TAG: u64 = 1u64 << 61;
+const ANY_FRAME_TAG_MASK: u64 = LEAF_FRAME_TAG | NOR69_FRAME_TAG | R6ONLY_FRAME_TAG;
 
-const LBL_BLOCK_BASE: u32 = 32;
+/// Per-callee shrink-wrapping specialization kind (2-bit packed per slot).
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalleeFrameKind {
+    Full = 0,
+    PureLeaf = 1,
+    R6Only = 2,
+    NoR69 = 3,
+}
+
+impl CalleeFrameKind {
+    #[inline(always)]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PureLeaf,
+            2 => Self::R6Only,
+            3 => Self::NoR69,
+            _ => Self::Full,
+        }
+    }
+}
+
+const LBL_BLOCK_BASE: u32 = 36;
 const LBL_LOCAL_BASE: u32 = 0x4000_0000;
 
 const OFF_UNSET: u32 = u32::MAX;
@@ -459,6 +488,10 @@ const fn build_mem_rax_preserve_lut(move_mem: bool) -> [u8; 256] {
         i += 1;
     }
     if !move_mem {
+        t[0x24] = 1; // mul32 imm (2/3-op imul, preserves Rax/Rdx)
+        t[0x27] = 1; // mul64 imm (2/3-op imul, preserves Rax/Rdx)
+        t[0x2c] = 1; // mul32 reg (2-op imul, preserves Rax/Rdx)
+        t[0x2f] = 1; // mul64 reg (2-op imul, preserves Rax/Rdx)
         t[0x87] = 1; // neg64 in V0..V1 (ST_IMM B4 in V2)
     }
     let mem_v0: [usize; 12] = [0x71, 0x69, 0x61, 0x79, 0x73, 0x6b, 0x63, 0x7b, 0x72, 0x6a, 0x62, 0x7a];
@@ -574,6 +607,9 @@ struct EagerScratch {
     fixups_hot_to_cold: Vec<(u32, u32)>,
     fixups_cold: Vec<(u32, u32)>,
     fixups_cold_to_hot: Vec<(u32, u32)>,
+    all_blocks: Vec<(usize, usize, u32)>,
+    hot_blocks: Vec<(usize, usize, u32)>,
+    cold_blocks_list: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -585,6 +621,9 @@ thread_local! {
             fixups_hot_to_cold: Vec::new(),
             fixups_cold: Vec::new(),
             fixups_cold_to_hot: Vec::new(),
+            all_blocks: Vec::new(),
+            hot_blocks: Vec::new(),
+            cold_blocks_list: Vec::new(),
         })
     };
 }
@@ -783,6 +822,10 @@ struct FastEmitter {
     /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
     /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
     rcx_is_host_r10: bool,
+    /// Per-block EFLAGS `ZF` cache: `Some((reg < 10, is_64))` when the hardware `ZF` flag
+    /// currently reflects `(reg == 0)` at 64-bit (`true`) or 32-bit (`false`) width, eliminating
+    /// redundant `test r, r` before `jeq`/`jne r, 0`!
+    zf_reg: Option<(u8, bool)>,
     /// Hwu Superblock coalescing state (`superblock_total_k > 0` when emitting a merged multi-block
     /// superblock `B0..Bm` sharing ONE CU header with cold side-exit CU refund stubs).
     superblock_total_k: u32,
@@ -794,14 +837,15 @@ struct FastEmitter {
     /// Read-only bitset pointers valid during Eager compilation (null otherwise).
     cold_bits_ptr: *const u64,
     cold_bits_words: usize,
-    pure_leaf_entries_ptr: *const u64,
-    pure_leaf_body_ptr: *const u64,
+    callee_entry_kind_ptr: *const u64,
+    callee_body_kind_ptr: *const u64,
+    callee_kind_words: usize,
     noop_exit_entries_ptr: *const u64,
-    leaf_bits_words: usize,
-    /// `true` while emitting a verified pure-leaf callee body (inline 4-insn `EXIT`!).
-    in_pure_leaf_body: bool,
-    /// Pure-leaf entry PCs to zero out in `pc_offsets` AFTER static fixups resolve (so adversarial
-    /// `CALL_REG` to a pure-leaf entry safely falls back to `Adhoc` with full `LBL_EXIT_HELPER`).
+    noop_bits_words: usize,
+    /// Active shrink-wrapped callee body kind while emitting a specialized callee.
+    callee_body_kind: CalleeFrameKind,
+    /// Specialized callee entry PCs to zero out in `pc_offsets` AFTER static fixups resolve (so
+    /// adversarial `CALL_REG` to a shrink-wrapped entry safely falls back to `Adhoc`!).
     leaf_clear_pcs: Vec<usize>,
     num_slots: usize,
 }
@@ -887,17 +931,19 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            zf_reg: None,
             superblock_total_k: 0,
             superblock_end_pc: 0,
             superblock_cur_step: 0,
             pending_side_exits: Vec::with_capacity(64),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
-            pure_leaf_entries_ptr: std::ptr::null(),
-            pure_leaf_body_ptr: std::ptr::null(),
+            callee_entry_kind_ptr: std::ptr::null(),
+            callee_body_kind_ptr: std::ptr::null(),
+            callee_kind_words: 0,
             noop_exit_entries_ptr: std::ptr::null(),
-            leaf_bits_words: 0,
-            in_pure_leaf_body: false,
+            noop_bits_words: 0,
+            callee_body_kind: CalleeFrameKind::Full,
             leaf_clear_pcs: Vec::new(),
             num_slots,
         }
@@ -949,17 +995,19 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            zf_reg: None,
             superblock_total_k: 0,
             superblock_end_pc: 0,
             superblock_cur_step: 0,
             pending_side_exits: Vec::new(),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
-            pure_leaf_entries_ptr: std::ptr::null(),
-            pure_leaf_body_ptr: std::ptr::null(),
+            callee_entry_kind_ptr: std::ptr::null(),
+            callee_body_kind_ptr: std::ptr::null(),
+            callee_kind_words: 0,
             noop_exit_entries_ptr: std::ptr::null(),
-            leaf_bits_words: 0,
-            in_pure_leaf_body: false,
+            noop_bits_words: 0,
+            callee_body_kind: CalleeFrameKind::Full,
             leaf_clear_pcs: Vec::new(),
             num_slots,
         }
@@ -1012,17 +1060,19 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            zf_reg: None,
             superblock_total_k: 0,
             superblock_end_pc: 0,
             superblock_cur_step: 0,
             pending_side_exits: Vec::new(),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
-            pure_leaf_entries_ptr: std::ptr::null(),
-            pure_leaf_body_ptr: std::ptr::null(),
+            callee_entry_kind_ptr: std::ptr::null(),
+            callee_body_kind_ptr: std::ptr::null(),
+            callee_kind_words: 0,
             noop_exit_entries_ptr: std::ptr::null(),
-            leaf_bits_words: 0,
-            in_pure_leaf_body: false,
+            noop_bits_words: 0,
+            callee_body_kind: CalleeFrameKind::Full,
             leaf_clear_pcs: Vec::new(),
             num_slots: 0,
         }
@@ -1086,17 +1136,19 @@ impl FastEmitter {
         self.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
         self.const_reg_val = [None; 10];
         self.rcx_is_host_r10 = false;
+        self.zf_reg = None;
         self.superblock_total_k = 0;
         self.superblock_end_pc = 0;
         self.superblock_cur_step = 0;
         self.pending_side_exits.clear();
         self.cold_bits_ptr = std::ptr::null();
         self.cold_bits_words = 0;
-        self.pure_leaf_entries_ptr = std::ptr::null();
-        self.pure_leaf_body_ptr = std::ptr::null();
+        self.callee_entry_kind_ptr = std::ptr::null();
+        self.callee_body_kind_ptr = std::ptr::null();
+        self.callee_kind_words = 0;
         self.noop_exit_entries_ptr = std::ptr::null();
-        self.leaf_bits_words = 0;
-        self.in_pure_leaf_body = false;
+        self.noop_bits_words = 0;
+        self.callee_body_kind = CalleeFrameKind::Full;
         self.leaf_clear_pcs.clear();
         self.num_slots = num_slots;
     }
@@ -1114,27 +1166,29 @@ impl FastEmitter {
     }
 
     #[inline(always)]
-    fn is_pure_leaf_entry(&self, pc: usize) -> bool {
-        if self.pure_leaf_entries_ptr.is_null() {
-            return false;
+    fn callee_entry_kind(&self, pc: usize) -> CalleeFrameKind {
+        if self.callee_entry_kind_ptr.is_null() {
+            return CalleeFrameKind::Full;
         }
-        let w = pc >> 6;
-        if w >= self.leaf_bits_words {
-            return false;
+        let w = pc >> 5;
+        if w >= self.callee_kind_words {
+            return CalleeFrameKind::Full;
         }
-        unsafe { ((*self.pure_leaf_entries_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+        let v = unsafe { ((*self.callee_entry_kind_ptr.add(w) >> ((pc & 31) * 2)) & 3) as u8 };
+        CalleeFrameKind::from_u8(v)
     }
 
     #[inline(always)]
-    fn is_pure_leaf_body(&self, pc: usize) -> bool {
-        if self.pure_leaf_body_ptr.is_null() {
-            return false;
+    fn callee_body_kind_at(&self, pc: usize) -> CalleeFrameKind {
+        if self.callee_body_kind_ptr.is_null() {
+            return CalleeFrameKind::Full;
         }
-        let w = pc >> 6;
-        if w >= self.leaf_bits_words {
-            return false;
+        let w = pc >> 5;
+        if w >= self.callee_kind_words {
+            return CalleeFrameKind::Full;
         }
-        unsafe { ((*self.pure_leaf_body_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+        let v = unsafe { ((*self.callee_body_kind_ptr.add(w) >> ((pc & 31) * 2)) & 3) as u8 };
+        CalleeFrameKind::from_u8(v)
     }
 
     #[inline(always)]
@@ -1143,7 +1197,7 @@ impl FastEmitter {
             return false;
         }
         let w = pc >> 6;
-        if w >= self.leaf_bits_words {
+        if w >= self.noop_bits_words {
             return false;
         }
         unsafe { ((*self.noop_exit_entries_ptr.add(w) >> (pc & 63)) & 1) != 0 }
@@ -2223,6 +2277,30 @@ fn get_bit(bits: &[u64], idx: usize) -> bool {
     (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
 }
 
+#[inline(always)]
+fn next_set_bit(bits: &[u64], from: usize, limit: usize) -> usize {
+    if from >= limit {
+        return limit;
+    }
+    let mut wi = from >> 6;
+    let end_w = (limit + 63) >> 6;
+    if wi >= bits.len() {
+        return limit;
+    }
+    let mut w = bits[wi] & (!0u64 << (from & 63));
+    loop {
+        if w != 0 {
+            let idx = (wi << 6) | (w.trailing_zeros() as usize);
+            return idx.min(limit);
+        }
+        wi += 1;
+        if wi >= end_w || wi >= bits.len() {
+            return limit;
+        }
+        w = bits[wi];
+    }
+}
+
 /// Fast LUT-accelerated bitset scan over raw `.text` (`num_slots / 8` bytes, L2-resident even for 10 MiB).
 struct LeaderScan {
     leaders: Vec<u64>,
@@ -2425,10 +2503,11 @@ fn classify_eager_cold_blocks(
 
     // Pass 1: Seed blocks directly ending in `abort` or `sol_panic_`, and cache call edges ONCE
     // so fixed-point sweeps NEVER re-invoke `resolve_syscall`/`lookup_internal`!
-    let mut call_edges: Vec<(usize, usize)> = Vec::new();
-    let mut ja_edges: Vec<(usize, usize)> = Vec::new();
-    let mut ft_edges: Vec<(usize, usize)> = Vec::new();
-    let mut jcc_edges: Vec<(usize, usize, usize)> = Vec::new();
+    let edge_cap = (blocks.len() / 4).max(16);
+    let mut call_edges: Vec<(usize, usize)> = Vec::with_capacity(edge_cap);
+    let mut ja_edges: Vec<(usize, usize)> = Vec::with_capacity(edge_cap / 2);
+    let mut ft_edges: Vec<(usize, usize)> = Vec::with_capacity(edge_cap);
+    let mut jcc_edges: Vec<(usize, usize, usize)> = Vec::with_capacity(edge_cap);
     for &(s, e, _) in blocks {
         if e <= s {
             continue;
@@ -2507,19 +2586,42 @@ fn classify_eager_cold_blocks(
     (cold, ja_edges, jcc_edges)
 }
 
-struct PureLeafInfo {
-    entry_bits: Vec<u64>,
-    body_bits: Vec<u64>,
+struct CalleeFrameInfo {
+    /// 2-bit packed `CalleeFrameKind` per slot at function entry PCs.
+    entry_kind_bits: Vec<u64>,
+    /// 2-bit packed `CalleeFrameKind` per slot across specialized callee bodies.
+    body_kind_bits: Vec<u64>,
+    /// 1-bit per slot for 1-instruction `EXIT` (`dealloc`) no-op callees.
     noop_exit_bits: Vec<u64>,
-    entry_pcs: Vec<usize>,
+    /// All specialized non-noop entry PCs (cleared from `pc_offsets` after static fixups).
+    clear_pcs: Vec<usize>,
 }
 
-/// Detect statically verified pure-leaf internal callees (`!uses_r6..r9`, `!uses_r10`, no nested
-/// `CALL`/`CALL_REG`/`SYSCALL` on the hot body, `<= 56` slots, allowing cold-panic side-exits
-/// that materialize the full `JitCallFrame` out-of-line via `LBL_MATERIALIZE_LEAF`!) and
-/// 1-instruction `EXIT` (`dealloc`) no-op callees.
+#[inline(always)]
+fn set_kind2(bits: &mut [u64], pc: usize, kind: CalleeFrameKind) {
+    let w = pc >> 5;
+    let sh = (pc & 31) * 2;
+    bits[w] = (bits[w] & !(3u64 << sh)) | ((kind as u64) << sh);
+}
+
+#[inline(always)]
+fn get_kind2(bits: &[u64], pc: usize) -> CalleeFrameKind {
+    let w = pc >> 5;
+    if w >= bits.len() {
+        return CalleeFrameKind::Full;
+    }
+    CalleeFrameKind::from_u8(((bits[w] >> ((pc & 31) * 2)) & 3) as u8)
+}
+
+/// Detect statically verified shrink-wrapped internal callees (Chow '88):
+/// - `NoopExit`: 1-instruction `EXIT` (`dealloc`) -> 6-insn inline fast path at callsites.
+/// - `PureLeaf`: `!writes_r6..r9 && !uses_r10`, no calls/syscalls -> 10-insn push + 4-insn inline exit.
+/// - `R6Only`: `!writes_r7..r9 && !uses_r10`, no internal calls, only optional `memcpy/memmove/memset`
+///   syscalls -> 11-insn push (saves only `r6`) + 5-insn inline exit.
+/// - `NoR69`: `!writes_r6..r9` (may use `r10`, syscalls like `sol_memcmp_`, and internal calls like
+///   tail-call thunks!) -> 13-insn push (skips `r6..r9` spills) + 6-insn inline exit.
 #[allow(clippy::too_many_arguments)]
-fn detect_pure_leaf_funcs(
+fn detect_callee_frame_kinds(
     cfg: SbpfCompileConfig,
     text: &[u8],
     num_slots: usize,
@@ -2529,27 +2631,34 @@ fn detect_pure_leaf_funcs(
     cold_bits: &[u64],
     ja_edges: &[(usize, usize)],
     jcc_edges: &[(usize, usize, usize)],
-) -> PureLeafInfo {
-    let words = (num_slots + 63) / 64;
-    let mut entry_bits = vec![0u64; words];
-    let mut body_bits = vec![0u64; words];
-    let mut noop_exit_bits = vec![0u64; words];
-    let mut entry_pcs = Vec::new();
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    sym_cache: &mut [SymCacheEntry; 256],
+) -> CalleeFrameInfo {
+    let words1 = (num_slots + 63) / 64;
+    let words2 = (num_slots + 31) / 32;
+    let mut entry_kind_bits = vec![0u64; words2];
+    let mut body_kind_bits = vec![0u64; words2];
+    let mut noop_exit_bits = vec![0u64; words1];
+    let mut clear_pcs = Vec::new();
     if num_slots == 0 || cfg.max_call_depth <= 1 || cfg.max_call_depth > 64 {
-        return PureLeafInfo {
-            entry_bits,
-            body_bits,
+        return CalleeFrameInfo {
+            entry_kind_bits,
+            body_kind_bits,
             noop_exit_bits,
-            entry_pcs,
+            clear_pcs,
         };
     }
-
     let disable_lddw = cfg.version.disable_lddw();
     let enable_jmp32 = cfg.version.enable_jmp32();
     let move_mem = cfg.version.move_mem_classes();
+    let static_syscalls = cfg.version.static_syscalls();
+    let memcpy_h = crate::syscalls::SYSCALL_HASHES.sol_memcpy;
+    let memmove_h = crate::syscalls::SYSCALL_HASHES.sol_memmove;
+    let memset_h = crate::syscalls::SYSCALL_HASHES.sol_memset;
 
-    // Collect candidate pure-leaf intervals `(f_start, f_end, is_noop)` sorted by `f_start`.
-    let mut candidates: Vec<(usize, usize, bool)> = Vec::new();
+    // Collect candidate intervals `(f_start, f_end, is_noop, kind)` sorted by `f_start`.
+    let mut candidates: Vec<(usize, usize, bool, CalleeFrameKind)> = Vec::with_capacity(64);
     let mut prev_end = 0usize;
     for (wi, &word) in call_targets.iter().enumerate() {
         let mut w = word;
@@ -2560,27 +2669,31 @@ fn detect_pure_leaf_funcs(
             if f_start == 0
                 || f_start == entry_pc
                 || f_start < prev_end
+                || f_start >= num_slots
                 || get_bit(jmp_targets, f_start)
                 || get_bit(cold_bits, f_start)
+                || !matches!(text[(f_start - 1) * 8], 0x95 | 0x05)
             {
-                continue;
-            }
-            if f_start >= num_slots {
                 continue;
             }
             // Fast case: 1-instruction `EXIT` (`dealloc`)!
             if text[f_start * 8] == 0x95 {
-                candidates.push((f_start, f_start + 1, true));
+                candidates.push((f_start, f_start + 1, true, CalleeFrameKind::PureLeaf));
                 prev_end = f_start + 1;
                 continue;
             }
-            // General pure-leaf scan (`<= 56` slots, hot body self-contained + optional cold-panic exits).
+            // Scan candidate callee body (`<= 56` slots, hot body self-contained + optional cold-panic exits).
             let max_end = num_slots.min(f_start + 56);
             let mut cur = f_start;
             let mut max_tgt = f_start;
             let mut ok = true;
             let mut has_exit = false;
             let mut f_end = 0usize;
+            let mut writes_r6 = false;
+            let mut uses_r10 = false;
+            let mut has_int_call = false;
+            let mut has_mem_syscall = false;
+            let mut has_other_syscall = false;
             while cur < max_end {
                 if cur > f_start && (get_bit(call_targets, cur) || get_bit(cold_bits, cur)) {
                     ok = false;
@@ -2592,16 +2705,71 @@ fn detect_pure_leaf_funcs(
                 let dst = regs & 0x0F;
                 let src = regs >> 4;
                 if opc == 0x18 {
-                    if disable_lddw || cur + 1 >= max_end || dst >= 6 {
+                    if disable_lddw || cur + 1 >= max_end || dst >= 7 {
                         ok = false;
                         break;
+                    }
+                    if dst == 6 {
+                        writes_r6 = true;
+                        if uses_r10 || has_int_call || has_other_syscall {
+                            ok = false;
+                            break;
+                        }
                     }
                     cur += 2;
                     continue;
                 }
-                if opc == 0x85 || opc == 0x8d || opc == 0x9d {
+                if opc == 0x8d || opc == 0x9d {
                     ok = false;
                     break;
+                }
+                if opc == 0x85 {
+                    let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+                    let (is_sys, sys_h, int_t) = if static_syscalls {
+                        if src == 0 {
+                            (true, imm_u, None)
+                        } else if src == 1 {
+                            let tgt = (cur as i64).saturating_add(1).saturating_add((imm_u as i32) as i64);
+                            if tgt >= 0 && (tgt as usize) < num_slots {
+                                (false, 0, Some(tgt as usize))
+                            } else {
+                                (false, 0, None)
+                            }
+                        } else {
+                            (false, 0, None)
+                        }
+                    } else {
+                        let (tag, val) = resolve_call_cached(sym_cache, imm_u, resolve_syscall, lookup_internal);
+                        if tag == SYM_CACHE_TAG_SYSCALL {
+                            (true, imm_u, None)
+                        } else if tag == SYM_CACHE_TAG_INTERNAL && (val as usize) < num_slots {
+                            (false, 0, Some(val as usize))
+                        } else {
+                            (false, 0, None)
+                        }
+                    };
+                    if is_sys {
+                        if sys_h == memcpy_h || sys_h == memmove_h || sys_h == memset_h {
+                            has_mem_syscall = true;
+                        } else {
+                            has_other_syscall = true;
+                        }
+                    } else if let Some(t) = int_t {
+                        if get_bit(cold_bits, t) {
+                            ok = false;
+                            break;
+                        }
+                        has_int_call = true;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    if writes_r6 && (has_int_call || has_other_syscall) {
+                        ok = false;
+                        break;
+                    }
+                    cur += 1;
+                    continue;
                 }
                 if opc == 0x95 {
                     has_exit = true;
@@ -2632,9 +2800,12 @@ fn detect_pure_leaf_funcs(
                 let cls = opc & 0x07;
                 if cls == 0x05 || (cls == 0x06 && enable_jmp32) {
                     let is_reg = (opc & 0x08) != 0;
-                    if dst >= 6 || (is_reg && src >= 6) {
-                        ok = false;
-                        break;
+                    if dst == 10 || (is_reg && src == 10) {
+                        uses_r10 = true;
+                        if writes_r6 {
+                            ok = false;
+                            break;
+                        }
                     }
                     let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
                     let t = (cur as isize) + 1 + (o16 as isize);
@@ -2644,7 +2815,7 @@ fn detect_pure_leaf_funcs(
                     }
                     let tu = t as usize;
                     if get_bit(cold_bits, tu) {
-                        // Cold panic side-exit: will materialize full frame via `LBL_MATERIALIZE_LEAF`!
+                        // Cold panic side-exit: will materialize full frame out-of-line!
                         cur += 1;
                         continue;
                     }
@@ -2658,11 +2829,12 @@ fn detect_pure_leaf_funcs(
                     cur += 1;
                     continue;
                 }
-                // ALU / MEM / END: reject any instruction touching `r6..r10`!
-                if dst >= 6 {
-                    ok = false;
-                    break;
-                }
+                // ALU / MEM / END: distinguish stores (read `dst`) from loads/ALU (write `dst`).
+                let is_store = if !move_mem {
+                    cls == 0x02 || cls == 0x03
+                } else {
+                    matches!(opc, 0x27 | 0x37 | 0x87 | 0x97 | 0x2f | 0x3f | 0x8f | 0x9f)
+                };
                 let reads_src = if !move_mem {
                     cls == 0x01 || cls == 0x03 || ((cls == 0x04 || cls == 0x07) && (opc & 0x08) != 0)
                 } else {
@@ -2670,25 +2842,48 @@ fn detect_pure_leaf_funcs(
                         || matches!(opc, 0x22 | 0x32 | 0x82 | 0x92 | 0x2c | 0x3c | 0x8c | 0x9c)
                         || ((cls == 0x04 || cls == 0x07) && (opc & 0x08) != 0)
                 };
-                if reads_src && src >= 6 {
+                if dst == 10 || (reads_src && src == 10) {
+                    uses_r10 = true;
+                }
+                if !is_store {
+                    if dst >= 7 && dst < 10 {
+                        ok = false;
+                        break;
+                    }
+                    if dst == 6 {
+                        writes_r6 = true;
+                    }
+                }
+                if writes_r6 && (uses_r10 || has_int_call || has_other_syscall) {
                     ok = false;
                     break;
                 }
                 cur += 1;
             }
             if ok && has_exit && f_end > f_start {
-                candidates.push((f_start, f_end, false));
-                prev_end = f_end;
+                let kind = if !writes_r6 && !uses_r10 && !has_int_call && !has_mem_syscall && !has_other_syscall {
+                    CalleeFrameKind::PureLeaf
+                } else if !uses_r10 && !has_int_call && !has_other_syscall {
+                    CalleeFrameKind::R6Only
+                } else if !writes_r6 {
+                    CalleeFrameKind::NoR69
+                } else {
+                    CalleeFrameKind::Full
+                };
+                if kind != CalleeFrameKind::Full {
+                    candidates.push((f_start, f_end, false, kind));
+                    prev_end = f_end;
+                }
             }
         }
     }
 
     if candidates.is_empty() {
-        return PureLeafInfo {
-            entry_bits,
-            body_bits,
+        return CalleeFrameInfo {
+            entry_kind_bits,
+            body_kind_bits,
             noop_exit_bits,
-            entry_pcs,
+            clear_pcs,
         };
     }
 
@@ -2696,9 +2891,9 @@ fn detect_pure_leaf_funcs(
     // outside `[f_start, f_end)` using the already-extracted `ja_edges` & `jcc_edges` (0 ELF rescan!).
     let mut alive = vec![true; candidates.len()];
     let mut check_ext_edge = |src_blk: usize, tgt: usize| {
-        let idx = candidates.partition_point(|&(s, _, _)| s <= tgt);
+        let idx = candidates.partition_point(|&(s, _, _, _)| s <= tgt);
         if idx > 0 {
-            let (cs, ce, _) = candidates[idx - 1];
+            let (cs, ce, _, _) = candidates[idx - 1];
             if tgt < ce && (src_blk < cs || src_blk >= ce) {
                 alive[idx - 1] = false;
             }
@@ -2711,25 +2906,30 @@ fn detect_pure_leaf_funcs(
         check_ext_edge(s, t);
     }
 
-    for (i, &(fs, fe, is_noop)) in candidates.iter().enumerate() {
+    for (i, &(fs, fe, is_noop, kind)) in candidates.iter().enumerate() {
         if !alive[i] {
             continue;
         }
-        set_bit(&mut entry_bits, fs);
-        entry_pcs.push(fs);
         if is_noop {
             set_bit(&mut noop_exit_bits, fs);
+            set_kind2(&mut entry_kind_bits, fs, CalleeFrameKind::PureLeaf);
         } else {
+            set_kind2(&mut entry_kind_bits, fs, kind);
+            // `NoR69` saves/bumps `r10` canonically and never clobbers `r6..r9`, so it is
+            // 100% ABI-compatible with `CALL_REG` (`LBL_PUSH_FRAME_HELPER`) with 0 deopts!
+            if kind != CalleeFrameKind::NoR69 {
+                clear_pcs.push(fs);
+            }
             for p in fs..fe {
-                set_bit(&mut body_bits, p);
+                set_kind2(&mut body_kind_bits, p, kind);
             }
         }
     }
-    PureLeafInfo {
-        entry_bits,
-        body_bits,
+    CalleeFrameInfo {
+        entry_kind_bits,
+        body_kind_bits,
         noop_exit_bits,
-        entry_pcs,
+        clear_pcs,
     }
 }
 
@@ -3490,6 +3690,10 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         if cfg.max_call_depth <= 1 {
             e.define_hot(LBL_PUSH_LEAF_HELPER);
             e.define_hot(LBL_MATERIALIZE_LEAF);
+            e.define_hot(LBL_PUSH_R6ONLY_HELPER);
+            e.define_hot(LBL_MATERIALIZE_R6ONLY);
+            e.define_hot(LBL_PUSH_NOR69_HELPER);
+            e.define_hot(LBL_MATERIALIZE_NOR69);
             e.emit_hot_all(&[
                 X64Insn::Load32(Reg::Rdx, Reg::R15, CTX_CALL_DEPTH_OFF),
                 X64Insn::AddImm32(Reg::Rdx, 1),
@@ -3533,8 +3737,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             ]);
             e.jmp_hot(LBL_TRAP_DEPTH);
 
-            // Pure-leaf push helper (`!uses_r6..r9 && !uses_r10`): 10 insns, 1 store (tagged
-            // `return_pc | LEAF_FRAME_TAG`), 0 `r6..r9` spills, 0 `[rbp-48]` RMW!
+            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 10 insns!
             e.define_hot(LBL_PUSH_LEAF_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
@@ -3551,9 +3754,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // Out-of-line leaf frame materializer: invoked ONLY on a rare cold panic side-exit
-            // leaving a pure-leaf callee, upgrading the topmost leaf frame into a full canonical
-            // `JitCallFrame` (`saved_r6..r10` + cleared `LEAF_FRAME_TAG` + bumped `[rbp-48]`)!
+            // Out-of-line leaf frame materializer (cold panic side-exit from PureLeaf):
             e.define_hot(LBL_MATERIALIZE_LEAF);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
@@ -3578,10 +3779,102 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::Ret,
             ]);
+
+            // R6Only push helper (`!writes_r7..r9 && !uses_r10`, e.g. `memcpy/memmove/memset` wrappers):
+            // 11 insns, saves ONLY `rbx` + tagged `return_pc`, 0 `r7..r9` spills, 0 `[rbp-48]` RMW!
+            e.define_hot(LBL_PUSH_R6ONLY_HELPER);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
+                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::Ae, depth_trap);
+            e.emit_hot_all(&[
+                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
+                X64Insn::MovImm64(Reg::Rcx, R6ONLY_FRAME_TAG),
+                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, 48),
+                X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_FRAMES_PTR_OFF),
+                X64Insn::Ret,
+            ]);
+
+            // Out-of-line R6Only frame materializer (preserves already-saved `frames[d].saved_r6`!):
+            e.define_hot(LBL_MATERIALIZE_R6ONLY);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
+                X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
+                X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
+                X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+            ]);
+            if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
+                e.emit_hot_all(&[
+                    X64Insn::AddImm64(Reg::Rcx, cfg.stack_frame_size as i32),
+                    X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF),
+                ]);
+            }
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rax, Reg::Rdx, 40),
+                X64Insn::MovImm64(Reg::Rcx, !R6ONLY_FRAME_TAG),
+                X64Insn::AndRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::Ret,
+            ]);
+
+            // NoR69 push helper (`!writes_r6..r9`, e.g. `memcmp` wrappers & tail-call thunks):
+            // skips all 4 `r6..r9` spills, saves/bumps `[rbp-48]` canonically!
+            e.define_hot(LBL_PUSH_NOR69_HELPER);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
+                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::Ae, depth_trap);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+            ]);
+            if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
+                e.emit_hot_all(&[
+                    X64Insn::AddImm64(Reg::Rcx, cfg.stack_frame_size as i32),
+                    X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF),
+                ]);
+            }
+            e.emit_hot_all(&[
+                X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, 48),
+                X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_FRAMES_PTR_OFF),
+                X64Insn::Ret,
+            ]);
+
+            // Out-of-line NoR69 frame materializer (`saved_r10` & `[rbp-48]` are already canonical!):
+            e.define_hot(LBL_MATERIALIZE_NOR69);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
+                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
+                X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
+                X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
+                X64Insn::Load64(Reg::Rax, Reg::Rdx, 40),
+                X64Insn::MovImm64(Reg::Rcx, !NOR69_FRAME_TAG),
+                X64Insn::AndRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::Ret,
+            ]);
         } else {
             let depth_trap = e.fresh_local();
             e.define_hot(LBL_PUSH_LEAF_HELPER);
             e.define_hot(LBL_MATERIALIZE_LEAF);
+            e.define_hot(LBL_PUSH_R6ONLY_HELPER);
+            e.define_hot(LBL_MATERIALIZE_R6ONLY);
+            e.define_hot(LBL_PUSH_NOR69_HELPER);
+            e.define_hot(LBL_MATERIALIZE_NOR69);
             e.emit_hot_all(&[
                 X64Insn::Load32(Reg::Rdx, Reg::R15, CTX_CALL_DEPTH_OFF),
                 X64Insn::CmpImm32(Reg::Rdx, (cfg.max_call_depth - 1) as i32),
@@ -3697,9 +3990,19 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     {
         e.define_hot(LBL_DEOPT_RETURN);
         if cfg.max_call_depth > 1 && cfg.max_call_depth <= 64 {
-            // `LBL_EXIT_HELPER` skipped the dead `return_pc` load on the hot RSB return path;
-            // `Rcx` still points directly to the popped `JitCallFrame`!
-            e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::Rcx, 40));
+            // `LBL_EXIT_HELPER` / inline shrink-wrapped exits leave `Rcx` pointing directly to
+            // the just-popped `JitCallFrame`. Restore full canonical `r6..r10` + `return_pc` so
+            // even resuming mid-body of a `PureLeaf`/`R6Only`/`NoR69` callee at `call_depth > 0`
+            // restores exact caller state (0 dynamic hits on the hot native-RSB return path!).
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rbx, Reg::Rcx, 0),
+                X64Insn::Load64(Reg::R12, Reg::Rcx, 8),
+                X64Insn::Load64(Reg::R13, Reg::Rcx, 16),
+                X64Insn::Load64(Reg::R14, Reg::Rcx, 24),
+                X64Insn::Load64(Reg::Rdx, Reg::Rcx, 32),
+                X64Insn::Store64(Reg::Rbp, Reg::Rdx, HOST_R10_RBP_OFF),
+                X64Insn::Load64(Reg::Rax, Reg::Rcx, 40),
+            ]);
         }
         e.lea_label_hot(Reg::Rcx, LBL_DEOPT_RETURN);
         e.emit_hot_all(&[
@@ -4142,6 +4445,9 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
                 e.last_mem_rax = None;
             }
         }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == dst) {
+            e.zf_reg = None;
+        }
         return;
     }
     if (src as usize) < 10 && e.rce_alias0[src as usize] != STACK_OFF_UNKNOWN {
@@ -4154,6 +4460,9 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.rce_alias1[dst as usize] = STACK_OFF_UNKNOWN;
             e.const_reg_val[dst as usize] = None;
         }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == dst) {
+            e.zf_reg = None;
+        }
         return;
     }
     if (src as usize) < 10 && e.rce_alias1[src as usize] != STACK_OFF_UNKNOWN {
@@ -4165,6 +4474,9 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.rce_alias0[dst as usize] = STACK_OFF_UNKNOWN;
             e.rce_alias1[dst as usize] = STACK_OFF_UNKNOWN;
             e.const_reg_val[dst as usize] = None;
+        }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == dst) {
+            e.zf_reg = None;
         }
         return;
     }
@@ -4187,6 +4499,9 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
                 e.last_mem_rax = None;
             }
         }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == dst) {
+            e.zf_reg = None;
+        }
         return;
     }
     if let Some((cb, co, cw, _)) = e.last_mem_rax {
@@ -4201,6 +4516,9 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             if dst == src {
                 e.last_mem_rax = None;
             }
+            if matches!(e.zf_reg, Some((zr, _)) if zr == dst) {
+                e.zf_reg = None;
+            }
             return;
         }
     }
@@ -4214,6 +4532,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     e.call_hot(mem_resolve_lbl(w, false));
     e.rcx_is_host_r10 = false;
+    e.zf_reg = None;
     unsafe {
         e.fast_load_rax(w, xd, 0);
     }
@@ -4236,6 +4555,9 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         unsafe {
             let xs = if src == 10 {
                 e.last_mem_rax = None;
+                if host_r10 {
+                    e.zf_reg = None;
+                }
                 emit_read_vm_reg(host_r10, e, src, Reg::Rax)
             } else {
                 map_reg(src)
@@ -4267,6 +4589,9 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     if let Some((cb, co, cw, cwritable)) = e.last_mem_rax {
         if cb == dst && co == off && (w.bytes() as u8) <= cw && cwritable {
+            if src == 10 && host_r10 {
+                e.zf_reg = None;
+            }
             unsafe {
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_store_rax(w, xs, 0);
@@ -4284,6 +4609,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     e.call_hot(mem_resolve_lbl(w, true));
     e.rcx_is_host_r10 = false;
+    e.zf_reg = None;
     unsafe {
         let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
         e.fast_store_rax(w, xs, 0);
@@ -4340,6 +4666,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     }
     e.call_hot(mem_resolve_lbl(w, true));
     e.rcx_is_host_r10 = false;
+    e.zf_reg = None;
     unsafe {
         e.fast_store_imm_rax(w, 0, imm);
     }
@@ -4514,18 +4841,28 @@ fn emit_jcc(
     fallthrough_pc: Option<usize>,
 ) -> bool {
     let xcc = map_jmp_cond(cond);
-    let leaf_exiting_target = e.in_pure_leaf_body
+    let materialize_lbl: Option<u32> = if e.callee_body_kind != CalleeFrameKind::Full
         && (target_pc < 0
             || (target_pc as usize) >= e.num_slots
-            || !e.is_pure_leaf_body(target_pc as usize));
+            || e.callee_body_kind_at(target_pc as usize) != e.callee_body_kind)
+    {
+        Some(match e.callee_body_kind {
+            CalleeFrameKind::PureLeaf => LBL_MATERIALIZE_LEAF,
+            CalleeFrameKind::R6Only => LBL_MATERIALIZE_R6ONLY,
+            CalleeFrameKind::NoR69 => LBL_MATERIALIZE_NOR69,
+            CalleeFrameKind::Full => unreachable!(),
+        })
+    } else {
+        None
+    };
     // Hwu Superblock internal side-exit: emit a not-taken `jcc` to a 9B cold/warm CU-refund stub
-    // (`add qword [r15], rem_k; [call LBL_MATERIALIZE_LEAF;] jmp target_pc`) and fall straight
+    // (`add qword [r15], rem_k; [call LBL_MATERIALIZE_*;] jmp target_pc`) and fall straight
     // through to `next_pc` WITHOUT resetting CU header, stack offsets, constants, or RCE bases!
     if e.superblock_total_k > 0 && next_pc < e.superblock_end_pc {
         let rem_k = e.superblock_total_k.saturating_sub(e.superblock_cur_step + 1);
         debug_assert!((1..=127).contains(&rem_k));
         if !e.cold_emit_mode {
-            if !leaf_exiting_target
+            if materialize_lbl.is_none()
                 && e.eager
                 && target_pc >= 0
                 && (target_pc as usize) < e.num_slots
@@ -4540,11 +4877,11 @@ fn emit_jcc(
                 }
                 e.pending_side_exits.push((po, rem_k as u8, target_pc));
             } else {
-                // Cold panic, leaf-exit, or OOB side-exit: keep completely out-of-line in `e.cold`!
+                // Cold panic, specialized-callee exit, or OOB side-exit: keep out-of-line in `e.cold`!
                 let cold_off = e.cold.len() as u32;
                 e.cold.extend_from_slice(&[0x49, 0x83, 0x07, rem_k as u8]);
-                if leaf_exiting_target {
-                    e.call_cold(LBL_MATERIALIZE_LEAF);
+                if let Some(mlbl) = materialize_lbl {
+                    e.call_cold(mlbl);
                 }
                 if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
                     e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
@@ -4566,8 +4903,8 @@ fn emit_jcc(
             unsafe {
                 e.put4(0x49, 0x83, 0x07, rem_k as u8);
             }
-            if leaf_exiting_target {
-                e.call_hot(LBL_MATERIALIZE_LEAF);
+            if let Some(mlbl) = materialize_lbl {
+                e.call_hot(mlbl);
             }
             emit_transfer(e, target_pc, None);
             e.define_hot(skip_lbl);
@@ -4601,17 +4938,19 @@ fn emit_jcc(
         return true;
     }
     if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
-        // Pure-leaf cold panic exit: route through a 10B out-of-line bridge in `e.cold` that
-        // materializes the canonical `JitCallFrame` via `LBL_MATERIALIZE_LEAF` before jumping!
-        if leaf_exiting_target && !e.cold_emit_mode {
-            let cold_off = e.cold.len() as u32;
-            e.call_cold(LBL_MATERIALIZE_LEAF);
-            e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
-            e.jcc_hot_to_cold_off(xcc, cold_off);
-            if fallthrough_pc != Some(next_pc) {
-                emit_transfer(e, next_pc as isize, None);
+        // Specialized-callee cold panic exit: route through a 10B out-of-line bridge in `e.cold`
+        // that materializes the canonical `JitCallFrame` before jumping!
+        if let Some(mlbl) = materialize_lbl {
+            if !e.cold_emit_mode {
+                let cold_off = e.cold.len() as u32;
+                e.call_cold(mlbl);
+                e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
+                e.jcc_hot_to_cold_off(xcc, cold_off);
+                if fallthrough_pc != Some(next_pc) {
+                    emit_transfer(e, next_pc as isize, None);
+                }
+                return true;
             }
-            return true;
         }
         // Branch inversion (Pettis-Hansen / Ball-Larus): when cold block sinking placed `target_pc`
         // immediately next (`fallthrough_pc == Some(target_pc)`), invert `jcc` so the hot path
@@ -4713,6 +5052,10 @@ fn emit_sbpf_insn(
     {
         e.rcx_is_host_r10 = false;
     }
+    let prev_zf = e.zf_reg;
+    if mem_kind != 2 {
+        e.zf_reg = None;
+    }
 
     match opc {
         // ---- LDDW (2 slots) ----
@@ -4728,6 +5071,11 @@ fn emit_sbpf_insn(
             unsafe { e.fast_mov_imm64(map_reg(dst), full); }
             if (dst as usize) < 10 {
                 e.const_reg_val[dst as usize] = Some(full);
+            }
+            if full == 0 {
+                if dst < 10 { e.zf_reg = Some((dst, false)); }
+            } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                e.zf_reg = prev_zf;
             }
             (2, false)
         }
@@ -4796,6 +5144,9 @@ fn emit_sbpf_insn(
                     }
                 }
             }
+            if !(src == 10 && host_r10) && matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                e.zf_reg = prev_zf;
+            }
             (1, false)
         }
         0x0f => {
@@ -4803,6 +5154,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(1, 0x01, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0x1f => {
@@ -4810,6 +5162,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(1, 0x29, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0x2f if ver.move_mem_classes() => { emit_stx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
@@ -4837,6 +5190,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(1, 0x09, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0x5f => {
@@ -4844,6 +5198,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(1, 0x21, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0x6f => {
@@ -4885,6 +5240,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(1, 0x31, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0xcf => {
@@ -4900,7 +5256,15 @@ fn emit_sbpf_insn(
         }
 
         // ---- ALU64 IMM + V2 moved ST_IMM ----
-        0xb7 => { unsafe { e.fast_mov_imm64(map_reg(dst), sext32_to_64(imm_s)); } (1, false) }
+        0xb7 => {
+            unsafe { e.fast_mov_imm64(map_reg(dst), sext32_to_64(imm_s)); }
+            if imm_s == 0 {
+                if dst < 10 { e.zf_reg = Some((dst, false)); }
+            } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                e.zf_reg = prev_zf;
+            }
+            (1, false)
+        }
         0x07 => {
             if imm_s != 0 {
                 if dst == 10 {
@@ -4917,6 +5281,9 @@ fn emit_sbpf_insn(
                     }
                 } else {
                     unsafe { e.fast_imm32(1, 0x81, 0, map_reg(dst), imm_s); }
+                    if (dst as usize) < 10 {
+                        e.zf_reg = Some((dst, true));
+                    }
                     if (dst as usize) < 10 && e.stack_reg_off[dst as usize] != STACK_OFF_UNKNOWN {
                         e.stack_reg_off[dst as usize] = e.stack_reg_off[dst as usize]
                             .checked_add(imm_s)
@@ -4960,6 +5327,9 @@ fn emit_sbpf_insn(
                     }
                 } else if imm_s != 0 {
                     e.fast_imm32(1, 0x81, 5, xd, imm_s);
+                    if (dst as usize) < 10 {
+                        e.zf_reg = Some((dst, true));
+                    }
                     if (dst as usize) < 10 && e.stack_reg_off[dst as usize] != STACK_OFF_UNKNOWN {
                         e.stack_reg_off[dst as usize] = e.stack_reg_off[dst as usize]
                             .checked_sub(imm_s)
@@ -4999,6 +5369,7 @@ fn emit_sbpf_insn(
         0x47 => {
             if imm_s != 0 {
                 unsafe { e.fast_imm32(1, 0x81, 1, map_reg(dst), imm_s); }
+                if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
         }
@@ -5006,8 +5377,10 @@ fn emit_sbpf_insn(
             if imm_s == 0 {
                 let xd = map_reg(dst);
                 unsafe { e.fast_rr(0, 0x31, xd, xd); }
+                if dst < 10 { e.zf_reg = Some((dst, true)); }
             } else if imm_s != -1 {
                 unsafe { e.fast_imm32(1, 0x81, 4, map_reg(dst), imm_s); }
+                if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
         }
@@ -5031,6 +5404,7 @@ fn emit_sbpf_insn(
         0x87 if !ver.disable_neg() => {
             let xd = map_reg(dst);
             unsafe { e.put3(rex(1, 0, 0, xd.hi1()), 0xF7, modrm(3, 3, xd.lo3())); }
+            if dst < 10 { e.zf_reg = Some((dst, true)); }
             (1, false)
         }
         0x97 if ver.move_mem_classes() => { emit_stimm(cfg, e, pc, MemWidth::B8, dst, o16, imm_s); (1, false) }
@@ -5042,6 +5416,7 @@ fn emit_sbpf_insn(
         0xa7 => {
             if imm_s != 0 {
                 unsafe { e.fast_imm32(1, 0x81, 6, map_reg(dst), imm_s); }
+                if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
         }
@@ -5063,13 +5438,22 @@ fn emit_sbpf_insn(
         }
 
         // ---- ALU32 IMM ----
-        0xb4 => { unsafe { e.fast_mov_imm32(map_reg(dst), imm_u); } (1, false) }
+        0xb4 => {
+            unsafe { e.fast_mov_imm32(map_reg(dst), imm_u); }
+            if imm_u == 0 {
+                if dst < 10 { e.zf_reg = Some((dst, false)); }
+            } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                e.zf_reg = prev_zf;
+            }
+            (1, false)
+        }
         0x04 => {
             let xd = map_reg(dst);
             unsafe {
                 e.fast_imm32(0, 0x81, 0, xd, imm_s);
                 if need_sext { e.fast_movsx64_32(xd, xd); }
             }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x14 => {
@@ -5081,6 +5465,7 @@ fn emit_sbpf_insn(
                     e.fast_mov32_rr(xd, Reg::Rax);
                 } else {
                     e.fast_imm32(0, 0x81, 5, xd, imm_s);
+                    if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
                 if need_sext { e.fast_movsx64_32(xd, xd); }
             }
@@ -5101,6 +5486,7 @@ fn emit_sbpf_insn(
                     e.fast_mov32_rr(xd, xd);
                 } else {
                     e.fast_imm32(0, 0x81, 1, xd, imm_s);
+                    if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
             (1, false)
@@ -5110,10 +5496,12 @@ fn emit_sbpf_insn(
             unsafe {
                 if imm_s == 0 {
                     e.fast_rr(0, 0x31, xd, xd);
+                    if dst < 10 { e.zf_reg = Some((dst, false)); }
                 } else if imm_s == -1 {
                     e.fast_mov32_rr(xd, xd);
                 } else {
                     e.fast_imm32(0, 0x81, 4, xd, imm_s);
+                    if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
             (1, false)
@@ -5145,6 +5533,7 @@ fn emit_sbpf_insn(
         0x84 if !ver.disable_neg() => {
             let xd = map_reg(dst);
             unsafe { e.put3(rex(0, 0, 0, xd.hi1()), 0xF7, modrm(3, 3, xd.lo3())); }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x94 if !ver.enable_pqr() => {
@@ -5158,6 +5547,7 @@ fn emit_sbpf_insn(
                     e.fast_mov32_rr(xd, xd);
                 } else {
                     e.fast_imm32(0, 0x81, 6, xd, imm_s);
+                    if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
             (1, false)
@@ -5195,6 +5585,7 @@ fn emit_sbpf_insn(
                 e.fast_rr(0, 0x01, xd, xs);
                 if need_sext { e.fast_movsx64_32(xd, xd); }
             }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x1c => {
@@ -5204,6 +5595,7 @@ fn emit_sbpf_insn(
                 e.fast_rr(0, 0x29, xd, xs);
                 if need_sext { e.fast_movsx64_32(xd, xd); }
             }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x2c if ver.move_mem_classes() => { emit_ldx(cfg, e, pc, MemWidth::B1, dst, src, o16); (1, false) }
@@ -5230,6 +5622,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(0, 0x09, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x5c => {
@@ -5237,6 +5630,7 @@ fn emit_sbpf_insn(
                 let xs = emit_read_vm_reg(host_r10, e, src, Reg::Rcx);
                 e.fast_rr(0, 0x21, map_reg(dst), xs);
             }
+            if dst < 10 { e.zf_reg = Some((dst, false)); }
             (1, false)
         }
         0x6c => {
@@ -5332,7 +5726,9 @@ fn emit_sbpf_insn(
                 if opc == 0x46 {
                     e.fast_imm32(0, 0xF7, 0, xd, imm_s);
                 } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
-                    e.fast_rr(0, 0x85, xd, xd);
+                    if !(matches!(cond, JmpCond::Eq | JmpCond::Ne) && prev_zf == Some((dst, false))) {
+                        e.fast_rr(0, 0x85, xd, xd);
+                    }
                 } else {
                     e.fast_imm32(0, 0x81, 7, xd, imm_s);
                 }
@@ -5562,7 +5958,11 @@ fn emit_sbpf_insn(
                 if opc == 0x45 {
                     e.fast_imm32(1, 0xF7, 0, xd, imm_s);
                 } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
-                    e.fast_rr(1, 0x85, xd, xd); // test xd, xd (3B vs 4-7B cmp, macro-fuses with jcc!)
+                    let zf_ready = matches!(cond, JmpCond::Eq | JmpCond::Ne)
+                        && matches!(prev_zf, Some((zr, _)) if zr == dst);
+                    if !zf_ready {
+                        e.fast_rr(1, 0x85, xd, xd); // test xd, xd (3B vs 4-7B cmp, macro-fuses with jcc!)
+                    }
                 } else {
                     e.fast_imm32(1, 0x81, 7, xd, imm_s);
                 }
@@ -5702,9 +6102,13 @@ fn emit_sbpf_insn(
                     && cfg.max_call_depth > 1
                     && cfg.max_call_depth <= 64
                     && target_pc < e.num_slots
-                    && e.is_pure_leaf_entry(target_pc)
                 {
-                    LBL_PUSH_LEAF_HELPER
+                    match e.callee_entry_kind(target_pc) {
+                        CalleeFrameKind::PureLeaf => LBL_PUSH_LEAF_HELPER,
+                        CalleeFrameKind::R6Only => LBL_PUSH_R6ONLY_HELPER,
+                        CalleeFrameKind::NoR69 => LBL_PUSH_NOR69_HELPER,
+                        CalleeFrameKind::Full => LBL_PUSH_FRAME_HELPER,
+                    }
                 } else {
                     LBL_PUSH_FRAME_HELPER
                 };
@@ -5756,17 +6160,41 @@ fn emit_sbpf_insn(
 
         // ---- EXIT ----
         0x95 => {
-            if e.in_pure_leaf_body {
-                // Pure-leaf inline return: 4 insns, 0 `r6..r10` reloads, 0 `jmp LBL_EXIT_HELPER`!
-                e.emit_hot_all(&[
-                    X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                    X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, -48),
-                    X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_FRAMES_PTR_OFF),
-                    X64Insn::Ret,
-                ]);
-            } else {
-                unsafe { e.fast_mov_imm32(Reg::Rax, pc as u32); }
-                e.jmp_hot(LBL_EXIT_HELPER);
+            match e.callee_body_kind {
+                CalleeFrameKind::PureLeaf => {
+                    // Pure-leaf inline return: 4 insns, 0 `r6..r10` reloads!
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, -48),
+                        X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_FRAMES_PTR_OFF),
+                        X64Insn::Ret,
+                    ]);
+                }
+                CalleeFrameKind::R6Only => {
+                    // R6Only inline return: 5 insns, restores ONLY `rbx` (`r6`), 0 `r7..r10`!
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, -48),
+                        X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_FRAMES_PTR_OFF),
+                        X64Insn::Load64(Reg::Rbx, Reg::Rcx, 0),
+                        X64Insn::Ret,
+                    ]);
+                }
+                CalleeFrameKind::NoR69 => {
+                    // NoR69 inline return: 6 insns, restores ONLY `[rbp-48]` (`r10`), 0 `r6..r9`!
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, -48),
+                        X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_FRAMES_PTR_OFF),
+                        X64Insn::Load64(Reg::Rdx, Reg::Rcx, 32),
+                        X64Insn::Store64(Reg::Rbp, Reg::Rdx, HOST_R10_RBP_OFF),
+                        X64Insn::Ret,
+                    ]);
+                }
+                CalleeFrameKind::Full => {
+                    unsafe { e.fast_mov_imm32(Reg::Rax, pc as u32); }
+                    e.jmp_hot(LBL_EXIT_HELPER);
+                }
             }
             (1, true)
         }
@@ -5797,6 +6225,7 @@ fn begin_streaming_block_ex(
     e.const_reg_val = [None; 10];
     e.last_mem_rax = None;
     e.rcx_is_host_r10 = false;
+    e.zf_reg = None;
     let block_hot_off = e.hot.len() as u32;
     e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
     e.reserve_hot(24);
@@ -6050,6 +6479,7 @@ fn try_emit_rotate_fusion(
     e.stack_reg_off[other as usize] = STACK_OFF_UNKNOWN;
     e.const_reg_val[out as usize] = None;
     e.const_reg_val[other as usize] = None;
+    e.zf_reg = None;
     if let Some((cb, _, _, _)) = e.last_mem_rax {
         if cb == out || cb == other {
             e.last_mem_rax = None;
@@ -6102,6 +6532,10 @@ fn try_emit_lea_fusion(
             unsafe {
                 if e.rcx_is_host_r10 {
                     e.fast_lea_disp64(xd, Reg::Rcx, disp);
+                } else if host_r10 && disp != 0 {
+                    e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                    e.rcx_is_host_r10 = true;
+                    e.fast_lea_disp64(xd, Reg::Rcx, disp);
                 } else {
                     e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
                     if disp != 0 {
@@ -6125,6 +6559,9 @@ fn try_emit_lea_fusion(
             }
             if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                 e.last_mem_rax = None;
+            }
+            if host_r10 || matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+                e.zf_reg = None;
             }
             return 2;
         }
@@ -6154,6 +6591,9 @@ fn try_emit_lea_fusion(
                 if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                     e.last_mem_rax = None;
                 }
+                if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+                    e.zf_reg = None;
+                }
                 return 3;
             }
             // Pattern A: `mov d, a; lsh d, 1..=3; add d, b` -> `lea d, [b + a*(1<<k)]`
@@ -6172,6 +6612,9 @@ fn try_emit_lea_fusion(
                     }
                     if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                         e.last_mem_rax = None;
+                    }
+                    if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+                        e.zf_reg = None;
                     }
                     return 3;
                 }
@@ -6199,6 +6642,9 @@ fn try_emit_lea_fusion(
                     if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                         e.last_mem_rax = None;
                     }
+                    if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+                        e.zf_reg = None;
+                    }
                     return 3;
                 }
             }
@@ -6219,6 +6665,9 @@ fn try_emit_lea_fusion(
         }
         if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
             e.last_mem_rax = None;
+        }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+            e.zf_reg = None;
         }
         return 2;
     }
@@ -6264,6 +6713,9 @@ fn try_emit_lea_fusion(
         if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
             e.last_mem_rax = None;
         }
+        if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+            e.zf_reg = None;
+        }
         return 2;
     }
     0
@@ -6280,12 +6732,15 @@ struct RceWindow {
     min_off2: i64,
     max_end2: i64,
     needs_write2: bool,
+    /// True if 1-base window spans a bypassed single-access non-base memory op (e.g. Borsh cursor deref).
+    has_bypass: bool,
     end_pc_excl: usize,
 }
 
-/// Scan forward up to 24 instructions in the current basic block for 1- or 2-base non-stack memory
-/// spans (`>= 2` accesses off `base_r < 10`, plus optional interleaved `base_r2 < 10`) that can be
-/// coalesced into 13-insn `LBL_RCE_RESOLVE_{R,W}` check(s) + 1-insn `[rax+off]` / `[rdx+off]` ops!
+/// Scan forward up to 64 slots in the current basic block/superblock for 1- or 2-base non-stack
+/// memory spans (`>= 2` accesses off `base_r < 10`, plus optional interleaved `base_r2 < 10`,
+/// `LDDW`, `mul`, forward superblock `Jcc`, or 1-base Borsh cursor bypass) that coalesce into
+/// `LBL_RCE_RESOLVE_{R,W}` check(s) + 1-insn `[rax+off]` / `[rdx+off]` ops!
 fn find_rce_window(
     cfg: SbpfCompileConfig,
     text: &[u8],
@@ -6298,6 +6753,7 @@ fn find_rce_window(
         return None;
     }
     let ver = cfg.version;
+    let disable_lddw = ver.disable_lddw();
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     let swap_sub = ver.swap_sub_imm();
     let rax_lut = if ver.move_mem_classes() {
@@ -6334,6 +6790,13 @@ fn find_rce_window(
     let mut cnt1 = 0u32;
     let mut alias1 = [STACK_OFF_UNKNOWN; 10];
 
+    let mut bypass_cnt = 0u32;
+    let mut bypass_snap_end = start_pc + 1;
+    let mut bypass_snap_cnt0 = cnt0;
+    let mut bypass_snap_min0 = min_off;
+    let mut bypass_snap_max0 = max_end;
+    let mut bypass_snap_wr0 = needs_write;
+
     let mut written_mask: u16 = 0;
     if is_ld0 && (ld_dst0 as usize) < 10 {
         stack_off[ld_dst0 as usize] = STACK_OFF_UNKNOWN;
@@ -6350,15 +6813,27 @@ fn find_rce_window(
     let mut snap_max0 = max_end;
     let mut snap_wr0 = needs_write;
 
-    let win_cap = end_limit
-        .min(start_pc.saturating_add(48))
-        .min(start_pc.saturating_add(max_remaining));
+    let win_cap = end_limit.min(start_pc.saturating_add(64));
     let mut non_mem_gap = 0u32;
+    let mut steps = 1usize;
     let mut p = start_pc + 1;
-    while p < win_cap {
+    while p < win_cap && steps < max_remaining {
         let (opc, dst, src, o16, _, imm_s) = read_raw_insn(text, p);
         if opc == 0x18 {
-            break;
+            if disable_lddw || p + 1 >= win_cap || dst >= 10 {
+                break;
+            }
+            stack_off[dst as usize] = STACK_OFF_UNKNOWN;
+            alias0[dst as usize] = STACK_OFF_UNKNOWN;
+            alias1[dst as usize] = STACK_OFF_UNKNOWN;
+            written_mask |= 1u16 << dst;
+            non_mem_gap += 1;
+            if non_mem_gap > 14 {
+                break;
+            }
+            p += 2;
+            steps += 1;
+            continue;
         }
         if (opc & 0x07) == 0x05 || (opc & 0x07) == 0x06 {
             // Superblock-wide RCE guard elimination (Dynamo / LuaJIT 2.x): scan right across
@@ -6380,6 +6855,7 @@ fn find_rce_window(
                         break;
                     }
                     p += 1;
+                    steps += 1;
                     continue;
                 }
             }
@@ -6409,6 +6885,7 @@ fn find_rce_window(
                     written_mask |= 1u16 << ld_dst;
                 }
                 p += 1;
+                steps += 1;
                 continue;
             }
             if (br as usize) < 10 && alias0[br as usize] != STACK_OFF_UNKNOWN {
@@ -6435,6 +6912,7 @@ fn find_rce_window(
                     written_mask |= 1u16 << ld_dst;
                 }
                 p += 1;
+                steps += 1;
                 continue;
             }
             if (br as usize) < 10 && alias1[br as usize] != STACK_OFF_UNKNOWN {
@@ -6461,9 +6939,10 @@ fn find_rce_window(
                     written_mask |= 1u16 << ld_dst;
                 }
                 p += 1;
+                steps += 1;
                 continue;
             }
-            if br < 10 && base_r2 == 0xFF && (written_mask & (1u16 << br)) == 0 {
+            if br < 10 && base_r2 == 0xFF && bypass_cnt == 0 && (written_mask & (1u16 << br)) == 0 {
                 // First access to a second unmodified base register: snapshot 1-base state!
                 snap_end = last_mem_end;
                 snap_cnt0 = cnt0;
@@ -6484,6 +6963,26 @@ fn find_rce_window(
                     written_mask |= 1u16 << ld_dst;
                 }
                 p += 1;
+                steps += 1;
+                continue;
+            }
+            // Borsh slice-cursor single-bypass inside 1-base RCE: allow a single dereference of a
+            // newly-loaded pointer (`br` in `written_mask`, e.g. `ptr = [r2+0]; val = [ptr+0];
+            // [r2+8] = len; [r2+0] = ptr+N`) by spilling `Rax` across `LBL_MEM_*`!
+            if br < 10 && base_r2 == 0xFF && bypass_cnt == 0 && (written_mask & (1u16 << br)) != 0 {
+                bypass_snap_end = last_mem_end;
+                bypass_snap_cnt0 = cnt0;
+                bypass_snap_min0 = min_off;
+                bypass_snap_max0 = max_end;
+                bypass_snap_wr0 = needs_write;
+                bypass_cnt = 1;
+                if is_ld && (ld_dst as usize) < 10 {
+                    stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
+                    alias0[ld_dst as usize] = STACK_OFF_UNKNOWN;
+                    written_mask |= 1u16 << ld_dst;
+                }
+                p += 1;
+                steps += 1;
                 continue;
             }
             break;
@@ -6552,6 +7051,16 @@ fn find_rce_window(
             break;
         }
         p += 1;
+        steps += 1;
+    }
+
+    // If a bypassed single-access op did NOT bridge any later `base_r` access, revert cleanly!
+    if bypass_cnt > 0 && cnt0 == bypass_snap_cnt0 {
+        bypass_cnt = 0;
+        last_mem_end = bypass_snap_end;
+        min_off = bypass_snap_min0;
+        max_end = bypass_snap_max0;
+        needs_write = bypass_snap_wr0;
     }
 
     // If `base_r2` only had 1 access and did NOT bridge any later `base_r` access, drop `base_r2`
@@ -6589,6 +7098,7 @@ fn find_rce_window(
         min_off2,
         max_end2,
         needs_write2,
+        has_bypass: bypass_cnt > 0,
         end_pc_excl: last_mem_end,
     })
 }
@@ -6634,7 +7144,13 @@ fn emit_block_body(
         let opc0 = unsafe { *text_ptr.add(cur * 8) };
 
         // 1. Intra-block 1- or 2-base RCE span coalescing (gated by 1-byte LUT + skip `[r10+off]`!).
-        if e.loop_fast_streams == 0 && e.rce_base_reg == 0xFF && mem_lut[opc0 as usize] == 2 {
+        if e.loop_fast_streams == 0
+            && e.rce_base_reg == 0xFF
+            && max_rem >= 2
+            && cur + 2 <= limit
+            && mem_lut[opc0 as usize] == 2
+        {
+            let opc1 = unsafe { *text_ptr.add((cur + 1) * 8) };
             let regs0 = unsafe { *text_ptr.add(cur * 8 + 1) };
             let is_r10_mem = if !cfg.version.move_mem_classes() {
                 let cls0 = opc0 & 0x07;
@@ -6642,7 +7158,9 @@ fn emit_block_body(
             } else {
                 false
             };
-            if !is_r10_mem {
+            if !is_r10_mem
+                && (mem_lut[opc1 as usize] != 0 || opc1 == 0x18 || e.superblock_total_k > 0)
+            {
                 if let Some(win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
                 let const_span = (win.max_end - win.min_off) as u32;
                 let mut slow0_patches = [0u32; 4];
@@ -6730,6 +7248,7 @@ fn emit_block_body(
                 // Fast RCE body: `[base_r+off]` -> `[rax+(off-min_off)]`, `[base_r2+off]` -> `[rdx+(off-min_off2)]`!
                 e.last_mem_rax = None;
                 e.rcx_is_host_r10 = false;
+                e.zf_reg = None;
                 e.rce_base_reg = win.base_r;
                 e.rce_min_off = win.min_off as i32;
                 e.rce_base_reg2 = win.base_r2;
@@ -6744,13 +7263,58 @@ fn emit_block_body(
                 let mut f_step = step_idx;
                 while p < win.end_pc_excl {
                     e.superblock_cur_step = f_step;
-                    if unsafe { *text_ptr.add(p * 8) } == 0xbf {
+                    let op_p = unsafe { *text_ptr.add(p * 8) };
+                    if op_p == 0xbf {
                         let rem = win.end_pc_excl - p;
                         let fused = try_emit_lea_fusion(cfg, text, p, win.end_pc_excl, rem, e);
                         if fused > 0 {
                             p += fused;
                             f_step += fused as u32;
                             continue;
+                        }
+                    }
+                    if win.has_bypass && mem_lut[op_p as usize] == 2 {
+                        let (opc, dst, src, o16, _, _) = read_raw_insn(text, p);
+                        if let Some((is_ld, _, br, ld_dst, mo, w)) =
+                            decode_mem_meta(cfg.version, opc, dst, src, o16)
+                        {
+                            let is_rce0 = (br as usize) < 10
+                                && e.rce_alias0[br as usize] != STACK_OFF_UNKNOWN;
+                            let is_sstack = static_stack_rbp_off(cfg, e, br, mo, w).is_some();
+                            if !is_rce0 && !is_sstack {
+                                // Bypassed single-access non-base memory op (e.g. Borsh cursor deref):
+                                // spill RCE host pointer `Rax` across `LBL_MEM_*`!
+                                let saved_rce_base = e.rce_base_reg;
+                                e.rce_base_reg = 0xFF;
+                                let before = e.hot.len() as u32;
+                                e.emit_hot(X64Insn::PushReg(Reg::Rax));
+                                let (slots, _) = emit_sbpf_insn(
+                                    cfg,
+                                    text,
+                                    num_slots,
+                                    p,
+                                    None,
+                                    resolve_syscall,
+                                    lookup_internal,
+                                    sym_cache.as_deref_mut(),
+                                    e,
+                                );
+                                e.emit_hot(X64Insn::PopReg(Reg::Rax));
+                                let after = e.hot.len() as u32;
+                                e.rce_base_reg = saved_rce_base;
+                                if is_ld && (ld_dst as usize) < 10 {
+                                    e.rce_alias0[ld_dst as usize] = STACK_OFF_UNKNOWN;
+                                }
+                                e.last_mem_rax = None;
+                                if let Some((probe_off, None, ref mut hit)) = fault_probe {
+                                    if hit.is_none() && probe_off > before && probe_off <= after {
+                                        **hit = Some((p, f_step));
+                                    }
+                                }
+                                p += slots;
+                                f_step += 1;
+                                continue;
+                            }
                         }
                     }
                     let (slots, _) = emit_sbpf_insn(
@@ -6787,6 +7351,7 @@ fn emit_block_body(
                     e.const_reg_val = saved_const_val;
                     e.last_mem_rax = None;
                     e.rcx_is_host_r10 = false;
+                    e.zf_reg = None;
                     let mut sp = cur;
                     let mut s_step = step_idx;
                     while sp < win.end_pc_excl {
@@ -6842,6 +7407,7 @@ fn emit_block_body(
                     e.const_reg_val = saved_fast_const_val;
                     e.last_mem_rax = None;
                     e.rcx_is_host_r10 = false;
+                    e.zf_reg = None;
                     step_idx = s_step;
                     cur = win.end_pc_excl;
                     continue;
@@ -6878,6 +7444,7 @@ fn emit_block_body(
                 e.stack_reg_off = saved_stack_off;
                 e.last_mem_rax = None;
                 e.rcx_is_host_r10 = false;
+                e.zf_reg = None;
                 let mut sp = cur;
                 let mut s_step = step_idx;
                 while sp < win.end_pc_excl {
@@ -6915,6 +7482,7 @@ fn emit_block_body(
                 e.const_reg_val = saved_fast_const_val;
                 e.last_mem_rax = None;
                 e.rcx_is_host_r10 = false;
+                e.zf_reg = None;
                 step_idx = s_step;
                 cur = win.end_pc_excl;
                 continue;
@@ -7009,6 +7577,7 @@ fn emit_block_body(
                             e.const_reg_val = saved_const_val;
                             e.last_mem_rax = None;
                             e.rcx_is_host_r10 = false;
+                            e.zf_reg = None;
                             let before = 0u32;
                             let _ = emit_sbpf_insn(
                                 cfg,
@@ -7051,6 +7620,7 @@ fn emit_block_body(
                             e.stack_reg_off = saved_stack_off;
                             e.const_reg_val = saved_const_val;
                             e.rcx_is_host_r10 = saved_rcx;
+                            e.zf_reg = None;
                             if is_ld && (ld_dst as usize) < 10 {
                                 e.stack_reg_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
                                 e.const_reg_val[ld_dst as usize] = None;
@@ -8220,17 +8790,32 @@ fn emit_loop_preheader(
             jcc_slow(e, Cond::B, sp);
         }
 
-        // Call `LBL_LOOP_RESOLVE_REGION` -> returns `Rax = 1, Rdx = host_bias` on hit!
+        // `LBL_RCE_RESOLVE_{R,W}` expects `Rax = lo_vm`, `Rdx = span_len <= 0x3FFF_FFFF`
+        // (uses direct Fixed -> L1 -> L2 fast-path and returns `Rax = host_lo` or 0 on miss).
+        e.reserve_hot(32);
+        unsafe {
+            e.fast_imm32(1, 0x81, 7, Reg::Rcx, 0x3FFF_FFFF);
+        }
+        jcc_slow(e, Cond::A, sp);
+        e.emit_hot_all(&[
+            X64Insn::PushReg(Reg::Rax),
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
+        ]);
+        e.call_hot(if s.needs_write {
+            LBL_RCE_RESOLVE_W
+        } else {
+            LBL_RCE_RESOLVE_R
+        });
+        e.emit_hot(X64Insn::PopReg(Reg::Rdx));
         e.reserve_hot(24);
         unsafe {
-            e.fast_mov_imm32(Reg::Rdx, u32::from(s.needs_write));
-        }
-        e.call_hot(LBL_LOOP_RESOLVE_REGION);
-        e.reserve_hot(16);
-        unsafe {
-            e.fast_rr(0, 0x85, Reg::Rax, Reg::Rax);
+            e.fast_rr(1, 0x85, Reg::Rax, Reg::Rax);
         }
         jcc_slow(e, Cond::E, sp);
+        e.emit_hot_all(&[
+            X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        ]);
     };
 
     // Case 0: Unbounded `InvariantOnly` memory loop (keep per-iteration CU, hoist stream bias(es)!)
@@ -8611,6 +9196,7 @@ fn emit_loop_optimized_block(
     e.const_reg_val = [None; 10];
     e.last_mem_rax = None;
     e.rcx_is_host_r10 = plan.pin_r10_in_rcx;
+    e.zf_reg = None;
 
     let fast_k_patch_pos = if !cu_hoisted {
         e.reserve_hot(24);
@@ -8659,6 +9245,7 @@ fn emit_loop_optimized_block(
         e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
         e.stack_reg_off[10] = 0;
         e.const_reg_val = [None; 10];
+        e.zf_reg = None;
         let _ = emit_block_body(
             cfg,
             text,
@@ -8784,6 +9371,7 @@ fn emit_loop_optimized_block(
         e.const_reg_val = [None; 10];
         e.last_mem_rax = None;
         e.rcx_is_host_r10 = false;
+        e.zf_reg = None;
         e.reserve_hot(24);
         let slow1_k_patch = e.hot.len() + 3;
         unsafe {
@@ -8818,6 +9406,7 @@ fn emit_loop_optimized_block(
         e.const_reg_val = [None; 10];
         e.last_mem_rax = None;
         e.rcx_is_host_r10 = false;
+        e.zf_reg = None;
         e.reserve_hot(24);
         let slow2_k_patch = e.hot.len() + 3;
         unsafe {
@@ -8865,6 +9454,7 @@ fn emit_loop_optimized_block(
         e.const_reg_val = [None; 10];
         e.last_mem_rax = None;
         e.rcx_is_host_r10 = false;
+        e.zf_reg = None;
         e.reserve_hot(24);
         let slow1_k_patch = e.hot.len() + 3;
         unsafe {
@@ -8899,6 +9489,7 @@ fn emit_loop_optimized_block(
         e.const_reg_val = [None; 10];
         e.last_mem_rax = None;
         e.rcx_is_host_r10 = false;
+        e.zf_reg = None;
         e.reserve_hot(24);
         let slow2_k_patch = e.hot.len() + 3;
         unsafe {
@@ -8919,6 +9510,7 @@ fn emit_loop_optimized_block(
         e.const_reg_val = [None; 10];
         e.last_mem_rax = None;
         e.rcx_is_host_r10 = false;
+        e.zf_reg = None;
         e.reserve_hot(24);
         let slow_k_patch_pos = e.hot.len() + 3;
         unsafe {
@@ -10226,23 +10818,49 @@ impl SbpfCompiledProgram {
             &mut sym_cache,
         )?;
 
-        // Collect all non-LDDW2 basic blocks `(start_pc, blk_end, insn_count)` in one linear pass.
+        // Collect all non-LDDW2 basic blocks `(start_pc, blk_end, insn_count)` via word-level
+        // `trailing_zeros()` scanning over `leaders` (reuses thread-local scratch Vecs!).
         let disable_lddw = cfg.version.disable_lddw();
         let enable_jmp32 = cfg.version.enable_jmp32();
-        let mut all_blocks: Vec<(usize, usize, u32)> = Vec::with_capacity((num_slots / 5).min(131_072) + 16);
+        let (
+            mut all_blocks,
+            mut hot_blocks,
+            mut cold_blocks_list,
+            scratch_hot,
+            scratch_cold,
+            scratch_fixups,
+            scratch_fix_h2c,
+            scratch_fix_c,
+            scratch_fix_c2h,
+        ) = EAGER_SCRATCH.with(|s| {
+            let mut b = s.borrow_mut();
+            (
+                std::mem::take(&mut b.all_blocks),
+                std::mem::take(&mut b.hot_blocks),
+                std::mem::take(&mut b.cold_blocks_list),
+                std::mem::take(&mut b.hot),
+                std::mem::take(&mut b.cold),
+                std::mem::take(&mut b.fixups),
+                std::mem::take(&mut b.fixups_hot_to_cold),
+                std::mem::take(&mut b.fixups_cold),
+                std::mem::take(&mut b.fixups_cold_to_hot),
+            )
+        });
+        all_blocks.clear();
+        let est_blocks = (num_slots / 5).min(131_072) + 16;
+        if all_blocks.capacity() < est_blocks {
+            all_blocks.reserve(est_blocks - all_blocks.len());
+        }
         {
             let mut lddw_idx = 0usize;
-            let mut pc = 0usize;
+            let lddw_len = lddw_second_slots.len();
+            let mut pc = next_set_bit(&leaders, 0, num_slots);
             while pc < num_slots {
-                if !get_bit(&leaders, pc) {
-                    pc += 1;
-                    continue;
-                }
-                while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < pc {
+                while lddw_idx < lddw_len && lddw_second_slots[lddw_idx] < pc {
                     lddw_idx += 1;
                 }
-                if lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] == pc {
-                    pc += 1;
+                if lddw_idx < lddw_len && lddw_second_slots[lddw_idx] == pc {
+                    pc = next_set_bit(&leaders, pc + 1, num_slots);
                     continue;
                 }
                 let start_pc = pc;
@@ -10250,15 +10868,26 @@ impl SbpfCompiledProgram {
                 let mut insn_cnt = 1u32;
                 let mut p = start_pc + if !disable_lddw && text[start_pc * 8] == 0x18 { 2 } else { 1 };
                 while p < num_slots {
-                    if get_bit(&leaders, p) {
-                        blk_end = p;
+                    let q = next_set_bit(&leaders, p, num_slots);
+                    while lddw_idx < lddw_len && lddw_second_slots[lddw_idx] < q {
+                        lddw_idx += 1;
+                    }
+                    if q < num_slots && lddw_idx < lddw_len && lddw_second_slots[lddw_idx] == q {
+                        insn_cnt += (q - p) as u32;
+                        p = q + 1;
+                        lddw_idx += 1;
+                    } else {
+                        insn_cnt += (q - p) as u32;
+                        blk_end = q;
                         break;
                     }
-                    insn_cnt += 1;
-                    p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
                 }
                 all_blocks.push((start_pc, blk_end, insn_cnt));
-                pc = blk_end;
+                pc = if blk_end < num_slots {
+                    next_set_bit(&leaders, blk_end, num_slots)
+                } else {
+                    num_slots
+                };
             }
         }
 
@@ -10275,7 +10904,7 @@ impl SbpfCompiledProgram {
             lookup_internal,
             &mut sym_cache,
         );
-        let leaf_info = detect_pure_leaf_funcs(
+        let callee_info = detect_callee_frame_kinds(
             cfg,
             text,
             num_slots,
@@ -10285,9 +10914,15 @@ impl SbpfCompiledProgram {
             &cold_bits,
             &ja_edges,
             &jcc_edges,
+            resolve_syscall,
+            lookup_internal,
+            &mut sym_cache,
         );
-        let mut hot_blocks: Vec<(usize, usize, u32)> = Vec::with_capacity(all_blocks.len());
-        let mut cold_blocks_list: Vec<(usize, usize)> = Vec::new();
+        hot_blocks.clear();
+        if hot_blocks.capacity() < all_blocks.len() {
+            hot_blocks.reserve(all_blocks.len());
+        }
+        cold_blocks_list.clear();
         for &(s, end, ic) in &all_blocks {
             if get_bit(&cold_bits, s) {
                 cold_blocks_list.push((s, end));
@@ -10295,25 +10930,6 @@ impl SbpfCompiledProgram {
                 hot_blocks.push((s, end, ic));
             }
         }
-
-        let (
-            scratch_hot,
-            scratch_cold,
-            scratch_fixups,
-            scratch_fix_h2c,
-            scratch_fix_c,
-            scratch_fix_c2h,
-        ) = EAGER_SCRATCH.with(|s| {
-            let mut b = s.borrow_mut();
-            (
-                std::mem::take(&mut b.hot),
-                std::mem::take(&mut b.cold),
-                std::mem::take(&mut b.fixups),
-                std::mem::take(&mut b.fixups_hot_to_cold),
-                std::mem::take(&mut b.fixups_cold),
-                std::mem::take(&mut b.fixups_cold_to_hot),
-            )
-        });
 
         let mut e = FastEmitter::new_eager(
             num_slots,
@@ -10366,18 +10982,15 @@ impl SbpfCompiledProgram {
         e.jmp_hot(LBL_EPILOGUE);
 
         // Single-pass fused decode + emit over all HOT basic blocks (with branch inversion around
-        // sunk cold panic blocks, Hwu superblocks, warm side-exit pools, and pure-leaf fast calls!).
+        // sunk cold panic blocks, Hwu superblocks, warm side-exit pools, and shrink-wrapped calls!).
         e.cold_bits_ptr = cold_bits.as_ptr();
         e.cold_bits_words = cold_bits.len();
-        e.pure_leaf_entries_ptr = leaf_info.entry_bits.as_ptr();
-        e.pure_leaf_body_ptr = leaf_info.body_bits.as_ptr();
-        e.noop_exit_entries_ptr = leaf_info.noop_exit_bits.as_ptr();
-        e.leaf_bits_words = leaf_info.entry_bits.len();
-        for &pc in &leaf_info.entry_pcs {
-            if !get_bit(&leaf_info.noop_exit_bits, pc) {
-                e.leaf_clear_pcs.push(pc);
-            }
-        }
+        e.callee_entry_kind_ptr = callee_info.entry_kind_bits.as_ptr();
+        e.callee_body_kind_ptr = callee_info.body_kind_bits.as_ptr();
+        e.callee_kind_words = callee_info.entry_kind_bits.len();
+        e.noop_exit_entries_ptr = callee_info.noop_exit_bits.as_ptr();
+        e.noop_bits_words = callee_info.noop_exit_bits.len();
+        e.leaf_clear_pcs.extend_from_slice(&callee_info.clear_pcs);
         let mut hi = 0usize;
         while hi < hot_blocks.len() {
             let (start_pc, blk_end, blk_insns) = hot_blocks[hi];
@@ -10507,8 +11120,7 @@ impl SbpfCompiledProgram {
                 e.superblock_end_pc = sb_end;
                 e.superblock_cur_step = 0;
             }
-            let is_leaf_blk = get_bit(&leaf_info.body_bits, start_pc);
-            e.in_pure_leaf_body = is_leaf_blk;
+            e.callee_body_kind = get_kind2(&callee_info.body_kind_bits, start_pc);
             let (cur, step_idx, terminated) = emit_block_body(
                 cfg,
                 text,
@@ -10523,7 +11135,7 @@ impl SbpfCompiledProgram {
                 &mut e,
                 None,
             );
-            e.in_pure_leaf_body = false;
+            e.callee_body_kind = CalleeFrameKind::Full;
             e.superblock_total_k = 0;
             e.superblock_end_pc = 0;
             if !terminated {
@@ -10554,10 +11166,11 @@ impl SbpfCompiledProgram {
         e.flush_pending_side_exits();
         e.cold_bits_ptr = std::ptr::null();
         e.cold_bits_words = 0;
-        e.pure_leaf_entries_ptr = std::ptr::null();
-        e.pure_leaf_body_ptr = std::ptr::null();
+        e.callee_entry_kind_ptr = std::ptr::null();
+        e.callee_body_kind_ptr = std::ptr::null();
+        e.callee_kind_words = 0;
         e.noop_exit_entries_ptr = std::ptr::null();
-        e.leaf_bits_words = 0;
+        e.noop_bits_words = 0;
 
         // Emit all cold panic/abort blocks + 1-slot trap blocks for LDDW 2nd slots into `e.cold`!
         if !cold_blocks_list.is_empty() || !lddw_second_slots.is_empty() {
@@ -10614,6 +11227,15 @@ impl SbpfCompiledProgram {
             }
             if ret_fix_c2h.capacity() <= MAX_SCRATCH_CAP / 8 {
                 b.fixups_cold_to_hot = ret_fix_c2h;
+            }
+            if all_blocks.capacity() <= MAX_SCRATCH_CAP / 24 {
+                b.all_blocks = all_blocks;
+            }
+            if hot_blocks.capacity() <= MAX_SCRATCH_CAP / 24 {
+                b.hot_blocks = hot_blocks;
+            }
+            if cold_blocks_list.capacity() <= MAX_SCRATCH_CAP / 16 {
+                b.cold_blocks_list = cold_blocks_list;
             }
         });
 
@@ -10694,6 +11316,10 @@ impl SbpfCompiledProgram {
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
             (LBL_MATERIALIZE_LEAF, "MATERIALIZE_LEAF"),
+            (LBL_PUSH_R6ONLY_HELPER, "PUSH_R6ONLY"),
+            (LBL_MATERIALIZE_R6ONLY, "MATERIALIZE_R6ONLY"),
+            (LBL_PUSH_NOR69_HELPER, "PUSH_NOR69"),
+            (LBL_MATERIALIZE_NOR69, "MATERIALIZE_NOR69"),
             (LBL_DISPATCH_PC, "DISPATCH_PC"),
             (LBL_DEOPT_RETURN, "DEOPT_RETURN"),
             (LBL_CALL_REG_HELPER, "CALL_REG"),
@@ -10882,6 +11508,11 @@ impl SbpfCompiledProgram {
             {
                 return Ok((code, total_steps));
             }
+            if code == SbpfExitCode::Continue {
+                let resume_pc = ctx.next_pc as usize;
+                let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+                return Ok((code, total_steps));
+            }
         }
         let code = self.run_with_text(ctx, start_pc, text, lookup_syscall, lookup_internal, trampoline)?;
         Ok((code, total_steps))
@@ -10938,6 +11569,11 @@ impl SbpfCompiledProgram {
             {
                 return Ok((code, total_steps));
             }
+            if code == SbpfExitCode::Continue {
+                let resume_pc = ctx.next_pc as usize;
+                let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+                return Ok((code, total_steps));
+            }
         }
         let code = self.run_with_text(ctx, start_pc, text, lookup_syscall, lookup_internal, trampoline)?;
         Ok((code, total_steps))
@@ -10955,25 +11591,67 @@ impl SbpfCompiledProgram {
     ) {
         let depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
         ctx.call_depth = depth;
-        if depth > 0
-            && (depth as usize) < cfg.max_call_depth
-            && (depth as usize) <= ctx.frames.len()
-            && SbpfExitCode::from_u32(ctx.exit_code) != SbpfExitCode::CallDepthExceeded
-        {
-            let top = &mut ctx.frames[(depth as usize) - 1];
-            if (top.return_pc & LEAF_FRAME_TAG) != 0 {
-                top.return_pc &= !LEAF_FRAME_TAG;
-                top.saved_r6 = ctx.regs[6];
-                top.saved_r7 = ctx.regs[7];
-                top.saved_r8 = ctx.regs[8];
-                top.saved_r9 = ctx.regs[9];
-                top.saved_r10 = if use_host_r10(cfg, stack_fast) {
-                    ctx.regs[10].wrapping_add(ctx.stack_bias)
-                } else {
-                    ctx.regs[10]
-                };
-                if !cfg.version.manual_stack_frame_bump() {
-                    ctx.regs[10] = ctx.regs[10].wrapping_add(cfg.stack_frame_size as u64);
+        let is_depth_trap =
+            SbpfExitCode::from_u32(ctx.exit_code) == SbpfExitCode::CallDepthExceeded;
+        // On `CallDepthExceeded`, `depth_trap` bumped `frames_ptr` by 48 without writing the
+        // overflow slot, so valid live frames are `0..depth-1`; otherwise `0..depth`.
+        let valid_depth = if is_depth_trap {
+            (depth as usize).saturating_sub(1)
+        } else {
+            depth as usize
+        }
+        .min(ctx.frames.len());
+        if valid_depth > 0 && valid_depth < cfg.max_call_depth {
+            // Walk top-down so nested `NoR69` frames beneath a `Full` / `R6Only` frame recover
+            // their exact saved `r6..r9` from the callee frame immediately above them!
+            let mut cur_r6 = ctx.regs[6];
+            let mut cur_r7 = ctx.regs[7];
+            let mut cur_r8 = ctx.regs[8];
+            let mut cur_r9 = ctx.regs[9];
+            for i in (0..valid_depth).rev() {
+                let fr = &mut ctx.frames[i];
+                let tag = fr.return_pc & ANY_FRAME_TAG_MASK;
+                if tag == 0 {
+                    cur_r6 = fr.saved_r6;
+                    cur_r7 = fr.saved_r7;
+                    cur_r8 = fr.saved_r8;
+                    cur_r9 = fr.saved_r9;
+                    continue;
+                }
+                fr.return_pc &= !ANY_FRAME_TAG_MASK;
+                if (tag & LEAF_FRAME_TAG) != 0 {
+                    fr.saved_r6 = cur_r6;
+                    fr.saved_r7 = cur_r7;
+                    fr.saved_r8 = cur_r8;
+                    fr.saved_r9 = cur_r9;
+                    fr.saved_r10 = if use_host_r10(cfg, stack_fast) {
+                        ctx.regs[10].wrapping_add(ctx.stack_bias)
+                    } else {
+                        ctx.regs[10]
+                    };
+                    if !cfg.version.manual_stack_frame_bump() {
+                        ctx.regs[10] = ctx.regs[10].wrapping_add(cfg.stack_frame_size as u64);
+                    }
+                } else if (tag & R6ONLY_FRAME_TAG) != 0 {
+                    // `fr.saved_r6` was already stored by `LBL_PUSH_R6ONLY_HELPER`!
+                    cur_r6 = fr.saved_r6;
+                    fr.saved_r7 = cur_r7;
+                    fr.saved_r8 = cur_r8;
+                    fr.saved_r9 = cur_r9;
+                    fr.saved_r10 = if use_host_r10(cfg, stack_fast) {
+                        ctx.regs[10].wrapping_add(ctx.stack_bias)
+                    } else {
+                        ctx.regs[10]
+                    };
+                    if !cfg.version.manual_stack_frame_bump() {
+                        ctx.regs[10] = ctx.regs[10].wrapping_add(cfg.stack_frame_size as u64);
+                    }
+                } else if (tag & NOR69_FRAME_TAG) != 0 {
+                    // `fr.saved_r10` and `ctx.regs[10]` are already canonical!
+                    fr.saved_r6 = cur_r6;
+                    fr.saved_r7 = cur_r7;
+                    fr.saved_r8 = cur_r8;
+                    fr.saved_r9 = cur_r9;
                 }
             }
         }

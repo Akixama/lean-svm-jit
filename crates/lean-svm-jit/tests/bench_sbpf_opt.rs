@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 
 use lean_svm_jit::sbpf::Version;
 use lean_svm_jit::sbpf_jit::{
-    tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
-    CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM,
+    small_tlb_bucket, tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode,
+    SbpfJitContext, TlbEntry, CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM,
 };
 use lean_svm_jit::x64::{self, Insn as X64Insn, Reg};
 
@@ -174,7 +174,9 @@ fn verify_x64_and_fp(name: &str, bytes: &[u8]) {
             | X64Insn::LeaDisp64(Reg::Rbp, _, _)
             | X64Insn::LeaSib64(Reg::Rbp, _, _, _, _)
             | X64Insn::AddRegMem64(Reg::Rbp, _, _)
-            | X64Insn::SubRegMem64(Reg::Rbp, _, _) => {
+            | X64Insn::AddRegMemSib64(Reg::Rbp, _, _, _)
+            | X64Insn::SubRegMem64(Reg::Rbp, _, _)
+            | X64Insn::SubRegMemSib64(Reg::Rbp, _, _, _) => {
                 panic!("{name}: illegal write to host frame pointer rbp at offset {ioff}: {insn:?}");
             }
             _ => {}
@@ -2262,5 +2264,456 @@ fn adversarial_round4_r6stack_r6r7_internal_exit_and_rcx_rce() {
         assert_eq!(rc_cold, SbpfExitCode::Ok);
         assert_eq!(ctx_cold.regs[0], 350, "cold RCE rejoin MUST synchronize Rcx == host_r10!");
         assert_eq!(1000 - ctx_cold.cu_remaining, 10);
+    }
+}
+
+/// Round 5 adversarial regression suite:
+/// 1. SIB `[R15 + Rcx + disp]` memory & RCE resolvers across Fixed (heap), L1, L2, and OOB/RO miss.
+/// 2. Cold-noreturn `0x85` (`call abort`) predecessor before `PureLeaf` + `NoopExit` callees, AND
+///    non-cold `0x85` fallthrough safety.
+/// 3. Inline 4-insn `memcpy` & 5-insn `memset` wrappers: hot path, `CallDepthExceeded`, pre-syscall
+///    OOC, post-syscall OOC (`cu=0` & `cu=1` + exact resume), and `SyscallError` (`next_pc == sys_pc`).
+#[test]
+fn adversarial_round5_sib_mem_cold_pred_and_inline_memcpy_wrapper() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 4,
+        text_vaddr: 0x1_0000_0120,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    const HEAP: u64 = 0x3_0000_0000;
+    let mut stack = vec![0u8; 16 * 4096];
+
+    // 1. SIB memory & RCE resolvers across Fixed (heap), L1, and L2 (both W=1 and W=8, R & W)!
+    {
+        // pc 0: ldxb  r4, [r1+0]       (single B1 read -> LBL_MEM_R_1)
+        // pc 1: stxb  [r2+0], r4       (single B1 write -> LBL_MEM_W_1)
+        // pc 2: ldxdw r5, [r3+0]       (RCE window on r3: B8 R+W -> LBL_RCE_RESOLVE_W)
+        // pc 3: add   r5, r4
+        // pc 4: stxdw [r3+8], r5
+        // pc 5: mov   r0, r5
+        // pc 6: exit
+        let t_sib = pack(&[
+            enc(0x71, 4, 1, 0, 0),
+            enc(0x73, 2, 4, 0, 0),
+            enc(0x79, 5, 3, 0, 0),
+            enc(0x0f, 5, 4, 0, 0),
+            enc(0x7b, 3, 5, 8, 0),
+            enc(0xbf, 0, 5, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_sib, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round5_sib_mem_and_rce", prog.machine_code_bytes());
+
+        let mut heap = vec![0u8; 64];
+        heap[0] = 7;
+        heap[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut b1 = vec![0u8; 64];
+        b1[0] = 11;
+        b1[16..24].copy_from_slice(&200u64.to_le_bytes());
+        let mut b2 = vec![0u8; 64];
+        b2[0] = 13;
+        b2[16..24].copy_from_slice(&300u64.to_le_bytes());
+
+        // 1a. Fixed (heap) + L1 + L2 (put A2 ONLY in small_tlb, clear L1 entry for A2!)
+        let mut regs = [0u64; 11];
+        regs[1] = HEAP;        // Fixed B1 read
+        regs[2] = A1;          // L1 B1 write
+        regs[3] = A2 + 16;     // L2 RCE B8 R+W
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx.fixed_regions[3] = TlbEntry {
+            vaddr: HEAP,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        // Evict A2 from L1 TLB so `r3` MUST hit L2 `small_tlb` via SIB!
+        ctx.tlb[tlb_bucket(A2)] = TlbEntry::default();
+        ctx.small_tlb[small_tlb_bucket(A2 + 16)] = TlbEntry {
+            vaddr: A2,
+            read_len: b2.len() as u64,
+            write_len: b2.len() as u64,
+            host_ptr: b2.as_mut_ptr() as u64,
+        };
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_sib, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(b1[0], 7);
+        assert_eq!(ctx.regs[0], 307);
+        assert_eq!(u64::from_le_bytes(b2[24..32].try_into().unwrap()), 307);
+
+        // 1b. Swap roles: L2 B1 read, Fixed B1 write, Fixed RCE B8 R+W!
+        regs[1] = A2;          // L2 B1 read (13)
+        regs[2] = HEAP + 1;    // Fixed B1 write
+        regs[3] = HEAP + 16;   // Fixed RCE B8 R+W (100 + 13 = 113)
+        let mut ctx2 = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx2.fixed_regions[3] = TlbEntry {
+            vaddr: HEAP,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        ctx2.tlb[tlb_bucket(A2)] = TlbEntry::default();
+        ctx2.small_tlb[small_tlb_bucket(A2)] = TlbEntry {
+            vaddr: A2,
+            read_len: b2.len() as u64,
+            write_len: b2.len() as u64,
+            host_ptr: b2.as_mut_ptr() as u64,
+        };
+        let rc2 = unsafe {
+            prog.run_with_text(&mut ctx2, 0, &t_sib, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc2, SbpfExitCode::Ok);
+        assert_eq!(heap[1], 13);
+        assert_eq!(ctx2.regs[0], 113);
+        assert_eq!(u64::from_le_bytes(heap[24..32].try_into().unwrap()), 113);
+    }
+
+    // 2. Cold-noreturn `0x85` (`call abort`) predecessor before `PureLeaf` & `NoopExit`, PLUS
+    //    non-cold `0x85` fallthrough safety!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        let h_leaf = 0x5101u32;
+        let h_noop = 0x5102u32;
+        let h_fall = 0x5103u32;
+        // pc 0: jeq r1, 0, +4       (-> pc 5: cold abort!)
+        // pc 1: call h_leaf (pc 6)  (preceded by cold `call abort` at pc 5 -> MUST be PureLeaf!)
+        // pc 2: call h_noop (pc 10) (preceded by cold `call abort` at pc 9 -> MUST be NoopExit!)
+        // pc 3: call h_fall (pc 12) (preceded by HOT `call h_noop` at pc 11 -> MUST fall through safely!)
+        // pc 4: exit
+        // pc 5: call abort          (cold noreturn predecessor of pc 6!)
+        // pc 6: mov r0, r1          (PureLeaf!)
+        // pc 7: add r0, 42
+        // pc 8: exit
+        // pc 9: call abort          (cold noreturn predecessor of pc 10!)
+        // pc 10: exit               (NoopExit!)
+        // pc 11: call h_noop        (HOT predecessor that falls through into pc 12!)
+        // pc 12: add r0, 100        (callee h_fall - also entered by fallthrough from pc 11!)
+        // pc 13: exit
+        let t_cold_pred = pack(&[
+            enc(0x15, 1, 0, 4, 0),
+            enc(0x85, 0, 0, 0, h_leaf as i32),
+            enc(0x85, 0, 0, 0, h_noop as i32),
+            enc(0x85, 0, 0, 0, h_fall as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, abort_h as i32),
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x07, 0, 0, 0, 42),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, abort_h as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, h_noop as i32),
+            enc(0x07, 0, 0, 0, 100),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let lookup_int = |h: u32| match h {
+            x if x == h_leaf => Some(6usize),
+            x if x == h_noop => Some(10usize),
+            x if x == h_fall => Some(11usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_cold_pred, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("round5_cold_pred_shrinkwrap", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let helpers = prog.debug_helper_offsets();
+        let push_frame_off = helpers.iter().find(|&&(n, _)| n == "PUSH_FRAME").unwrap().1;
+        let push_leaf_off = helpers.iter().find(|&&(n, _)| n == "PUSH_LEAF").unwrap().1;
+        let mut full_pushes = 0u32;
+        let mut leaf_pushes = 0u32;
+        let (rc, _) = unsafe {
+            prog.run_with_text_profiled(
+                &mut ctx,
+                0,
+                &t_cold_pred,
+                &is_sys,
+                &lookup_int,
+                fail_on_miss_trampoline,
+                |off, _| {
+                    if off as u32 == push_frame_off {
+                        full_pushes += 1;
+                    } else if off as u32 == push_leaf_off {
+                        leaf_pushes += 1;
+                    }
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 152); // 10 + 42 + 100
+        assert_eq!(leaf_pushes, 1, "pc=6 after cold `call abort` MUST use PUSH_LEAF!");
+        // pc=10 is inlined NoopExit (0 pushes!), pc=11 (`h_fall`) uses 1 shrink-wrapped/full push
+        assert!(full_pushes <= 1, "expected <=1 full push (only h_fall), got {full_pushes}");
+        // Exact CU: pc 0,1 (2) + leaf 6,7,8 (3) + pc 2 (1) + noop 10 (1) + pc 3 (1) + h_fall 11 (1) + noop 10 (1) + 12,13 (2) + pc 4 (1) = 13
+        assert_eq!(1000 - ctx.cu_remaining, 13);
+    }
+
+    // 3. Inline 4-insn `memcpy` & 5-insn `memset` wrappers (hot path, CallDepthExceeded, pre/post OOC, SyscallError)!
+    {
+        let memcpy_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcpy;
+        let memset_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memset;
+        let h_memcpy_wrap = 0x5201u32;
+        let h_memset_wrap = 0x5202u32;
+        let h_rec = 0x5203u32;
+
+        // Custom trampoline implementing `sol_memcpy_` (costs 10 CU, errors if r3 > 64) and `sol_memset_` (costs 10 CU).
+        unsafe extern "C" fn mem_sys_trampoline(ctx_ptr: u64) -> u32 {
+            let ctx = &mut *(ctx_ptr as *mut SbpfJitContext);
+            if ctx.cb_kind != 0 {
+                return 1;
+            }
+            let h = ctx.syscall_or_op as u32;
+            let dst_va = ctx.regs[1];
+            let arg2 = ctx.regs[2];
+            let len = ctx.regs[3] as usize;
+            ctx.cu_remaining -= 10;
+            if ctx.cu_remaining < 0 {
+                ctx.cu_remaining = 0;
+                ctx.exit_code = SbpfExitCode::OutOfCompute as u32;
+                return 1;
+            }
+            if len > 64 {
+                ctx.exit_code = SbpfExitCode::SyscallError as u32;
+                return 1;
+            }
+            let map = &*(ctx.user_data as *const TestMemMap);
+            let resolve = |va: u64, n: usize| -> Option<*mut u8> {
+                for &(rva, ptr, rlen, _) in &map.regions {
+                    if va >= rva && (va - rva) as usize + n <= rlen {
+                        return Some(ptr.add((va - rva) as usize));
+                    }
+                }
+                None
+            };
+            if h == lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcpy {
+                let (Some(d), Some(s)) = (resolve(dst_va, len), resolve(arg2, len)) else {
+                    ctx.exit_code = SbpfExitCode::SyscallError as u32;
+                    return 1;
+                };
+                std::ptr::copy_nonoverlapping(s, d, len);
+                ctx.regs[0] = 0;
+                0
+            } else if h == lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memset {
+                let Some(d) = resolve(dst_va, len) else {
+                    ctx.exit_code = SbpfExitCode::SyscallError as u32;
+                    return 1;
+                };
+                std::ptr::write_bytes(d, arg2 as u8, len);
+                ctx.regs[0] = 0;
+                0
+            } else {
+                ctx.exit_code = SbpfExitCode::SyscallError as u32;
+                1
+            }
+        }
+
+        // pc 0: mov r6, 0x1234        (caller saves sentinel in r6!)
+        // pc 1: call h_memcpy_wrap    (copies r3 bytes from r2 -> r1, returns r0 = r1)
+        // pc 2: exit
+        // pc 3..6: 4-insn memcpy wrapper (`mov r6, r1; call sol_memcpy_; mov r0, r6; exit`)
+        // pc 7..11: 5-insn memset wrapper (`mov r6, r1; and64 r2, 255; call sol_memset_; mov r0, r6; exit`)
+        // pc 12: mov r6, 0x5678       (entry for memset test)
+        // pc 13: call h_memset_wrap
+        // pc 14: exit
+        // pc 15: jeq r4, 0, +2        (recursive helper to reach max_call_depth - 1 then call memcpy_wrap!)
+        // pc 16: sub r4, 1
+        // pc 17: call h_rec (-> 15)
+        // pc 18: exit
+        // pc 19: call h_memcpy_wrap   (called at depth = max_call_depth - 1 -> CallDepthExceeded!)
+        // pc 20: exit
+        let t_mw = pack(&[
+            enc(0xb7, 6, 0, 0, 0x1234),
+            enc(0x85, 0, 0, 0, h_memcpy_wrap as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 3: memcpy wrapper
+            enc(0xbf, 6, 1, 0, 0),
+            enc(0x85, 0, 0, 0, memcpy_h as i32),
+            enc(0xbf, 0, 6, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 7: memset wrapper
+            enc(0xbf, 6, 1, 0, 0),
+            enc(0x57, 2, 0, 0, 255),
+            enc(0x85, 0, 0, 0, memset_h as i32),
+            enc(0xbf, 0, 6, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 12: memset caller
+            enc(0xb7, 6, 0, 0, 0x5678),
+            enc(0x85, 0, 0, 0, h_memset_wrap as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // pc 15: recursive depth-test caller
+            enc(0x15, 4, 0, 3, 0),
+            enc(0x17, 4, 0, 0, 1),
+            enc(0x85, 0, 0, 0, h_rec as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, h_memcpy_wrap as i32),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let is_sys = |h: u32| h == memcpy_h || h == memset_h;
+        let lookup_int = |h: u32| match h {
+            x if x == h_memcpy_wrap => Some(3usize),
+            x if x == h_memset_wrap => Some(7usize),
+            x if x == h_rec => Some(15usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_mw, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("round5_inline_memcpy_memset_wrapper", prog.machine_code_bytes());
+
+        let mut dst = vec![0u8; 64];
+        let mut src: Vec<u8> = (10u8..74).collect();
+        let mem_map = TestMemMap {
+            regions: vec![
+                (A1, dst.as_mut_ptr(), dst.len(), true),
+                (A2, src.as_mut_ptr(), src.len(), false),
+            ],
+        };
+
+        // 3a. Hot memcpy wrapper: 0 PUSH_R6ONLY calls, exact bytes, r0 == A1, r6 == 0x1234, exact CU = 2 + 2 + 10 + 2 + 1 = 17!
+        let helpers = prog.debug_helper_offsets();
+        let push_r6only_off = helpers.iter().find(|&&(n, _)| n == "PUSH_R6ONLY").unwrap().1;
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 16;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let mut r6only_pushes = 0u32;
+        let (rc, _) = unsafe {
+            prog.run_with_text_profiled(
+                &mut ctx,
+                0,
+                &t_mw,
+                &is_sys,
+                &lookup_int,
+                mem_sys_trampoline,
+                |off, _| {
+                    if off as u32 == push_r6only_off {
+                        r6only_pushes += 1;
+                    }
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(r6only_pushes, 0, "hot memcpy wrapper MUST be inlined (0 PUSH_R6ONLY)!");
+        assert_eq!(&dst[..16], &src[..16]);
+        assert_eq!(ctx.regs[0], A1);
+        assert_eq!(ctx.regs[6], 0x1234);
+        assert_eq!(1000 - ctx.cu_remaining, 17);
+
+        // 3b. Hot memset wrapper (`and64 r2, 255` with high bits in r2 = 0xDEAD_00AB!):
+        let prog_ms = SbpfCompiledProgram::compile(cfg, &t_mw, 12, &is_sys, &lookup_int).unwrap();
+        regs[1] = A1;
+        regs[2] = 0xDEAD_00AB;
+        regs[3] = 20;
+        let mut ctx_ms = make_ctx(1000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_ms.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_ms = unsafe {
+            prog_ms
+                .run_with_text(&mut ctx_ms, 12, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ms, SbpfExitCode::Ok);
+        assert!(dst[..20].iter().all(|&b| b == 0xAB));
+        assert_eq!(ctx_ms.regs[0], A1);
+        assert_eq!(ctx_ms.regs[2], 0xAB, "and64 r2, 255 must clear upper bits of r2!");
+        assert_eq!(ctx_ms.regs[6], 0x5678);
+        assert_eq!(1000 - ctx_ms.cu_remaining, 18); // 2 + 3 + 10 + 2 + 1 = 18
+
+        // 3c. Pre-syscall OOC (`cu = 3`: caller uses 2, wrapper `mov r6, r1` uses 1, OOC at `call sol_memcpy_` pc=4!):
+        dst.fill(0);
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 8;
+        let mut ctx_pre = make_ctx(3, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_pre.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_pre = unsafe {
+            prog.run_with_text(&mut ctx_pre, 0, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_pre, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_pre.cu_remaining, 0);
+        assert_eq!(ctx_pre.call_depth, 1);
+        assert_eq!(ctx_pre.next_pc, 4);
+        assert_eq!(ctx_pre.regs[6], A1);
+        assert_eq!(ctx_pre.frames[0].saved_r6, 0x1234);
+
+        // 3d. Post-syscall OOC (`cu = 14`: caller 2 + pre 2 + syscall 10 = 14 -> cu=0 at `mov r0, r6` pc=5!):
+        dst.fill(0);
+        let mut ctx_post0 = make_ctx(14, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_post0.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_post0 = unsafe {
+            prog.run_with_text(&mut ctx_post0, 0, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_post0, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_post0.cu_remaining, 0);
+        assert_eq!(ctx_post0.call_depth, 1);
+        assert_eq!(ctx_post0.next_pc, 5);
+        assert_eq!(ctx_post0.regs[0], 0, "r0 must be syscall return value 0 before pc=5 executes!");
+        assert_eq!(ctx_post0.regs[6], A1);
+        assert_eq!(ctx_post0.frames[0].saved_r6, 0x1234);
+        assert_eq!(&dst[..8], &src[..8]);
+        // Resume from pc=5 to completion!
+        ctx_post0.cu_remaining = 100;
+        let rc_res0 = unsafe {
+            prog.run_with_text(&mut ctx_post0, 5, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res0, SbpfExitCode::Ok);
+        assert_eq!(ctx_post0.regs[0], A1);
+        assert_eq!(ctx_post0.regs[6], 0x1234);
+        assert_eq!(ctx_post0.call_depth, 0);
+
+        // 3e. Post-syscall OOC (`cu = 15`: executes `mov r0, r6`, OOC at `exit` pc=6!):
+        dst.fill(0);
+        let mut ctx_post1 = make_ctx(15, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_post1.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_post1 = unsafe {
+            prog.run_with_text(&mut ctx_post1, 0, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_post1, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_post1.cu_remaining, 0);
+        assert_eq!(ctx_post1.call_depth, 1);
+        assert_eq!(ctx_post1.next_pc, 6);
+        assert_eq!(ctx_post1.regs[0], A1);
+        assert_eq!(ctx_post1.regs[6], A1);
+
+        // 3f. SyscallError inside inlined memcpy (len = 99 > 64 -> exact SyscallError at sys_pc = 4!):
+        regs[3] = 99;
+        let mut ctx_err = make_ctx(1000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_err.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_err = unsafe {
+            prog.run_with_text(&mut ctx_err, 0, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_err, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_err.next_pc, 4);
+        assert_eq!(1000 - ctx_err.cu_remaining, 14); // caller 2 + pre 2 + syscall 10
+
+        // 3g. CallDepthExceeded at max_call_depth = 4 (enter pc=15 with r4=3 -> 3 recursive calls -> depth 3 -> call memcpy_wrap at pc=19 traps!):
+        let prog_dep = SbpfCompiledProgram::compile(cfg, &t_mw, 15, &is_sys, &lookup_int).unwrap();
+        regs[3] = 8;
+        regs[4] = 3;
+        let mut ctx_dep = make_ctx(1000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_dep.user_data = (&mem_map as *const TestMemMap) as *mut std::ffi::c_void;
+        let rc_dep = unsafe {
+            prog_dep
+                .run_with_text(&mut ctx_dep, 15, &t_mw, &is_sys, &lookup_int, mem_sys_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_dep, SbpfExitCode::CallDepthExceeded);
+        assert_eq!(ctx_dep.call_depth, 4);
+        assert_eq!(ctx_dep.next_pc, 19);
     }
 }

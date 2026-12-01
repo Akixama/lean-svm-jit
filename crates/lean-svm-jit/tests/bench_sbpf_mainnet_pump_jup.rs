@@ -922,8 +922,15 @@ impl SbpfMainnetEngine {
                                             }
                                         }
                                     }
-                                    // Classify tier hits by AddRegMem64 offset (7512=fixed, 3408=L1, 5456=L2)
-                                    if let X64Insn::AddRegMem64(Reg::Rax, Reg::Rcx, disp) = insn {
+                                    // Classify tier hits by AddRegMem{,Sib}64 offset (fixed, L1, L2)
+                                    let hit_disp = match insn {
+                                        X64Insn::AddRegMem64(Reg::Rax, Reg::Rcx, disp)
+                                        | X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, disp) => {
+                                            Some(disp)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(disp) = hit_disp {
                                         let is_rce = name.starts_with("RCE_");
                                         if disp == lean_svm_jit::sbpf_jit::CTX_FIXED_REGIONS_OFF + 24 {
                                             if is_rce { local_prof.rce_fixed_hits += 1; } else { local_prof.mem_fixed_hits += 1; }

@@ -721,3 +721,72 @@ fn diff_fuzz_self_compiled_so_against_litesvm() {
         "[diff-fuzz-so] 100/100 random sBPF v3 programs matched real litesvm byte-for-byte via self-compiled libleansvm_jit.so! (ok={ok_count}, trapped={err_count}, 0 divergences)"
     );
 }
+
+/// Normalizes an error's Debug form to the bare `InstructionError` variant name, so the JIT's
+/// `ExecError` and LiteSVM's `TransactionError::InstructionError(0, ..)` can be compared exactly.
+fn normalize_instruction_error(s: &str) -> String {
+    let s = s
+        .strip_prefix("InstructionError(0, ")
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(s);
+    s.strip_prefix("Builtin(")
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or(s)
+        .to_string()
+}
+
+/// A program that returns a non-zero `r0` must fail with the same `InstructionError` as Agave:
+/// builtin `ProgramError`s (`n << 32`) decode to their named variant, `CUSTOM_ZERO` to `Custom(0)`,
+/// low codes to `Custom(n)`, and anything else to `InvalidError`.
+#[test]
+fn diff_program_return_errors_match_litesvm() {
+    let mut cases: Vec<(String, u32, u32)> = Vec::new(); // (label, hi, lo) => r0 = hi << 32 | lo
+    for hi in 1..=27u32 {
+        cases.push((format!("builtin_{hi}"), hi, 0));
+    }
+    cases.push(("custom_7".into(), 0, 7));
+    cases.push(("custom_u16_max".into(), 0, 0xFFFF));
+    cases.push(("custom_zero_with_low_bits".into(), 1, 5));
+    cases.push(("builtin_with_low_bits".into(), 24, 1));
+    cases.push(("high_unknown".into(), 0x7FFF, 0));
+
+    for (label, hi, lo) in cases {
+        let mut text = vec![
+            insn(0xb7, 0, 0, 0, hi as i32), // mov64 r0, hi
+            insn(0x67, 0, 0, 0, 32),        // lsh64 r0, 32
+        ];
+        if lo != 0 {
+            text.push(insn(0xb7, 1, 0, 0, lo as i32)); // mov64 r1, lo
+            text.push(insn(0x4f, 0, 1, 0, 0)); // or64 r0, r1
+        }
+        text.push(insn(0x95, 0, 0, 0, 0)); // exit
+        let elf = build_sbpf_v3_elf(&text.concat(), &[]);
+
+        let prog_id = Address::new_from_array([0xAA; 32]);
+        let payer = Keypair::new();
+        let payer_pk = payer.pubkey();
+        let ix = Instruction { program_id: prog_id, accounts: vec![], data: vec![] };
+
+        let mut ref_svm = RefLiteSVM::new();
+        ref_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
+        ref_svm.add_program(prog_id, &elf).unwrap();
+        let msg = Message::new_with_blockhash(&[ix.clone()], Some(&payer_pk), &ref_svm.latest_blockhash());
+        let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&payer]).unwrap();
+        let ref_err = ref_svm.send_transaction(tx).expect_err("reference must reject").err;
+        let ref_norm = normalize_instruction_error(&format!("{ref_err:?}"));
+
+        for mode in [JitMode::Eager, JitMode::OnTheFly] {
+            let mut jit_svm = JitLiteSVM::new().with_jit_mode(mode);
+            jit_svm.airdrop(&payer_pk, 10_000_000_000).unwrap();
+            jit_svm.add_program(prog_id, &elf).unwrap();
+            let msg = Message::new_with_blockhash(&[ix.clone()], Some(&payer_pk), &jit_svm.latest_blockhash());
+            let tx = VersionedTransaction::try_new(VersionedMessage::Legacy(msg), &[&payer]).unwrap();
+            let jit_err = jit_svm.send_transaction(tx).expect_err("jit must reject").err;
+            let jit_norm = normalize_instruction_error(&format!("{jit_err:?}"));
+            assert_eq!(
+                jit_norm, ref_norm,
+                "[{label} / {mode:?}] r0={hi:#x}<<32|{lo:#x}: jit={jit_err:?} ref={ref_err:?}"
+            );
+        }
+    }
+}

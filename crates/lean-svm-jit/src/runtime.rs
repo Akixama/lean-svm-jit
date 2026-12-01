@@ -29,7 +29,12 @@ pub const DEFAULT_FEE_PER_SIG: u64 = 5_000;
 pub enum ExecError {
     ProgramNotFound,
     InvalidProgram(VerifyError),
+    /// A program-defined error code (upper 32 bits clear), as Agave's `InstructionError::Custom`.
     Custom(u64),
+    /// A builtin `ProgramError` returned by the program in `r0` (`code << 32`).
+    Builtin(BuiltinError),
+    /// A non-zero `r0` that is neither a custom code nor a known builtin (Agave: `InvalidError`).
+    InvalidError,
     OutOfCompute,
     DivByZeroOrOverflow,
     AccessViolation,
@@ -62,6 +67,81 @@ fn bundled_ptoken_program(mode: JitMode) -> Arc<JitProgram> {
         Arc::new(jit_prog)
     })
     .clone()
+}
+
+/// Builtin program errors encoded in a program's `r0` return value as `code << 32`.
+/// Codes and names mirror `solana-program-error` / `solana-instruction-error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinError {
+    InvalidArgument,
+    InvalidInstructionData,
+    InvalidAccountData,
+    AccountDataTooSmall,
+    InsufficientFunds,
+    IncorrectProgramId,
+    MissingRequiredSignature,
+    AccountAlreadyInitialized,
+    UninitializedAccount,
+    NotEnoughAccountKeys,
+    AccountBorrowFailed,
+    MaxSeedLengthExceeded,
+    InvalidSeeds,
+    BorshIoError,
+    AccountNotRentExempt,
+    UnsupportedSysvar,
+    IllegalOwner,
+    MaxAccountsDataAllocationsExceeded,
+    InvalidRealloc,
+    MaxInstructionTraceLengthExceeded,
+    BuiltinProgramsMustConsumeComputeUnits,
+    InvalidAccountOwner,
+    ArithmeticOverflow,
+    Immutable,
+    IncorrectAuthority,
+}
+
+impl ExecError {
+    /// Decode a non-zero program return value exactly as Agave's `InstructionError::from(u64)`.
+    pub fn from_program_return(code: u64) -> ExecError {
+        use BuiltinError::*;
+        if code >> 32 == 0 {
+            return ExecError::Custom(code);
+        }
+        // Builtin codes are exact (`n << 32`): stray low bits make it an invalid error, as in Agave.
+        if code & 0xFFFF_FFFF != 0 {
+            return ExecError::InvalidError;
+        }
+        let builtin = match code >> 32 {
+            1 => return ExecError::Custom(0), // CUSTOM_ZERO
+            2 => InvalidArgument,
+            3 => InvalidInstructionData,
+            4 => InvalidAccountData,
+            5 => AccountDataTooSmall,
+            6 => InsufficientFunds,
+            7 => IncorrectProgramId,
+            8 => MissingRequiredSignature,
+            9 => AccountAlreadyInitialized,
+            10 => UninitializedAccount,
+            11 => NotEnoughAccountKeys,
+            12 => AccountBorrowFailed,
+            13 => MaxSeedLengthExceeded,
+            14 => InvalidSeeds,
+            15 => BorshIoError,
+            16 => AccountNotRentExempt,
+            17 => UnsupportedSysvar,
+            18 => IllegalOwner,
+            19 => MaxAccountsDataAllocationsExceeded,
+            20 => InvalidRealloc,
+            21 => MaxInstructionTraceLengthExceeded,
+            22 => BuiltinProgramsMustConsumeComputeUnits,
+            23 => InvalidAccountOwner,
+            24 => ArithmeticOverflow,
+            25 => Immutable,
+            26 => IncorrectAuthority,
+            _ => return ExecError::InvalidError,
+        };
+        ExecError::Builtin(builtin)
+    }
 }
 
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
@@ -296,7 +376,7 @@ impl SvmEngine {
             } else {
                 None
             };
-            let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::Custom)?;
+            let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::from_program_return)?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -581,7 +661,7 @@ impl SvmEngine {
         let out = match exit_code {
             ExitCode::Ok => {
                 if ctx.regs[0] != 0 {
-                    Err(ExecError::Custom(ctx.regs[0]))
+                    Err(ExecError::from_program_return(ctx.regs[0]))
                 } else {
                     deserialize_parameters(program_id, &ser, accounts)
                         .map_err(ExecError::RuntimeViolation)
@@ -615,7 +695,7 @@ impl SvmEngine {
                 if let Some(e) = cpi_exec_err {
                     Err(e)
                 } else if let Some(c) = custom_err {
-                    Err(ExecError::Custom(c))
+                    Err(ExecError::from_program_return(c))
                 } else {
                     Err(ExecError::SyscallAbort)
                 }

@@ -441,6 +441,10 @@ unsafe extern "C" fn sbpf_mainnet_trampoline(ctx_ptr: u64) -> u32 {
 
 impl SbpfMainnetEngine {
     fn new(fix: &MainnetFixture) -> Self {
+        Self::new_with_mode(fix, false)
+    }
+
+    fn new_with_mode(fix: &MainnetFixture, lazy: bool) -> Self {
         let mut clock = ClockData::default();
         clock.slot = fix.slot;
         clock.unix_timestamp = fix.block_time;
@@ -499,14 +503,15 @@ impl SbpfMainnetEngine {
                 stack_frame_size: STACK_FRAME_SIZE,
             };
             let t0 = Instant::now();
-            let compiled = SbpfCompiledProgram::compile(
+            let compiled = SbpfCompiledProgram::compile_with_mode(
                 cfg,
                 &text,
                 elf.entry_pc,
+                lazy,
                 &|h| engine.syscalls.contains(&h),
                 &|h| internal_targets.get(&h).copied(),
             )
-            .expect("SbpfCompiledProgram::compile");
+            .expect("SbpfCompiledProgram::compile_with_mode");
             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let code_bytes = compiled.machine_code_length();
             let hot_code_bytes = compiled.hot_code_length();
@@ -1153,13 +1158,29 @@ fn verify_and_report(label: &str, name: &str) {
 
     assert_eq!(
         sbpf_cu, agave_cu,
-        "[{label}] SbpfCompiledProgram CU ({sbpf_cu}) != Agave CU ({agave_cu})!"
+        "[{label}] SbpfCompiledProgram (Eager) CU ({sbpf_cu}) != Agave CU ({agave_cu})!"
     );
+
+    // Also execute the EXACT same real mainnet transaction via `LazySbpfArena` (`lazy: true`)
+    // and assert 0 CU delta + bit-exact accounts vs Agave `litesvm`!
+    let mut lazy_engine = SbpfMainnetEngine::new_with_mode(&fix, true);
+    let lazy_cu = lazy_engine.execute_tx(&fix);
+    assert_eq!(
+        lazy_cu, agave_cu,
+        "[{label}] SbpfCompiledProgram (LazySbpfArena) CU ({lazy_cu}) != Agave CU ({agave_cu})!"
+    );
+    let lazy_batches: usize = lazy_engine
+        .prog_order
+        .iter()
+        .map(|k| lazy_engine.programs[k].compiled.lazy_batch_count())
+        .sum();
+    assert!(lazy_batches > 0, "[{label}] LazySbpfArena must compile >= 1 lazy batch!");
 
     let mut checked = 0usize;
     for pk in &fix.all_non_prog_keys {
         let ag = agave.get_account(pk);
         let ln = engine.accounts.get(&pk.to_bytes());
+        let lz = lazy_engine.accounts.get(&pk.to_bytes());
         match (ag, ln) {
             (None, None) => {}
             (Some(a), Some(l)) if a.lamports == 0 && l.lamports == 0 => {}
@@ -1167,8 +1188,10 @@ fn verify_and_report(label: &str, name: &str) {
             (None, Some(l)) if l.lamports == 0 => {}
             (Some(a), Some(l)) if a.executable && l.executable => {}
             (Some(a), Some(l)) => {
+                let z = lz.unwrap_or_else(|| panic!("[{label}] Lazy missing live account {pk}"));
                 if *pk != fix.payer {
                     assert_eq!(l.lamports, a.lamports, "[{label}] lamports mismatch on {pk}");
+                    assert_eq!(z.lamports, a.lamports, "[{label}] Lazy lamports mismatch on {pk}");
                 }
                 assert_eq!(
                     l.owner,
@@ -1176,10 +1199,22 @@ fn verify_and_report(label: &str, name: &str) {
                     "[{label}] owner mismatch on {pk}"
                 );
                 assert_eq!(
+                    z.owner,
+                    a.owner.to_bytes(),
+                    "[{label}] Lazy owner mismatch on {pk}"
+                );
+                assert_eq!(
                     l.data,
                     a.data,
                     "[{label}] data mismatch on {pk} (sbpf={} agave={})",
                     l.data.len(),
+                    a.data.len()
+                );
+                assert_eq!(
+                    z.data,
+                    a.data,
+                    "[{label}] Lazy data mismatch on {pk} (lazy={} agave={})",
+                    z.data.len(),
                     a.data.len()
                 );
                 checked += 1;
@@ -1191,6 +1226,9 @@ fn verify_and_report(label: &str, name: &str) {
             ),
         }
     }
+    println!(
+        "  [LAZY ARENA VERIFIED] {label}: {lazy_cu} CU (delta 0 vs Agave), {checked} accounts bit-exact, {lazy_batches} lazy batches"
+    );
 
     let p = &engine.profile;
     let total = p.total_insns.max(1) as f64;

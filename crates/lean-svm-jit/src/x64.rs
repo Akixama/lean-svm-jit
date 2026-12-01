@@ -1488,11 +1488,41 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
     code: &[u8],
     ctx_ptr: u64,
     trampoline: unsafe extern "C" fn(u64) -> u32,
+    on_insn: F,
+) -> Result<u64, HardwareTrap> {
+    exec_x64_raw_inner(code.as_ptr(), code.len(), ctx_ptr, 0, trampoline, None, on_insn)
+}
+
+/// Verified x86-64 machine-code executor for simulated `DualMappedLazyArena` execution on
+/// non-`x86_64` hosts: passes `(ctx_ptr, body_addr)` in `(rdi, rsi)` and dispatches `CallReg`
+/// to either `compile_cb(rdi, rsi)` or `trampoline(rdi)` without aliasing the mutable arena tail.
+///
+/// # Safety
+/// `code_ptr..code_ptr+code_len` must remain a live allocation for the entire call, and
+/// `ctx_ptr`/`trampoline`/`compile_cb` must obey the same invariants as [`exec_x64_bytes`].
+pub unsafe fn exec_x64_lazy_arena(
+    code_ptr: *const u8,
+    code_len: usize,
+    ctx_ptr: u64,
+    body_addr: u64,
+    trampoline: unsafe extern "C" fn(u64) -> u32,
+    compile_cb: Option<unsafe extern "C" fn(u64, u64) -> u64>,
+) -> Result<u64, HardwareTrap> {
+    exec_x64_raw_inner(code_ptr, code_len, ctx_ptr, body_addr, trampoline, compile_cb, |_, _| {})
+}
+
+unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
+    code_ptr: *const u8,
+    code_len: usize,
+    ctx_ptr: u64,
+    init_rsi: u64,
+    trampoline: unsafe extern "C" fn(u64) -> u32,
+    compile_cb: Option<unsafe extern "C" fn(u64, u64) -> u64>,
     mut on_insn: F,
 ) -> Result<u64, HardwareTrap> {
     const SENTINEL_RET: u64 = 0xDEAD_BEEF_CAFE_0000;
-    let code_base = code.as_ptr() as u64;
-    let code_end = code_base + code.len() as u64;
+    let code_base = code_ptr as u64;
+    let code_end = code_base + code_len as u64;
 
     #[repr(align(16))]
     struct AlignedHostStack([u64; 1024]);
@@ -1505,6 +1535,7 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
 
     let mut regs = [0u64; 16];
     regs[Reg::Rdi as usize] = ctx_ptr;
+    regs[Reg::Rsi as usize] = init_rsi;
     regs[Reg::Rsp as usize] = stack_base + (init_sp_idx * 8) as u64;
     let mut flags = Flags::default();
     let mut rip: usize = 0;
@@ -1553,10 +1584,13 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
     };
 
     loop {
-        if rip >= code.len() {
+        if rip >= code_len {
             return Err(HardwareTrap::UndefinedOpcode(rip));
         }
-        let (insn, ilen) = decode_insn(&code[rip..]).ok_or(HardwareTrap::UndefinedOpcode(rip))?;
+        let avail = (code_len - rip).min(16);
+        let mut insn_buf = [0u8; 16];
+        std::ptr::copy_nonoverlapping(code_ptr.add(rip), insn_buf.as_mut_ptr(), avail);
+        let (insn, ilen) = decode_insn(&insn_buf[..avail]).ok_or(HardwareTrap::UndefinedOpcode(rip))?;
         on_insn(rip, insn);
         steps = steps.wrapping_add(1);
         let next_rip = rip + ilen;
@@ -1986,10 +2020,16 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
                 }
                 rip = (target - code_base) as usize;
             }
-            Insn::CallReg(_r) => {
+            Insn::CallReg(r) => {
                 // Verify 16-byte System V stack alignment before calling host trampoline!
                 if regs[Reg::Rsp as usize] % 16 != 0 {
                     return Err(HardwareTrap::StackFault(pc));
+                }
+                if let Some(cb) = compile_cb {
+                    if regs[r as usize] == cb as usize as u64 {
+                        regs[Reg::Rax as usize] = cb(regs[Reg::Rdi as usize], regs[Reg::Rsi as usize]);
+                        continue;
+                    }
                 }
                 let res = trampoline(regs[Reg::Rdi as usize]);
                 regs[Reg::Rax as usize] = res as u64;
@@ -2979,6 +3019,26 @@ impl DualMappedLazyArena {
         }
     }
 
+    /// Actual padded byte cursor of emitted executable code (`>= code_bytes()`).
+    /// Always use this (not `code_bytes()`) when bounds-checking arena-relative offsets!
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { used, .. } => *used,
+            LazyArenaBacking::Monotonic(m) => m.sealed_end(),
+        }
+    }
+
+    #[inline]
+    pub fn cap_bytes(&self) -> usize {
+        match &self.backing {
+            #[cfg(target_os = "linux")]
+            LazyArenaBacking::Dual { cap, .. } => *cap,
+            LazyArenaBacking::Monotonic(m) => m.cap,
+        }
+    }
+
     #[inline]
     pub fn mapped_bytes(&self) -> usize {
         match &self.backing {
@@ -3049,6 +3109,11 @@ impl DualMappedLazyArena {
                         );
                     }
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    if !incoming_patches.is_empty() {
+                        // Intel SDM Vol. 3A §9.1.3: serialize instruction fetch after modifying
+                        // code through a distinct virtual alias (`rw_ptr` vs `rx_ptr`).
+                        let _ = core::arch::x86_64::__cpuid(0);
+                    }
                     *used = off + len;
                     *code_bytes += total_len;
                     Ok((dst_rx, false))
@@ -3136,6 +3201,9 @@ impl DualMappedLazyArena {
                         );
                     }
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    if !incoming_patches.is_empty() {
+                        let _ = core::arch::x86_64::__cpuid(0);
+                    }
                     *used = off + len;
                     *code_bytes += code.len();
                     Ok((dst_rx, false))
@@ -3189,6 +3257,144 @@ impl Drop for FixedNativeArena {
     fn drop(&mut self) {
         unsafe {
             raw_mmap::munmap(self.ptr as *mut std::ffi::c_void, self.cap);
+        }
+    }
+}
+
+/// Pinned heap-backed simulated `DualMappedLazyArena` for non-`x86_64` hosts so the exact
+/// production `LazySbpfArena` (`compile_region_batch`, `lazy_compile_cb`, backpatching,
+/// `detect_header_mode`, multithreaded concurrency) is compiled & verified via `exec_x64_lazy_arena`
+/// on every architecture!
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+pub struct DualMappedLazyArena {
+    ptr: *mut u8,
+    used: usize,
+    code_bytes: usize,
+    cap: usize,
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+unsafe impl Send for DualMappedLazyArena {}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+impl DualMappedLazyArena {
+    pub fn new_pooled(cap_bytes: usize) -> Result<Self, &'static str> {
+        let cap = cap_bytes.max(4096);
+        let layout = std::alloc::Layout::from_size_align(cap, 16)
+            .map_err(|_| "DualMappedLazyArena layout failed")?;
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err("DualMappedLazyArena alloc failed");
+        }
+        Ok(Self {
+            ptr,
+            used: 0,
+            code_bytes: 0,
+            cap,
+        })
+    }
+
+    #[inline]
+    pub fn is_dual_mapped(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    pub fn base_addr(&self) -> u64 {
+        self.ptr as u64
+    }
+
+    #[inline]
+    pub fn code_bytes(&self) -> usize {
+        self.code_bytes
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.used
+    }
+
+    #[inline]
+    pub fn cap_bytes(&self) -> usize {
+        self.cap
+    }
+
+    #[inline]
+    pub fn mapped_bytes(&self) -> usize {
+        (self.used + 4095) & !4095
+    }
+
+    #[inline]
+    pub fn next_rx_addr(&self) -> u64 {
+        let off = (self.used + 15) & !15;
+        (self.ptr as u64) + (off as u64)
+    }
+
+    pub fn append_two_and_patch(
+        &mut self,
+        hot: &[u8],
+        cold: &[u8],
+        incoming_patches: &[(usize, usize)],
+    ) -> Result<(u64, bool), &'static str> {
+        let off = (self.used + 15) & !15;
+        let total_len = hot.len() + cold.len();
+        let len = total_len.max(1);
+        if off + len > self.cap {
+            return Ok((0, true));
+        }
+        unsafe {
+            let dst = self.ptr.add(off);
+            let rx_base = self.ptr as u64;
+            let dst_rx = rx_base + (off as u64);
+            if !hot.is_empty() {
+                std::ptr::copy_nonoverlapping(hot.as_ptr(), dst, hot.len());
+            }
+            if !cold.is_empty() {
+                std::ptr::copy_nonoverlapping(cold.as_ptr(), dst.add(hot.len()), cold.len());
+            }
+            for &(caller_rel_off, local_tgt_off) in incoming_patches {
+                debug_assert!(caller_rel_off + 4 <= off);
+                let tgt_rx = dst_rx + (local_tgt_off as u64);
+                let caller_next_ip = rx_base + (caller_rel_off as u64) + 4;
+                let disp = ((tgt_rx as i64) - (caller_next_ip as i64)) as i32;
+                std::ptr::write_unaligned(
+                    self.ptr.add(caller_rel_off) as *mut u32,
+                    (disp as u32).to_le(),
+                );
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            self.used = off + len;
+            self.code_bytes += total_len;
+            Ok((dst_rx, false))
+        }
+    }
+
+    pub fn reset_keeping_prefix(&mut self, prefix_len: usize) -> Result<bool, &'static str> {
+        if prefix_len > 0 && prefix_len <= self.cap {
+            self.used = prefix_len;
+            self.code_bytes = prefix_len;
+            Ok(true)
+        } else {
+            self.used = 0;
+            self.code_bytes = 0;
+            Ok(false)
+        }
+    }
+
+    pub fn reset(&mut self) -> Result<(), &'static str> {
+        self.used = 0;
+        self.code_bytes = 0;
+        Ok(())
+    }
+}
+
+#[cfg(not(all(target_arch = "x86_64", unix)))]
+impl Drop for DualMappedLazyArena {
+    fn drop(&mut self) {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, 16) {
+            unsafe {
+                std::alloc::dealloc(self.ptr, layout);
+            }
         }
     }
 }

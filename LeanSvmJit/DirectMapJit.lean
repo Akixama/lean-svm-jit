@@ -8,10 +8,13 @@
   - `emitLoopPreheader*` (overflow/carry-guarded loop span & base computation)
   - `emitFastLoopMemAccess` (hoisted loop body `mov/add/load|store` using `rdx = host_bias`)
   - `emitRmwWriteGuard` (per-block `last_mem_rax` RMW CSE `test rdx, rdx; jnz` write guard)
-  - `emitDirectHostStackAccess` (direct `[rbp + off]` host-stack load/store)
+  - `emitDirectHostStackAccess` (reference direct `[rbp + off]` host-stack load/store model;
+    shipping `sbpf_jit.rs` preserves canonical System V `rbp` FP and reloads `host_r10` from `[rbp - 48]`)
 
-  Mirrors `crates/lean-svm-jit/src/sbpf_jit.rs` bit-for-bit (verified by
-  `tests/conformance_and_safety.rs`). Zero external dependencies.
+  Mirrors the 9 reference Direct Mapping helpers in `crates/lean-svm-jit/src/sbpf_jit.rs`
+  (`debug_emit_direct_map_helpers`, bit-exact via `tests/conformance_and_safety.rs`). Production
+  `sbpf_jit.rs` emits faster SIB-indexed `emit_mem_resolve_fast_hot` / `emit_rce_resolve_fast_hot`
+  helpers verified directly in `tests/conformance_and_safety.rs`. Zero external dependencies.
 -/
 
 import LeanSvmJit.Sbpf

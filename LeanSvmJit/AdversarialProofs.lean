@@ -442,8 +442,8 @@ theorem jit_no_rce_spray_or_host_escape_both_modes
       rangesDisjoint hostAddr.toNat width.toNat zone.base zone.len) ∧
     -- (C) Strict W^X holds across ANY arena lifecycle sequence
     WxInvariant (wxOps.foldl WxArenaState.apply (WxArenaState.init arenaBase arenaLen)) ∧
-    -- (D) Both eager AND lazy lowering emit strictly linear bounded x86-64 items (`≤ 90` per insn)
-    ((insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0).items.size ≤
+    -- (D) Both eager AND lazy lowering emit strictly linear bounded x86-64 items (`≤ 90` per insn, incl. `stImm`)
+    ((insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0).items.size ≤
       s0.items.size + 90 * insns.length) := by
   have hCfi := jit_cfi_callx_and_ret_no_rop textVaddr callxTable validEntries hTbl
   have hWx := (jit_strict_wx_state_machine arenaBase arenaLen wxOps).1
@@ -611,8 +611,8 @@ theorem jit_tlb_cpi_ix_tx_boundary_isolation
     ========================================================================= -/
 
 /-- Bounded lazy adhoc cache model (mirrors `SbpfCompiledProgram::adhoc_cache` with hard cap
-    `MAX_ADHOC_CACHE_ENTRIES = 1024` in `sbpf_jit.rs`). -/
-def MAX_ADHOC_CACHE_ENTRIES : Nat := 1024
+    `MAX_ADHOC_CACHE_ENTRIES = 16384` in `sbpf_jit.rs`). -/
+def MAX_ADHOC_CACHE_ENTRIES : Nat := 16384
 
 /-- One insert step on the capped lazy adhoc cache: clears deterministically upon reaching cap. -/
 def cappedAdhocInsert (curLen : Nat) (isHit : Bool) : Nat :=
@@ -622,11 +622,11 @@ def cappedAdhocInsert (curLen : Nat) (isHit : Bool) : Nat :=
 
 /-- **WHOLE THEOREM 5 (`jit_adversarial_dos_bounds_both_modes`)**:
     Covers BOTH `JitMode.eager` AND `JitMode.onTheFly` against algorithmic-complexity & memory DoS:
-    1. **Anti-JIT-Bomb Linear $O(N)$ Code Size:** Lowering ANY `insns` under EITHER `mode`
-       emits `≤ 1,080 * insns.length` x86-64 bytes; any lazy chunk capped at `≤ 512` instructions
+    1. **Anti-JIT-Bomb Linear $O(N)$ Code Size:** Lowering ANY `insns` (incl. `stImm`) under EITHER
+       `mode` emits `≤ 1,080 * insns.length` x86-64 bytes; any lazy chunk capped at `≤ 512` instructions
        (`MAX_TRACE_INSNS`) plus `≤ 1,200` B prologue/epilogue strictly fits in a `1 MiB` W^X arena.
     2. **Bounded Lazy Adhoc Cache:** Across ANY adversarial sequence of `adhocOps : List Bool`
-       (hits/misses on a 100K-block program), `adhoc_cache` size NEVER exceeds `1,024` entries!
+       (hits/misses on a 100K-block program), `adhoc_cache` size NEVER exceeds `16,384` entries!
     3. **Livelock-Free Batch Dispatch & Bounded `mprotect`s:** Across ANY adversarial cache-thrash /
        arena-wrap dispatch sequence `steps`, total dispatches `≤ remainingCu + txsLeft`,
        `mprotects = 2 * compiles ≤ 2 * dispatches`, and `arenaUsed ≤ arenaCap`! -/
@@ -642,12 +642,12 @@ theorem jit_adversarial_dos_bounds_both_modes
       let cur := (steps.take k).foldl (fun s p => s.step p.1 p.2.1 p.2.2.1 p.2.2.2) b0
       let (_, _, cuStep, endsTx) := steps[k]
       (cuStep ≥ 1 → cur.remainingCu ≥ cuStep) ∧ (endsTx = true → cur.txsLeft ≥ 1)) :
-    let sEnd := insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0
+    let sEnd := insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0
     let f := steps.foldl (fun s p => s.step p.1 p.2.1 p.2.2.1 p.2.2.2) b0
     -- (1) Linear O(N) x86-64 code size & 512-insn chunk fits strictly in 1 MiB W^X arena
     (itemsByteLen sEnd.items ≤ 12 * s0.items.size + 1080 * insns.length) ∧
     (insns.length ≤ 512 → 12 * 100 + 1080 * insns.length ≤ 1048576) ∧
-    -- (2) Capped lazy adhoc cache NEVER exceeds `MAX_ADHOC_CACHE_ENTRIES = 1024`
+    -- (2) Capped lazy adhoc cache NEVER exceeds `MAX_ADHOC_CACHE_ENTRIES = 16384`
     (adhocOps.foldl cappedAdhocInsert 0 ≤ MAX_ADHOC_CACHE_ENTRIES) ∧
     -- (3) Zero livelock, bounded `mprotect`s, bounded fixed W^X arena
     (steps.length ≤ b0.remainingCu + b0.txsLeft ∧
@@ -735,7 +735,7 @@ theorem master_adversarial_svm_security
       (cuStep ≥ 1 → cur.remainingCu ≥ cuStep) ∧ (endsTx = true → cur.txsLeft ≥ 1)) :
     let sf := cacheOps.foldl HardenedCacheSlot.applyOp slot0
     let tlb' := syncTlbFromList mapping
-    let sEnd := insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0
+    let sEnd := insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0
     let bf := steps.foldl (fun s p => s.step p.1 p.2.1 p.2.2.1 p.2.2.2) b0
     -- [1] Zero JIT-cache escape (cross-program / upgrade / version / backpatch)
     sf.Wf ∧

@@ -1,36 +1,61 @@
 # lean-svm-jit
 
-A **provably safe, zero-dependency Solana sBPF (v0..v3) → native x86-64 JIT compiler** and **drop-in `LiteSVM` / validator replacement**, formally verified in **Lean 4** (`0 sorry`, `0` custom axioms, `0` external Lean dependencies) — and **self-compiled directly from Lean 4 into a standalone, zero-dependency `-fPIC` x86-64 ELF64 shared library (`build/libleansvm_jit.so`)**.
+A **zero-dependency Solana sBPF (v0..v3) → native x86-64 JIT compiler** and **drop-in `LiteSVM` / validator runtime**, backed by **Lean 4 formal verification** (`0 sorry`, `0` custom axioms, `0` external Lean dependencies) of its reference x86-64 codec, core instruction lowering, reference Direct Mapping helpers, and abstract runtime/boundary models — plus a **standalone `-fPIC` x86-64 ELF64 shared library (`build/libleansvm_jit.so`)** self-compiled directly from Lean 4.
 
 ---
 
 ## Core Design Goals
 
 1. **Self-Compiled Zero-Dependency `-fPIC` x86-64 ELF64 Shared Library (`build/libleansvm_jit.so`)**
-   - Just like [`lean-svm`](https://github.com/aeyakovenko/lean-svm) emits Solana sBPF `.so` binaries directly from Lean 4 without LLVM/clang/rustc, `lean-svm-jit` self-compiles its own verified sBPF→x86-64 JIT compiler, ELF64 loader, static verifier, W^X `mmap`/`mprotect`/`munmap` runtime, and LiteSVM C ABI directly from Lean 4 into a **25 KB `-fPIC` x86-64 ELF64 shared library (`ET_DYN`, `EM_X86_64`)**:
-     - **ZERO `DT_NEEDED` dependencies** (`ldd build/libleansvm_jit.so` → `statically linked` — not even `libc.so.6`!)
-     - **ZERO text relocations, ZERO GOT/PLT** (100% RIP-relative `-fPIC` x86-64 machine code)
-     - **Strict `W^X` segments** (`R`, `R E`, `RW`) + non-executable `PT_GNU_STACK` (`RW`)
-     - Works simultaneously via **`dlopen("libleansvm_jit.so", RTLD_NOW)`**, **`-Lbuild -lleansvm_jit`** (`include/lean_svm_jit.h`), **Rust drop-in `LiteSVM`**, AND **direct static-PIE execution (`./build/libleansvm_jit.so`)**!
-2. **Provably Safe Native x86-64 Machine Code (Lean 4 Formal Verification)**
+   - Emits a standalone **25 KB `-fPIC` x86-64 ELF64 shared library (`ET_DYN`, `EM_X86_64`)** directly from Lean 4 without LLVM/clang/rustc:
+     - **ZERO `DT_NEEDED` dependencies** (`ldd build/libleansvm_jit.so` → `statically linked` — not even `libc.so.6`)
+     - **ZERO text relocations, ZERO GOT/PLT** (RIP-relative `-fPIC` x86-64 machine code)
+     - **Strict `W^X` ELF segments** (`R`, `R E`, `RW`) + non-executable `PT_GNU_STACK` (`RW`)
+     - Works via **`dlopen("libleansvm_jit.so", RTLD_NOW)`**, **`-Lbuild -lleansvm_jit`** (`include/lean_svm_jit.h`), **Rust**, AND **direct static-PIE execution (`./build/libleansvm_jit.so`)**.
+2. **Formal Verification in Lean 4 (Reference JIT, Codec & Abstract Models)**
    - **Zero `#UD` (undefined opcodes)**: canonical x86-64 encoder/decoder roundtrip (`x64_decode_encode_roundtrip`) proven across all 77 instructions, plus `jit_assembled_no_ud` and `elf64_x64_text_no_ud`.
-   - **Zero `#DE` / `SIGFPE`**: inline divisor-zero and signed `INT64_MIN / -1` guards (`x64_div64_no_de`, `x64_div32_no_de`, `x64_idiv64_no_de`).
-   - **Zero `#GP` / `#PF` / `SIGSEGV` / Sandbox Escape**: overflow-free inline 4-region guest bounds checks (`rodata` read-only, `stack` RW, `heap` RW, `input` RW; `jit_mem_bounds_overflow_free`, `jit_mem_bounds_iff_offsetOf`, `host_readN_in_bounds`).
-   - **Zero `#SS` / ROP**: bounded 64-deep shadow call frame stack (`call_frame_in_ctx_bounds`).
-   - **Exact Termination & Semantic Refinement**: basic-block CU metering (`cu_metering_terminates`, `sbpf_terminates_within_cu`), bit-exact ALU & branch refinement (`jit_alu64Reg_refines_sbpf`, `jit_jcc64_refines_sbpf`, `jit_jcc32_refines_sbpf`), and ELF security proofs (`elf64_x64_zero_needed`, `elf64_x64_strict_wx`).
-3. **Fast Block-Chaining Lazy JIT + Constant-Memory Single Upfront Allocation (`TxWorkspace`)**
-   - `JitMode::Eager`: linear `O(N)` single-pass compilation (~3.0 ms for full 91.8 KB `percolator.so`).
-   - `JitMode::OnTheFly`: direct native **block-chaining lazy JIT** backed by a strict-`W^X` `NativeArena` (hot self-loops compile to direct relative `jmp`/`jcc`; cross-block jumps & internal `call`/`exit` chain natively via `ctx.callx_table` with ZERO host roundtrips; entry block compiles in **5 µs** on `percolator.so`).
-   - **Constant Memory Per Transaction (`TxWorkspace`)**: allocates ALL guest/JIT memory ONCE upfront (`FixedNativeArena` with deterministic reset-on-wrap, `JitContext`, guest stack/heap/input slabs, block-chaining tables, and reusable emitter scratch). Formally proven in Lean 4 (`tx_constant_memory_upfront_alloc`, `jit_host_stack_constant_64`, `fixed_arena_sequence_zero_allocs`) and verified at runtime via a custom `#[global_allocator]` (`tests/zero_alloc_tx.rs`: **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` across 100 transactions**).
-4. **Zero-Dependency Rust Validator Engine + Drop-in `LiteSVM` Crate**
-   - `cargo check --no-default-features` compiles the complete Rust JIT + SVM engine (`sbpf`, `x64`, `jit`, `elf_so`, `memory`, `syscalls`, `builtins`, `crypto`, `runtime`) with **0 external Cargo crates**.
+   - **Zero `#DE` / `SIGFPE` in reference lowering**: inline divisor-zero and signed `INT64_MIN / -1` guards (`x64_div64_no_de`, `x64_div32_no_de`, `x64_idiv64_no_de`).
+   - **Overflow-free bounds checks & call-frame bounds**: inline 4-region guest bounds checks (`jit_mem_bounds_overflow_free`, `jit_mem_bounds_iff_offsetOf`, `host_readN_in_bounds`) and 64-deep shadow frame bounds (`call_frame_in_ctx_bounds`).
+   - **Termination, single-instruction refinement & linear $O(N)$ code size**: basic-block CU metering (`cu_metering_terminates`, `sbpf_terminates_within_cu`), single-instruction ALU/PQR/Endian/Jcc lowering proofs, `jit_linear_code_size_no_jit_bomb` over `compileInsnFull` (all opcodes including `stImm`), and ELF structural proofs (`elf64_x64_zero_needed`, `elf64_x64_strict_wx`).
+   - See **[Formal Proof Scope vs. Empirical Verification](#formal-proof-scope-vs-empirical-verification)** below for exact boundaries between what is proven in Lean 4 and what is empirically verified on the optimizing Rust backend.
+3. **High-Performance Optimizing Rust JIT (`sbpf_jit.rs` / `opt_jit.rs`) + Constant-Memory `TxWorkspace`**
+   - `JitMode::Eager`: single-pass optimizing compiler with superblocks, cross-block RCE, shrink-wrapping, cold panic sinking, direct-ZF, `Jcc +1` diamond & bool-branch fusion, `PureLeafFast` / syscall wrapper fast paths, and canonical System V AMD64 `rbp` frame pointer (`host_r10` spilled at `[rbp - 48]`, reloaded into `rcx`).
+   - `JitMode::OnTheFly`: lazy block/trace JIT supporting both strict single-mapping `mprotect(RW ↔ RX)` arenas (`NativeArena` / `FixedNativeArena`) and Linux **`DualMappedLazyArena`** (simultaneous RW + RX `memfd_create` mappings, `0` `mprotect`s, direct `write_unaligned` `rel32` backpatching under single-threaded arena ownership).
+   - **Constant Memory Per Transaction (`TxWorkspace`)**: preallocates guest/JIT buffers upfront (`FixedNativeArena` with deterministic reset-on-wrap), verified at runtime via a custom `#[global_allocator]` (`tests/zero_alloc_tx.rs`: **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` across 100 transactions**).
+4. **Zero-Dependency Rust Validator Engine + Drop-in `LiteSVM` Crate (with Real Mainnet SPL Token)**
+   - `cargo check --no-default-features` compiles the complete Rust JIT + SVM engine (`sbpf`, `x64`, `jit`, `sbpf_jit`, `elf_so`, `memory`, `syscalls`, `builtins`, `crypto`, `runtime`) with **0 external Cargo crates**.
+   - Auto-deploys bundled mainnet **`pinocchio_token_program.so`** at `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` (no diverging hand-rolled SPL Token stub), with exact duplicate-account writeback parity.
    - Default `litesvm-compat` feature exposes the drop-in `LiteSVM` API (`litesvm = "0.18.2"` is strictly a `[dev-dependency]` for differential fuzzing).
+
+---
+
+## Formal Proof Scope vs. Empirical Verification
+
+We explicitly separate what is **machine-checked in Lean 4** from what is **empirically verified in Rust**:
+
+### Formally Proven in Lean 4 (`0 sorry`, `0` custom axioms)
+- **Trusted proof basis:** Standard Lean 4 axioms (`propext`, `Classical.choice`, `Quot.sound`); bitvector lemmas in `DirectMapProofs.lean` and `equiv-asymmetric-svm/OpCodegenEquiv.lean` also use `bv_decide`, which relies on Lean's `Lean.ofReduceBool` / `Lean.trustCompiler` kernel reduction.
+- **What IS formally proven:**
+  1. **77-instruction canonical x86-64 codec** (`X64.lean` / `X64Proofs.lean`): encode/decode roundtrip, injectivity, and non-emptiness.
+  2. **Reference unoptimized sBPF → x86-64 compiler** (`Jit.lean`, `SafetyProofs.lean`, `BountyProofs.lean`, `equiv-asymmetric-svm/OpCodegenEquiv.lean`): single-instruction ALU64/32, PQR64/32, NEG, HOR64, LDDW, Endian, and Jcc64/32 lowering, `compileInsnFull` linear $O(N)$ code size (including `stImm`), CU termination, and `#UD`/`#DE`/`#GP`/`#SS`-freedom of the reference model. Bit-exact parity with Rust's reference `jit.rs` emitter is checked in `tests/conformance_and_safety.rs::lean_rust_bit_exact_x64_conformance`.
+  3. **9 reference Direct Mapping helpers** (`DirectMapJit.lean` / `DirectMapProofs.lean`): raw-byte execution proofs over `emitMemResolveHelper` (8 widths/directions) + `emitLoopResolveRegionHelper`, plus the direct `[rbp + off]` host-stack model. Bit-exact parity with Rust's reference `debug_emit_direct_map_helpers()` is checked in `tests/conformance_and_safety.rs::lean_rust_direct_map_helpers_bit_exact`.
+  4. **Abstract runtime, TLB, W^X & boundary models** (`BoundaryProofs.lean`, `DosAndTlbProofs.lean`, `AdversarialProofs.lean`, `AgaveDirectMapProofs.lean`): 2-level unaligned TLB refinement, COW invalidation, `TlbSnapshot` post-syscall invalidation, single-mapping `mprotect(RW ↔ RX)` `WxInvariant`, `callx`/`exit` CFI model, `MAX_ADHOC_CACHE_ENTRIES = 16384` cache cap, and IX/CPI boundary invariants.
+  5. **Self-compiled ELF structural properties** (`ElfX64.lean` / `BountyProofs.lean::self_compiled_so_verified`): proves `libleansvm_jit.so` has `#UD`-free `.text`, `0 DT_NEEDED`, and `W^X` ELF program headers (it does **not** formally prove full end-to-end functional equivalence of the self-compiled C-ABI binary).
+  6. **`equiv-asymmetric-svm` Lean-level pass & trace-simulation framework** (`OptPassFramework.lean`, `VmJitEquiv.lean`, `DeFiFundSafetyTransfer.lean`): proves compositional trace-simulation combinators, bit-exact `Svm.aluEval`/`Svm.pqrEval` strength-reduction identities, and invariant-transfer lemmas over Lean's `Svm.run` model (these govern the Lean model, **not** the Rust optimizing compiler passes).
+
+### Empirically Verified on Production Rust (`sbpf_jit.rs` / `opt_jit.rs` / `runtime.rs`)
+The following production Rust components extend beyond the Lean reference model and are verified by exhaustive unit, adversarial, decode (`x64::decode_insn` + `llvm-mc`), and differential fuzz tests rather than end-to-end Lean proofs:
+- **Production SIB-indexed Direct Mapping helpers** (`emit_mem_resolve_fast_hot` × 8 + `emit_rce_resolve_fast_hot` × 2): verified `#UD`-free and exhaustively tested across Fixed, L1, L2, TLB miss, RO store rejection, `W=1` underflow (`vaddr - 1`), `W=2,4,8` exact bounds & `u64::MAX` wraparound, and RCE spans in `tests/conformance_and_safety.rs::prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance`.
+- **Canonical System V AMD64 `rbp` frame pointer**: production `sbpf_jit.rs` keeps `rbp` as the host frame pointer (`push rbp; mov rbp, rsp`) for perf/DWARF/unwinder compatibility and spills `host_r10` at `[rbp - 48]` (`HOST_R10_RBP_OFF`) reloaded into `rcx`, audited across all 9 mainnet ELFs, all 8 `percolator-lean` ELFs, and `pinocchio_token_program.so` (`0 #UD`, `0 rbp clobbers`).
+- **Optimizing JIT passes (Rounds 1–7)**: Hwu superblocks, cross-block & 2-base RCE, callee shrink-wrapping, cold panic sinking, direct-ZF, `Jcc +1` diamond & 5-insn bool-branch fusion, `PureLeafFast` / `memcpy` / `memset` / `memcmp` wrapper fast paths, and `opt_jit.rs` batch optimizations.
+- **Linux `DualMappedLazyArena`**: uses two simultaneous `memfd_create` virtual aliases (one `PROT_READ | PROT_WRITE`, one `PROT_READ | PROT_EXEC`) to eliminate `mprotect` syscalls and perform live `write_unaligned` `rel32` backpatching. Unlike single-mapping `NativeArena` / `FixedNativeArena`, `DualMappedLazyArena` is **not** covered by `DosAndTlbProofs.lean`'s single-mapping `WxInvariant` and relies on single-threaded arena ownership plus x86-64 4-byte aligned patch discipline.
+- **Differential & live mainnet parity**: 0 CU delta and bit-exact account state on live mainnet Pump.fun & Jupiter v6 transactions (`29/29` accounts), `2,000/2,000` randomized SPL Token differential cases vs `litesvm 0.18.2`, `1,000` diverse sBPF v0/v3 programs, `67/67` mainnet ELFs, and `500` random programs.
 
 ---
 
 ## Quick Start
 
-### 1. Verify All Lean 4 Proofs & Self-Compile `build/libleansvm_jit.so` (Zero External Dependencies)
+### 1. Verify All Lean 4 Proofs & Self-Compile `build/libleansvm_jit.so`
 
 ```bash
 lake build
@@ -49,13 +74,14 @@ gcc -O2 tests_c/test_libleansvm_jit.c -Iinclude -Lbuild -lleansvm_jit -Wl,-rpath
 ./test_c_so
 ```
 
-### 2. Verify Zero-Dep Rust Core & Run 600-Program Differential Fuzzer vs Real `litesvm`
+### 2. Verify Zero-Dep Rust Core & Run Full Release Test Suite
 
 ```bash
 cd crates/lean-svm-jit
 cargo check --no-default-features --all-targets
 cargo tree --no-default-features -e normal --depth 1   # 0 external crates!
-cargo test --release -- --nocapture
+cargo test --release --lib --tests
+cargo test --release --no-default-features --lib --tests
 ```
 
 ---
@@ -64,35 +90,46 @@ cargo test --release -- --nocapture
 
 | Path | Description |
 | --- | --- |
-| `LeanSvmJit/Sbpf.lean` | sBPF v0..v3 ISA (exact Agave 4.x / `solana-sbpf 0.26.0` flags), strict ELF64 `.so` loader, static verifier |
+| `LeanSvmJit/Sbpf.lean` | sBPF v0..v3 ISA (Agave 4.x / `solana-sbpf 0.26.0` flags), strict ELF64 `.so` loader, static verifier |
 | `LeanSvmJit/SbpfSem.lean` | Executable sBPF operational semantics (4-region memory, 64-deep frames, CU meter, syscalls) |
 | `LeanSvmJit/X64.lean` | Canonical 77-instruction x86-64 ISA subset, byte encoder, exact decoder, hardware semantics (`#UD`/`#DE`/`#GP`/`#SS`) |
 | `LeanSvmJit/X64Proofs.lean` | Formal proofs: `x64_decode_encode_roundtrip`, `x64_encode_injective`, `x64_encode_nonempty` |
-| `LeanSvmJit/Jit.lean` | Formally verified 0-spill sBPF → x86-64 JIT (`compileProgram` Eager + `compileBasicBlock` On-the-Fly) |
-| `LeanSvmJit/SafetyProofs.lean` | Formal proofs of `#UD`/`#DE`/`#GP`/`#SS`-freedom, CU termination, and ALU/branch refinement |
-| `LeanSvmJit/BountyProofs.lean` | 25 end-to-end bounty-chain & constant-memory proofs (full ISA refinement, store isolation, `.rodata` immutability, frame disjointness, exact CU, atomic rollback, `jit_bounty_bridge`, `self_compiled_so_verified`, `tx_constant_memory_upfront_alloc`) |
-| `LeanSvmJit/BoundaryProofs.lean` | 14 formal IX & CPI boundary proofs (readonly immutability, owner-only debit/data/owner change, 10 KiB realloc cap, lamport conservation, CPI depth $\le 4$, no signer/writable escalation, PDA domain separation, pre-CPI sync & CU monotonicity, multi-IX induction) |
-| `LeanSvmJit/DosAndTlbProofs.lean` | 12 whole-system Safety, Direct-Mapping Software TLB, Loop-Hoisting, RMW CSE, Direct Host Stack, Algorithmic-Complexity DoS, W^X/CFI & Consensus-Determinism theorems (`tlb_2level_sound_refines_unaligned_mapping`, `non_account_shift_dispatch_sound`, `tlb_cow_invalidation_no_stale_ptr`, `jit_linear_code_size_no_jit_bomb`, `jit_cache_wrap_bounded_recompiles_no_livelock`, `jit_exact_step_ooc_refines_per_insn_metering`, `jit_strict_wx_state_machine`, `jit_cfi_callx_and_ret_no_rop`, `jit_cache_and_tlb_oblivious_determinism`, `loop_preheader_hoist_sound`, `rmw_cse_write_guard_sound`, `host_r10_stack_direct_sound`, `tlb_exact_snapshot_no_stale_after_syscall`) |
-| `LeanSvmJit/AdversarialProofs.lean` | 8 adversarial whole-system theorems covering **BOTH `JitMode.eager` AND `JitMode.onTheFly` (lazy)**: JIT-cache non-escape across upgrades/evictions/`dirty_overflowed`/versions (`jit_cache_no_escape_cross_program_and_upgrade`), no-RCE/spray/host-escape (`jit_no_rce_spray_or_host_escape_both_modes`), eager==lazy consensus determinism (`jit_eager_lazy_cache_determinism_no_fork`), TLB+CPI/IX/TX boundary isolation (`jit_tlb_cpi_ix_tx_boundary_isolation`), unified anti-DoS (`jit_adversarial_dos_bounds_both_modes`), and `master_adversarial_svm_security` |
-| `LeanSvmJit/DirectMapJit.lean` | Bit-exact x86-64 machine-code emitter mirroring Rust `sbpf_jit.rs` Direct Mapping helpers (`LBL_MEM_{LD,ST}_{1,2,4,8}`, `LBL_LOOP_RESOLVE_REGION`, hoisted fast-loop body, RMW CSE guard, direct `[rbp + off]` stack) + raw-byte fetch-decode-execute engine (`stepCode`/`execCode`) |
-| `LeanSvmJit/DirectMapProofs.lean` | 11 public (57 total) raw-byte x86-64 Direct Mapping proofs executed directly over the emitted machine-code bytes (`directMap_helpers_no_ud`, `emitted_mem_resolve_helper_exec_sound_and_exact`, `emitted_ldx_and_stx_exec_refines_direct_mapping`, `emitted_rmw_cse_write_guard_exec_sound`, `emitted_loop_resolve_region_helper_exec_sound_and_exact`, `emitted_fast_loop_mem_access_exec_refines_direct_mapping`, `emitted_loop_preheader_arith_guards_exec_sound`, `emitted_direct_host_stack_access_exec_sound`, `emitted_direct_mapping_master_theorem`) — proves zero `#UD`/`#DE`/`#GP`/`#PF`/`#SS`, zero spurious Direct-Mapping exceptions, and exact `UnalignedMemoryMapping` refinement |
-| `LeanSvmJit/AgaveDirectMapProofs.lean` | 13 public (19 total) formal **Agave Mainnet Direct Mapping Equivalence** proofs showing **Lazy Trace JIT ≡ Eager JIT ≡ Agave Mainnet `solana-sbpf`** (`UnalignedMemoryMapping` V0–V3 & `AlignedMemoryMapping` V4, COW/realloc `AccessViolationHandler`, exact `StackAccessViolation`/`AccessViolation` classification, `sync_tlb` + `refill_tlb_for_addr` + `TlbSnapshot`, 2-stage `CB_KIND_RESOLVE_ADDR`→`ResolveMemFault`→`CB_KIND_SLOW_MEM` + `ExactStepOoc`, RMW CSE, hoisted loops, `host_r10` direct stack, and multi-step program bisimulation under arbitrary lazy trace schedules: `lazy_trace_equiv_eager_jit_equiv_agave_mainnet`) |
-| `equiv-asymmetric-svm/` | Dedicated Lean 4 sub-package (keeping core `lean-svm-jit` 100% zero-dep) proving **machine-checked equivalence directly against [`asymmetric-research/lean-svm`](https://github.com/asymmetric-research/lean-svm)** (`rev = 61170a60b7ce`): emitted x86-64 Direct Mapping helpers ≡ `Svm.Memory` (`DirectMapMemoryEquiv.lean`), **full per-opcode & emitted x86-64 codegen ≡ `Svm.aluEval`/`Svm.pqrEval`/`Svm.negEval`/`Svm.endianEval`/`Svm.Cond.eval{,32}`** across all `v0..v3` version flags, ALU64/32, PQR64/32, NEG, HOR64, LDDW, Endian, and Jcc64/32 (`OpCodegenEquiv.lean`, `x64_jit_full_opcode_refinement_master`), Eager JIT & Lazy Trace JIT ≡ `Svm.run` (`VmJitEquiv.lean`), compositional **Certified Optimizer Pass Framework** (`SvmOptPass`, `ofTraceSimulation`, dynamic multi-tier `SvmOptPass.tiered`, + bit-exact `Svm.aluEval`/`Svm.pqrEval` peephole & power-of-2 strength-reduction proofs in `OptPassFramework.lean`), and automatic transfer of `Svm.Conformance.observe`, `Svm.bpfExecute`, `Svm.run_keeps`, `Svm.SlotBank.commit_conserves`, `Svm.SlotBank.failed_txn_preserves_program`, and ANY DeFi protocol fund-safety invariant (e.g., Percolator, P-Token) (`DeFiFundSafetyTransfer.lean`, `master_asymmetric_svm_jit_opt_equivalence`) |
-| `LeanSvmJit/ElfX64.lean` | Pure Lean 4 `-fPIC` x86-64 ELF64 `ET_DYN` linker/emitter + formal `W^X`, `0 DT_NEEDED`, `#UD`-free proofs |
+| `LeanSvmJit/Jit.lean` | Reference 0-spill sBPF → x86-64 JIT (`compileProgram` Eager + `compileBasicBlock` On-the-Fly, bit-exact with Rust `jit.rs`) |
+| `LeanSvmJit/SafetyProofs.lean` | Formal proofs of `#UD`/`#DE`/`#GP`/`#SS`-freedom, CU termination, and ALU/branch refinement for the reference JIT |
+| `LeanSvmJit/BountyProofs.lean` | Model proofs for store isolation, `.rodata` immutability, frame disjointness, exact CU, atomic rollback, upfront arena model, and `libleansvm_jit.so` structural ELF checks (`#UD`-free / `0 DT_NEEDED` / `W^X`) |
+| `LeanSvmJit/BoundaryProofs.lean` | 14 formal IX & CPI boundary model proofs (readonly immutability, owner-only debit/data/owner change, 10 KiB realloc cap, lamport conservation, CPI depth $\le 4$, no signer/writable escalation, PDA domain separation, pre-CPI sync & CU monotonicity, multi-IX induction) |
+| `LeanSvmJit/DosAndTlbProofs.lean` | 12 whole-system model proofs: 2-level unaligned TLB refinement, COW invalidation, `compileInsnFull` linear $O(N)$ code size (incl. `stImm`), cache-wrap livelock freedom, `ExactStepOoc`, single-mapping `W^X`, `callx`/`ret` CFI, cache/TLB-oblivious determinism, loop hoisting, RMW CSE, direct host stack model, and `TlbSnapshot` |
+| `LeanSvmJit/AdversarialProofs.lean` | Adversarial whole-system model theorems covering `JitMode.eager` and `JitMode.onTheFly` (`MAX_ADHOC_CACHE_ENTRIES = 16384`, cache non-escape, CFI + host-zone disjointness, single-mapping `W^X`, eager≡lazy determinism, `compileInsnFull` linear size) |
+| `LeanSvmJit/DirectMapJit.lean` | Bit-exact x86-64 emitter for the 9 reference Direct Mapping helpers (`debug_emit_direct_map_helpers`) + reference direct `[rbp + off]` stack model + raw-byte `stepCode`/`execCode` engine |
+| `LeanSvmJit/DirectMapProofs.lean` | Raw-byte x86-64 execution proofs over the 9 reference Direct Mapping helpers (`directMap_helpers_no_ud`, `emitted_mem_resolve_helper_exec_sound_and_exact`, `emitted_loop_resolve_region_helper_exec_sound_and_exact`, `emitted_direct_mapping_master_theorem`) |
+| `LeanSvmJit/AgaveDirectMapProofs.lean` | Formal Agave Direct Mapping equivalence models (Lazy ≡ Eager ≡ Agave `UnalignedMemoryMapping` V0–V3 & `AlignedMemoryMapping` V4, COW `AccessViolationHandler`, `TlbSnapshot`, `ExactStepOoc`) |
+| `equiv-asymmetric-svm/` | Dedicated Lean 4 sub-package connecting the Lean models to [`asymmetric-research/lean-svm`](https://github.com/asymmetric-research/lean-svm) (`rev = 61170a60b7ce`): reference Direct Mapping helpers ≡ `Svm.Memory`, per-opcode single-insn codegen ≡ `Svm.aluEval`/`pqrEval`/`negEval`/`endianEval`/`Cond.eval{,32}`, Lean-level `SvmOptPass` trace-simulation framework & `Svm.run` invariant-transfer lemmas |
+| `LeanSvmJit/ElfX64.lean` | Pure Lean 4 `-fPIC` x86-64 ELF64 `ET_DYN` linker/emitter + `W^X`, `0 DT_NEEDED`, `#UD`-free proofs |
 | `LeanSvmJit/SelfCompile.lean` | Self-compiled sBPF→x86-64 JIT, ELF loader, verifier, raw-syscall W^X executor & LiteSVM C ABI |
 | `LeanSvmJit/BuildSo.lean` | CLI binary (`lean-svm-jit-build`) emitting `build/libleansvm_jit.so` |
 | `include/lean_svm_jit.h` | Zero-dependency C ABI header for `build/libleansvm_jit.so` |
 | `tests_c/test_libleansvm_jit.c` | Native `x86_64` C integration test (`-lleansvm_jit` + `dlopen`/`dlsym`) |
-| `BENCHMARKS.md` | Full real `x86_64` benchmark tables vs Agave (`solana-sbpf 0.26.0`), zero-alloc `TxWorkspace` results, and `percolator-lean` `.so` compile times |
-| `crates/lean-svm-jit/` | Zero-dependency Rust JIT (`TxWorkspace` + `SvmEngine`), drop-in `LiteSVM`, Agave benchmarks (`bench_vs_agave.rs`), `#[global_allocator]` 0-alloc test (`zero_alloc_tx.rs`), IX/CPI security tests (`boundary_security.rs`), & 600-program differential fuzzer |
+| `BENCHMARKS.md` | Real `x86_64` benchmark tables vs Agave, zero-alloc `TxWorkspace` results, and `percolator-lean` `.so` compile times |
+| `crates/lean-svm-jit/` | Zero-dependency Rust JIT (`sbpf_jit.rs`, `opt_jit.rs`, `TxWorkspace`, `SvmEngine`), bundled mainnet `pinocchio_token_program.so`, drop-in `LiteSVM`, conformance & adversarial test suites, and differential fuzzers |
 
 ---
 
-## Real `x86_64` Hardware Benchmarks vs Agave (`solana-sbpf 0.28.0`) & Parrot (`anza-xyz/sbpf parrot/perf`)
+## Real `x86_64` Hardware Benchmarks & Dynamic Instruction Profiles
 
-### 1. Real Mainnet Transactions inside `solana-sbpf 0.28.0` (CI Run [`46375983524`](https://github.com/aeyakovenko/sbpf/actions/runs/46375983524), `ubuntu-latest` `x86_64`, **0 CU delta** & bit-exact SHA-256 post-state)
+### 1. Latest Optimizing Rust JIT (`sbpf_jit.rs`, Round 7) — Mainnet Dynamic x86-64 Profile
 
-Uses `DualMappedLazyArena` (strict W^X RW/RX `memfd_create` aliases, `0` `mprotect`s, 2 ns direct `rel32` backpatching), single-pass in-place lazy emitter + Ball-Larus cold-block skip/branch inversion, pooled preamble reuse, **direct host stack pointer in `rbp` (`r10`) + `r10`-alias propagation**, **bytecode loop address-translation hoisting (`LBL_LOOP_RESOLVE_REGION`)**, **per-block same-address RMW host-pointer CSE**, and **exact zero-collision post-syscall TLB snapshot checking**:
+Measured directly on real captured mainnet transactions (`tests/bench_sbpf_mainnet_pump_jup.rs`, **0 CU delta**, **29/29 live accounts bit-exact**, canonical System V `rbp` FP, `0 #UD`, `0 rbp clobbers`):
+
+| Real Mainnet Workload | Baseline (Round 0) | Round 6 | **Round 7 (Current)** | Total Improvement |
+| --- | ---: | ---: | ---: | ---: |
+| **Pump.fun** (`61,190` CU, 3 ELFs, 9 accounts) | `102,914` insns (`1.682/CU`) | `65,701` (`1.074/CU`) | **`62,726` insns (`1.025/CU`)** | **`-39.1%` dynamic insns**, `1,304` L1i lines, `70` iTLB pages |
+| **Jupiter v6** (`97,094` CU, 6 ELFs, 20 accounts) | `298,139` insns (`3.071/CU`) | `196,892` (`2.028/CU`) | **`193,322` insns (`1.991/CU`)** | **`-35.2%` dynamic insns**, `4,319` L1i lines, `248` iTLB pages |
+| **`percolator-lean`** (8 `.so` ELFs, `26,407` slots) | — | `321,083 B` hot | **`318,573 B` hot (`12.06 B/slot`)** | `2.16 ms` compile (all 8 ELFs) |
+| **`pinocchio_token_program.so`** (`11,805` slots) | — | — | **`129,639 B` hot (`10.98 B/slot`)** | `0.92 ms` compile, `213,740 B` total |
+
+### 2. Real Mainnet Transactions inside `solana-sbpf 0.28.0` (CI Run [`46375983524`](https://github.com/aeyakovenko/sbpf/actions/runs/46375983524), `ubuntu-latest` `x86_64`, **0 CU delta** & bit-exact post-state)
+
+Uses `DualMappedLazyArena` (dual RW/RX `memfd_create` mappings, `0` `mprotect`s, direct `rel32` backpatching), single-pass in-place lazy emitter + Ball-Larus cold-block skip/branch inversion, pooled preamble reuse, loop address-translation hoisting, per-block RMW host-pointer CSE, and exact post-syscall `TlbSnapshot` invalidation:
 
 | Real Mainnet Transaction | Metric | Stock Agave JIT | Parrot (`parrot/perf`) | `lean-svm-jit` Eager | **`lean-svm-jit` Lazy (Zero-Cache)** |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -103,7 +140,7 @@ Uses `DualMappedLazyArena` (strict W^X RW/RX `memfd_create` aliases, `0` `mprote
 | **Jupiter v6** | Warm median | `541.7 µs` | `582.9 µs` | **`324.3 µs`** | **`325.0 µs` (`1.67×` Agave / `1.79×` Parrot)** |
 | **Jupiter v6** | Emitted code / batches | `13.60 MB` | `8.63 MB` | `6.20 MB` | **`459 KB` / `745` batches** |
 
-### 2. Apples-to-Apples Direct Mapping (`UnalignedMemoryMapping`, 10 Accounts × 1 MiB & 165 B + COW, CI Run `46375983524`, `x86_64`)
+### 3. Direct Mapping (`UnalignedMemoryMapping`, 10 Accounts × 1 MiB & 165 B + COW, CI Run `46375983524`, `x86_64`)
 
 | Workload (24 regions, prime unaligned offsets) | CUs | Agave JIT | `lean-svm-jit` Eager | **`lean-svm-jit` Lazy (warm)** | **Speedup vs Agave** |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -113,9 +150,7 @@ Uses `DualMappedLazyArena` (strict W^X RW/RX `memfd_create` aliases, `0` `mprote
 | **10 × 1 MiB ping-pong** (Parrot: `888.1 µs` / `1.04×` Agave) | 253,976 | `944.5 µs` | `253.1 µs` | **`246.8 µs`** | **`3.83×`** (**`3.60×` Parrot**) |
 | **10 × 1 MiB RO → RW COW handler** (`AccessViolationHandler`) | 254,976 | PASS | PASS | PASS | bit-exact (`10` COW redirects) |
 
-### 3. Replay-Stage $N$-Tx Batch Optimizing Lazy JIT (CI Run `46317740085`, `ubuntu-latest` `x86_64`, **0 CU delta** & bit-exact state)
-
-Includes **static `r10` stack BCE**, **intra-block contiguous span RCE**, **input-first probing**, **peepholes (pow2 `div`/`mod` → `shr`/`and`, zeroing `xor`, identity elision)**, **compile-time `const` syscall hashes**, and **trace-batched direct `jmp/jcc rel32` TB backpatching** inside a caller-preallocated fixed-memory `FixedBatchJitCache`:
+### 4. Replay-Stage $N$-Tx Batch Optimizing Lazy JIT (CI Run `46317740085`, `ubuntu-latest` `x86_64`, **0 CU delta** & bit-exact state)
 
 | Real `x86_64` Batch Workload | Agave Eager Cached | Baseline Lazy | **Optimized Batch Lazy** | **vs Agave** | **vs Base Lazy** |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -124,9 +159,9 @@ Includes **static `r10` stack BCE**, **intra-block contiguous span RCE**, **inpu
 | **REAL Mainnet `pinocchio_token_program.so`** (200× Transfer, 76 CUs) | 113.4 µs/tx | 32.7 µs/tx | **4.9 µs/tx** | **23.29×** | **6.71×** |
 | **REAL Mainnet `spl_token_2022-11.0.0.so`** (200× Transfer, 1,457 CUs) | 108.5 µs/tx | 43.7 µs/tx | **12.5 µs/tx** | **8.67×** | **3.49×** |
 
-### Single-Tx & Zero-Cache Head-to-Head (CI Run `46308559966`, `ubuntu-latest` `x86_64`)
+### 5. Single-Tx & Zero-Cache Head-to-Head (CI Run `46308559966`, `ubuntu-latest` `x86_64`)
 
-Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardware JIT for both Agave and `lean-svm-jit`, `tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state on every workload — see [`BENCHMARKS.md`](BENCHMARKS.md) for all CI runs and full breakdown):
+Measured head-to-head on GitHub Actions `ubuntu-latest` (`tests/bench_vs_agave.rs`, asserting bit-for-bit identical account post-state — see [`BENCHMARKS.md`](BENCHMARKS.md) for full details):
 
 | Workload (Run `46308559966` `x86_64`) | Agave Eager Cached | `lean-svm-jit` Eager | `lean-svm-jit` Lazy Cached | `lean-svm-jit` Lazy **ZERO-CACHE** |
 | --- | ---: | ---: | ---: | ---: |
@@ -138,27 +173,16 @@ Measured head-to-head on GitHub Actions `ubuntu-latest` (`x86_64` native hardwar
 
 ---
 
-## Verification Results
+## Verification & Test Results
 
-- **Lean 4 Proofs (`lake build`)**: `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`#print axioms` checked across **124** public / **247** total Lean 4 theorems: x86-64 roundtrip, `#UD`/`#DE`/`#GP`/`#SS`-freedom, ELF security, bounty-bridge, constant-memory, JIT optimizations, IX/CPI boundaries, 2-level unaligned Direct-Mapping TLB + COW invalidation, **raw-byte emitted x86-64 Direct Mapping safety & refinement (`emitted_direct_mapping_master_theorem`)**, **Lazy Trace JIT ≡ Eager JIT ≡ Agave Mainnet Direct Mapping equivalence (`lazy_trace_equiv_eager_jit_equiv_agave_mainnet`)** across both `UnalignedMemoryMapping` (V0–V3) and `AlignedMemoryMapping` (V4), COW/realloc `AccessViolationHandler`, exact `TlbSnapshot` post-syscall invalidation, 2-stage `ResolveMemFault`/`ExactStepOoc`, loop hoisting, RMW CSE, direct host stack `rbp`, linear $O(N)$ anti-JIT-bomb, arena-wrap livelock freedom, strict `W^X`, `callx`/`ret` CFI, AND adversarial whole-system security covering both `Eager` and `OnTheFly`).
-- **Machine-Checked Equivalence to [`asymmetric-research/lean-svm`](https://github.com/asymmetric-research/lean-svm) (`cd equiv-asymmetric-svm && lake build`)**: `346/346` jobs, `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`[propext, Classical.choice, Quot.sound]` on `master_asymmetric_svm_jit_opt_equivalence`). Proves emitted x86-64 Direct Mapping ≡ `Svm.Memory`, full per-opcode emitted x86-64 codegen ≡ `Svm.aluEval`/`Svm.pqrEval`/`Svm.endianEval`/`Svm.Cond.eval{,32}` (`x64_jit_full_opcode_refinement_master`), Lazy Trace JIT ≡ Eager JIT ≡ `Svm.run` (`v0..v4`), compositional `SvmOptPass` + dynamic adaptive tiering (`SvmOptPass.tiered`) + bit-exact `Svm.aluEval`/`Svm.pqrEval` strength reduction, exact `Svm.Conformance.observe` & `Svm.bpfExecute` agreement, and 1-to-1 transfer of `Svm.SlotBank.commit_conserves`, `Svm.SlotBank.failed_txn_preserves_program`, `Svm.run_keeps`, and ANY DeFi user-fund / solvency invariant (Percolator, P-Token, AMMs, vaults).
-- **`solana-sbpf 0.28.0` Drop-In Integration ([`aeyakovenko/sbpf`](https://github.com/aeyakovenko/sbpf))**: full `V0..=V4` ISA + 2-level unaligned `UnalignedMemoryMapping` software TLB + COW `AccessViolationHandler` + exact zero-collision post-syscall TLB snapshot + loop address-translation hoisting + RMW CSE + direct host stack `rbp` — **436/436** official `solana-sbpf` tests pass on real `x86_64` CI across `SBPF_JIT_BACKEND=lean|lean-lazy|agave`, **`3.83×–8.18×` faster** than Agave's JIT on unaligned Direct-Mapping benchmarks (`99.96%–100.00%` inline hit rate), **`1.42×–1.67×` faster** than Agave (`1.57×–1.79×` faster than Parrot) warm on real mainnet Pump.fun & Jupiter v6, and **`3.8×–8.8×` faster** than Parrot uncached with zero cache.
-- **DoS-Immune Caller-Preallocated Fixed Batch Cache (`FixedBatchJitCache`, `tests/zero_alloc_batch_dos.rs`)**: non-growable `Box<[T]>` pools + 1 upfront W^X `FixedNativeArena` + `MAX_TRACE_INSNS = 512` giant-block chunking — verified under a custom `#[global_allocator]` across 64 programs thrashing an 8-slot cache (250 LRU evictions), mid-batch upgrades, pool wraps, and a 20,000-insn branchless DoS block: **`allocs = 0`, `reallocs = 0`, `alloc_bytes = 0`, `mmaps = 1`, `warm_mprotects = 0`**.
-- **Constant Memory Per Tx (`tests/zero_alloc_tx.rs`)**: `100` full transactions (50 cached + 50 zero-code-cache lazy JIT) + tiny 4 KiB wrap stress test under a custom `#[global_allocator]` on real `x86_64` — **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap` total (`64.9 µs/tx`)**.
-- **IX & CPI Boundary Security (`tests/boundary_security.rs`)**: atomic rollback on read-only/external/unbalanced/realloc violations, duplicate account privilege union & sync, pre-CPI lamport-forging block, signer/writable escalation blocks, and CPI depth $\ge 5$ block.
-- **Self-Compiled `-fPIC` Shared Library (`build/libleansvm_jit.so`)**: `25,272` bytes (`18,224` B `.text`, `3,047` proven x86-64 instructions, `0` `#UD` verified by both Lean 4 & `llvm-mc`, `0` `DT_NEEDED`, strict `W^X`, NX `PT_GNU_STACK`).
-- **Lean ↔ Rust Bit-for-Bit Conformance (`tests/conformance_and_safety.rs`)**: 100% identical x86-64 machine-code bytes across **all 9 Direct Mapping helpers** (`lean_rust_direct_map_helpers_bit_exact`: `LBL_MEM_{LD,ST}_{1,2,4,8}` + `LBL_LOOP_RESOLVE_REGION`), exact `SbpfJitContext` & `TlbEntry` ABI offsets (`sbpf_jit_context_abi_offsets_match_lean`), synthetic tests, and all 8 real production `percolator-lean` `.so` ELFs (`percolator.so`: 11,427 slots, 3,728 blocks — Eager `3,040 µs` vs On-the-Fly entry `5 µs`).
-- **Exact CU & Real Mainnet Program Parity vs Agave 4.x (`litesvm = "0.18.2"` / `solana-sbpf 0.26.0`, `tests/diff_1000_programs_cu.rs`)**:
-  - **67/67 real Solana mainnet `.so` ELFs** loaded, verified, JIT-compiled, and executed head-to-head (`201/201` runs, **0 CU delta**, **0 load/exec mismatches**): all 9 `litesvm` mainnet programs (`spl_token-3.5.0`, `pinocchio_token_program`, `spl_token_2022-11.0.0`, `spl_associated_token_account-1.1.1`, `spl_memo-1.0.0`, `spl_memo-4.0.0`, `address_lookup_table`, `core_bpf_stake-1.0.1`, `core_bpf_stake-5.0.0`) + **58 live mainnet top programs** (`jupiter_v6`, `jupiter_perps`, `raydium_amm_v4`, `raydium_clmm`, `orca_whirlpool`, `meteora_dlmm`, `kamino_lending`, `drift_v2`, `mango_v4`, `zeta_v2`, `marginfi_v2`, `marinade_finance`, `jito_stake_pool`, `sanctum_s_controller`, `phoenix_v1`, `openbook_v2`, `pump_fun`, `pump_swap`, `metaplex_token_meta`, `squads_v4`, `pyth_receiver`, `wormhole_core`, `debridge_dln`, `light_system`, etc.).
-  - **Full state-mutating real mainnet transactions (0 CU delta & bit-exact state)**:
-    - `spl_token-3.5.0.so`: `InitMint=2920`, `InitAcc=4501`, `MintTo=4492`, `Transfer=4645`, `Burn=4707` CUs
-    - `pinocchio_token_program.so`: `InitMint=87`, `InitAcc=150`, `MintTo=119`, `Transfer=76`, `Burn=123` CUs
-    - `spl_token_2022-11.0.0.so`: `InitMint=1388`, `InitAcc=1895`, `MintTo=1282`, `Transfer=1457`, `Burn=1371` CUs
-    - `spl_associated_token_account-1.1.1.so`: `CreateATA` (PDA derivation + 4 nested `sol_invoke_signed_rust` CPIs into `spl_token-3.5.0.so` & `SystemProgram`) = **`20275` CUs**
-    - `spl_memo-4.0.0.so`: `SignedMemo=513` CUs
-  - **25/25 Solana syscall exact-CU matrix scenarios** (`sol_log_*`, `sol_mem*`, `sol_sha256`, `sol_keccak256`, `sol_get_*_sysvar`, `sol_try_find_program_address`, `sol_*_return_data`, `sol_get_stack_height`, `sol_invoke_signed_c/rust`) — **0 CU delta & bit-exact output**.
-  - **1,000/1,000 diverse sBPF v0 + v3 programs** × 2 modes (`Eager` + `OnTheFly` = `2,000` JIT runs) — **0 CU divergences, 0 state divergences**.
-- **Differential Fuzzing vs Real `litesvm = "0.18.2"` (`tests/diff_fuzz_litesvm.rs`)**:
-  - `500/500` random sBPF v3 programs × 2 modes (`Eager` + `OnTheFly`) = `1,000` JIT runs — **0 CU divergences, 0 state divergences**.
-  - `100/100` random sBPF v3 programs via **self-compiled `build/libleansvm_jit.so`** — **0 divergences**.
-  - Adversarial safety suite (`div64/0`, `mod32/0`, `sdiv64(INT64_MIN, -1)`, OOB wraparound read, `.rodata` write, infinite loop OOC, 65-deep recursion, `factorial(10)`, syscalls, System transfer, real `matcher.so`) — **0 hardware traps, 0 divergences**.
+- **Lean 4 Proofs (`lake build`)**: `52/52` jobs, `0` errors, `0` warnings, `0 sorry`, `0` custom axioms (`compileInsnFull` linear $O(N)$ anti-JIT-bomb incl. `stImm`, `MAX_ADHOC_CACHE_ENTRIES = 16384`, 77-insn x86-64 codec roundtrip, reference Direct Mapping helpers, abstract TLB/COW/CFI/single-mapping-W^X/IX+CPI boundary models).
+- **Lean ↔ Rust Conformance (`tests/conformance_and_safety.rs`)**:
+  - `lean_rust_bit_exact_x64_conformance`: bit-exact match between Lean `Jit.lean` and Rust `jit.rs` across synthetic programs and all 8 `percolator-lean` `.so` ELFs.
+  - `lean_rust_direct_map_helpers_bit_exact`: bit-exact match between Lean `DirectMapJit.lean` and Rust's 9 reference helpers (`debug_emit_direct_map_helpers`).
+  - `prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance`: `x64::decode_insn` + `llvm-mc` disassembly and exhaustive boundary execution (Fixed, L1, L2, miss, RO, `W=1` underflow, `W=2,4,8` exact limits & `u64::MAX` wraparound, RCE spans) on the **actual production** `emit_mem_resolve_fast_hot` × 8 and `emit_rce_resolve_fast_hot` × 2 helpers.
+  - `sbpf_jit_context_abi_offsets_match_lean`: exact `SbpfJitContext` and `TlbEntry` layout checks.
+- **Bundled Mainnet SPL Token Differential Fuzz (`tests/spl_token_mainnet_diff.rs`)**: `2,000/2,000` randomized SPL Token instructions across `OnTheFly` & `Eager` modes + 7 targeted edge-case reproducers + duplicate-account builtin writeback tests vs `litesvm = "0.18.2"` — **0 outcome, CU, or account-state divergences**.
+- **DoS-Immune Caller-Preallocated Fixed Batch Cache (`tests/zero_alloc_batch_dos.rs`) & Constant Memory Per Tx (`tests/zero_alloc_tx.rs`)**: verified under a custom `#[global_allocator]` — **`0` heap allocations, `0` reallocs, `0` allocated bytes, `1` upfront `mmap`**.
+- **IX & CPI Boundary Security (`tests/boundary_security.rs`)**: atomic rollback on read-only/external/unbalanced/realloc violations, duplicate-account privilege union & writeback, pre-CPI lamport-forging block, signer/writable escalation blocks, and CPI depth $\ge 5$ block.
+- **Self-Compiled `-fPIC` Shared Library (`build/libleansvm_jit.so`, `tests/self_compiled_so.rs`)**: `25,272` bytes (`18,224` B `.text`, `0 #UD` verified by Lean 4 & `llvm-mc`, `0 DT_NEEDED`, strict `W^X`, NX `PT_GNU_STACK`).
+- **Exact CU & Differential Fuzzing vs Agave 4.x (`tests/diff_1000_programs_cu.rs`, `tests/diff_fuzz_litesvm.rs`)**: `67/67` mainnet `.so` ELFs, `25/25` syscall CU matrix scenarios, `1,000` diverse sBPF v0/v3 programs (`2,000` runs), `500` random programs (`1,000` runs), and `100` self-compiled `.so` differential runs — **0 CU or state divergences**.

@@ -11,7 +11,7 @@
     2. `tlb_cow_invalidation_no_stale_ptr`             — `AccessViolationHandler` COW redirect +
        `sync_tlb` leaves zero stale host pointers in L1 or L2 (no UAF / RO-slab corruption).
     3. `jit_linear_code_size_no_jit_bomb`              — Whole-compiler O(N) x86-64 byte bound
-       on actual `Jit.compileInsn` (no quadratic/exponential JIT bombs; bounded blocks fit arena).
+       on `Jit.compileInsnFull` (all opcodes incl. `stImm`; no quadratic/exponential JIT bombs).
     4. `jit_cache_wrap_bounded_recompiles_no_livelock` — Bounded recompiles, bounded `mprotect`
        transitions, 0 warm `mprotect`s, and livelock-freedom under adversarial cache thrashing.
     5. `jit_exact_step_ooc_refines_per_insn_metering`  — Fast-path block-top CU deduction +
@@ -29,8 +29,9 @@
        and unconditionally rejects RO/COW write loops.
    10. `rmw_cse_write_guard_sound`                     — Per-block same-address RMW CSE
        (`last_mem_rax` + `test rdx, rdx`) refines `UnalignedMemoryMapping` and never bypasses RO/COW.
-   11. `host_r10_stack_direct_sound`                   — Direct host stack pointer in `rbp` (`r10`)
-       + `r10`-alias offsets refine `UnalignedMemoryMapping` bit-for-bit.
+   11. `host_r10_stack_direct_sound`                   — Direct host stack pointer model (`[rbp + off]`
+       in `DirectMapJit.lean`; production `sbpf_jit.rs` preserves canonical System V `rbp` FP and
+       reloads `host_r10` from `[rbp - 48]` into `rcx`) + `r10`-alias offsets refine `UnalignedMemoryMapping`.
    12. `tlb_exact_snapshot_no_stale_after_syscall`     — Exact zero-collision post-syscall TLB
        region-snapshot invalidation leaves zero stale host pointers or permissions across CPI/realloc/COW.
 -/
@@ -827,29 +828,74 @@ theorem compileInsn_items_le_90 (ver : Version) (mode : JitMode) (pc : Nat)
     cases mode <;>
       simp [emitAll_size_eq, emit_size_eq, emitJcc_size_eq, emitJmp_size_eq, emitLabel_size_eq]
 
+/-- Every single sBPF instruction lowered by `Jit.compileInsnFull` (including `stImm` via
+    `emitCheckedMemAccessList`, across ALL `Version`s, BOTH `JitMode.eager` and `JitMode.onTheFly`,
+    and ALL opcodes) emits **at most 90 `JitItem`s** (hence ≤ 1,080 bytes). -/
+theorem compileInsnFull_items_le_90 (ver : Version) (mode : JitMode) (pc : Nat)
+    (insn : Sbpf.Insn) (s : EmitState) :
+    (compileInsnFull ver mode pc insn s).items.size ≤ s.items.size + 90 := by
+  cases insn with
+  | stImm w dst off imm =>
+    simp only [compileInsnFull]
+    cases w <;> by_cases hOff : (off != 0) = true <;> simp only [hOff, Bool.false_eq_true, ↓reduceIte]
+    · have hMem := jit_emit_checked_mem_size_bound
+        ((s.emit (.movRR64 .rax (mapReg dst))).emit (.addImm64 .rax (Int32.ofInt off.toInt)))
+        true .b1 [.movImm32 .rax imm.toUInt32, .store8 .rcx .rax 0] (by simp)
+      rw [emit_size_eq, emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        (s.emit (.movRR64 .rax (mapReg dst)))
+        true .b1 [.movImm32 .rax imm.toUInt32, .store8 .rcx .rax 0] (by simp)
+      rw [emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        ((s.emit (.movRR64 .rax (mapReg dst))).emit (.addImm64 .rax (Int32.ofInt off.toInt)))
+        true .b2 [.movImm32 .rax imm.toUInt32, .store16 .rcx .rax 0] (by simp)
+      rw [emit_size_eq, emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        (s.emit (.movRR64 .rax (mapReg dst)))
+        true .b2 [.movImm32 .rax imm.toUInt32, .store16 .rcx .rax 0] (by simp)
+      rw [emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        ((s.emit (.movRR64 .rax (mapReg dst))).emit (.addImm64 .rax (Int32.ofInt off.toInt)))
+        true .b4 [.movImm32 .rax imm.toUInt32, .store32 .rcx .rax 0] (by simp)
+      rw [emit_size_eq, emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        (s.emit (.movRR64 .rax (mapReg dst)))
+        true .b4 [.movImm32 .rax imm.toUInt32, .store32 .rcx .rax 0] (by simp)
+      rw [emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        ((s.emit (.movRR64 .rax (mapReg dst))).emit (.addImm64 .rax (Int32.ofInt off.toInt)))
+        true .b8 [.movImm64 .rax (sext32To64 imm), .store64 .rcx .rax 0] (by simp)
+      rw [emit_size_eq, emit_size_eq] at hMem; omega
+    · have hMem := jit_emit_checked_mem_size_bound
+        (s.emit (.movRR64 .rax (mapReg dst)))
+        true .b8 [.movImm64 .rax (sext32To64 imm), .store64 .rcx .rax 0] (by simp)
+      rw [emit_size_eq] at hMem; omega
+  | _ =>
+    simpa [compileInsnFull] using compileInsn_items_le_90 ver mode pc _ s
+
 /-- **WHOLE THEOREM 3 (`jit_linear_code_size_no_jit_bomb`)**:
-    Lowering ANY sequence of `insns : List (Nat × Sbpf.Insn)` emits at most
-    `1080 * insns.length` x86-64 machine-code bytes (strictly linear $O(N)$ — NO quadratic or
-    exponential JIT bomb is possible!), and any trace capped at `≤ 512` instructions
-    (`MAX_TRACE_INSNS`) plus `≤ 4096` bytes of prologue/epilogue strictly fits inside a
-    `1 MiB` (and hence `2 MiB`) fixed W^X arena! -/
+    Lowering ANY sequence of `insns : List (Nat × Sbpf.Insn)` via `compileInsnFull` (covering all
+    sBPF opcodes including `stImm`) emits at most `1080 * insns.length` x86-64 machine-code bytes
+    (strictly linear $O(N)$ — NO quadratic or exponential JIT bomb is possible!), and any trace
+    capped at `≤ 512` instructions (`MAX_TRACE_INSNS`) plus `≤ 4096` bytes of prologue/epilogue
+    strictly fits inside a `1 MiB` (and hence `2 MiB`) fixed W^X arena! -/
 theorem jit_linear_code_size_no_jit_bomb
     (ver : Version) (mode : JitMode) (insns : List (Nat × Sbpf.Insn)) (s0 : EmitState) :
-    let sEnd := insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0
+    let sEnd := insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0
     sEnd.items.size ≤ s0.items.size + 90 * insns.length ∧
     itemsByteLen sEnd.items ≤ 12 * s0.items.size + 1080 * insns.length ∧
     (insns.length ≤ 512 → 12 * 100 + 1080 * insns.length ≤ 1048576) := by
   have hCount :
-      (insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0).items.size ≤
+      (insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0).items.size ≤
         s0.items.size + 90 * insns.length := by
     induction insns generalizing s0 with
     | nil => simp
     | cons hd tl ih =>
       simp only [List.foldl_cons, List.length_cons]
-      have h1 := compileInsn_items_le_90 ver mode hd.1 hd.2 s0
-      have h2 := ih (compileInsn ver mode hd.1 hd.2 s0)
+      have h1 := compileInsnFull_items_le_90 ver mode hd.1 hd.2 s0
+      have h2 := ih (compileInsnFull ver mode hd.1 hd.2 s0)
       omega
-  have hBytes := itemsByteLen_le_12_mul_size (insns.foldl (fun s p => compileInsn ver mode p.1 p.2 s) s0).items
+  have hBytes := itemsByteLen_le_12_mul_size (insns.foldl (fun s p => compileInsnFull ver mode p.1 p.2 s) s0).items
   refine ⟨hCount, ?_, ?_⟩
   · omega
   · intro h512; omega

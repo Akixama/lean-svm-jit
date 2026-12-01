@@ -47,8 +47,11 @@
        properties.
 
   Combined with `tests/conformance_and_safety.rs::lean_rust_direct_map_helpers_bit_exact` and
-  `sbpf_jit_context_abi_offsets_match_lean`, these proofs govern the EXACT x86-64 bytes
-  emitted and executed by Rust `crates/lean-svm-jit/src/sbpf_jit.rs`.
+  `sbpf_jit_context_abi_offsets_match_lean`, these proofs govern the 9 reference Direct Mapping
+  helpers (`debug_emit_direct_map_helpers`) and the direct `[rbp + off]` stack model. Production
+  `sbpf_jit.rs` emits SIB-indexed `emit_mem_resolve_fast_hot` / `emit_rce_resolve_fast_hot` and
+  keeps `rbp` as canonical System V FP (`host_r10` spilled at `[rbp - 48]`), verified directly in
+  `tests/conformance_and_safety.rs::prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance`.
 -/
 
 import Std.Tactic.BVDecide

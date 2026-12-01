@@ -14,7 +14,9 @@ use lean_svm_jit::jit::{
 };
 use lean_svm_jit::sbpf::{parse_elf, verify_program, Version};
 use lean_svm_jit::sbpf_jit::{
-    debug_emit_direct_map_helpers, SbpfJitContext, TlbEntry, CTX_CB_KIND_OFF, CTX_COMPILE_CB_OFF,
+    debug_emit_direct_map_helpers, debug_emit_prod_mem_helpers, small_tlb_bucket, tlb_bucket,
+    SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+    CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM, CTX_CB_KIND_OFF, CTX_COMPILE_CB_OFF,
     CTX_COMPILE_DATA_OFF, CTX_FIXED_REGIONS_OFF, CTX_FRAMES_PTR_OFF, CTX_HOST_RSP_OFF,
     CTX_SLOW_MEM_ADDR_OFF, CTX_SLOW_MEM_CALLS_OFF, CTX_SLOW_MEM_TAIL_OFF, CTX_SLOW_MEM_VAL_OFF,
     CTX_SMALL_TLB_OFF, CTX_STACK_BIAS_OFF as SBPF_CTX_STACK_BIAS_OFF, CTX_TLB_OFF,
@@ -323,8 +325,11 @@ fn sbpf_jit_context_abi_offsets_match_lean() {
     assert_eq!(offset_of!(TlbEntry, host_ptr), 24);
 }
 
-/// Bit-for-bit Lean 4 ↔ Rust x86-64 machine-code conformance test for all 9 Direct Mapping helpers
-/// (`LBL_MEM_{LD,ST}_{1,2,4,8}` and `LBL_LOOP_RESOLVE_REGION`) proven in `DirectMapProofs.lean`.
+/// Bit-for-bit Lean 4 ↔ Rust x86-64 machine-code conformance test for all 9 **reference**
+/// Direct Mapping helpers (`emit_mem_resolve_helper_hot` × 8 + `emit_loop_resolve_region_helper_hot`)
+/// modeled and proven in `DirectMapJit.lean` / `DirectMapProofs.lean`.
+/// Note: production `sbpf_jit.rs` emits faster SIB-indexed `emit_mem_resolve_fast_hot` and
+/// `emit_rce_resolve_fast_hot`, tested directly in `prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance`.
 #[test]
 fn lean_rust_direct_map_helpers_bit_exact() {
     let lean_bin = Path::new("../../.lake/build/bin/lean-svm-jit-conformance");
@@ -360,6 +365,356 @@ fn lean_rust_direct_map_helpers_bit_exact() {
             let (_insn, n) = x64::decode_insn(&rust_bytes[off..])
                 .unwrap_or_else(|| panic!("x64::decode_insn failed in {name} at offset {off}"));
             off += n;
+        }
+    }
+}
+
+/// Decode (`x64::decode_insn` + `llvm-mc`) and exhaustive live execution conformance test for
+/// the **actual production** fast Direct Mapping helpers (`emit_mem_resolve_fast_hot` × 8 widths
+/// + `emit_rce_resolve_fast_hot` × 2 R/W) across Fixed, L1, L2, TLB miss, RO store rejection,
+/// `W=1` underflow (`vaddr - 1`), `W=2,4,8` exact boundaries & `u64::MAX` wraparound, and RCE spans!
+#[test]
+fn prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance() {
+    let prod_helpers = debug_emit_prod_mem_helpers();
+    assert_eq!(prod_helpers.len(), 10);
+    let has_llvm_mc = Command::new("llvm-mc")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    for (name, bytes) in &prod_helpers {
+        assert!(!bytes.is_empty(), "{name} emitted empty code");
+        let mut off = 0usize;
+        while off < bytes.len() {
+            let (_insn, n) = x64::decode_insn(&bytes[off..])
+                .unwrap_or_else(|| panic!("x64::decode_insn failed in {name} at offset {off}"));
+            off += n;
+        }
+        if has_llvm_mc {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut hex_in = String::with_capacity(bytes.len() * 5);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex_in, "0x{b:02x} ");
+            }
+            let mut child = Command::new("llvm-mc")
+                .args(["--disassemble", "--triple=x86_64-unknown-linux-gnu"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(hex_in.as_bytes()).unwrap();
+            let dis = child.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&dis.stderr);
+            assert!(
+                dis.status.success() && !stderr.contains("invalid instruction"),
+                "llvm-mc rejected production helper {name}!\nstderr:\n{stderr}"
+            );
+        }
+    }
+
+    // Semantic boundary harness exercising actual JIT-compiled `emit_mem_resolve_fast_hot`
+    // and `emit_rce_resolve_fast_hot` across Fixed, L1, L2, RO, underflow, and u64::MAX wrap.
+    fn enc(op: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = op;
+        b[1] = (dst & 0xF) | ((src & 0xF) << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    }
+
+    // Slow-path trampoline: records miss into `slow_mem_calls` and returns AccessViolation
+    // so ANY fast-path miss/OOB/RO/wraparound is immediately distinguishable from a fast hit!
+    unsafe extern "C" fn miss_reject_trampoline(ctx_ptr: u64) -> u32 {
+        let ctx = &mut *(ctx_ptr as *mut SbpfJitContext);
+        ctx.slow_mem_calls += 1;
+        assert!(
+            ctx.cb_kind == CB_KIND_RESOLVE_ADDR as u32 || ctx.cb_kind == CB_KIND_SLOW_MEM as u32,
+            "unexpected cb_kind={}",
+            ctx.cb_kind
+        );
+        ctx.exit_code = SbpfExitCode::AccessViolation as u32;
+        1
+    }
+
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+    };
+
+    // Backing buffers with distinct recognizable patterns:
+    // - Fixed slot 1 (`rodata`, RO): vaddr = 0x1_0000_1000, len = 64, writable = false
+    // - Fixed slot 3 (`heap`, RW):   vaddr = 0x3_0000_2000, len = 64, writable = true
+    // - L1 TLB (`acct_big`, RW):     vaddr = 0x4_0010_0000, len = 64, writable = true
+    // - L1 TLB (`acct_ro`, RO):      vaddr = 0x4_0020_0000, len = 64, writable = false
+    // - L2 small TLB (`acct_s`, RW): vaddr = 0x4_0010_0180 (same L1 bucket as acct_big!), len = 32, writable = true
+    // - L2 small TLB (`acct_sro`,RO):vaddr = 0x4_0020_0180 (same L1 bucket as acct_ro!), len = 32, writable = false
+    let mut stack = vec![0u8; 8192];
+    let mut ro_fixed = (0u8..64).map(|i| 0x10u8.wrapping_add(i)).collect::<Vec<_>>();
+    let mut rw_fixed = (0u8..64).map(|i| 0x50u8.wrapping_add(i)).collect::<Vec<_>>();
+    let mut rw_l1 = (0u8..64).map(|i| 0x80u8.wrapping_add(i)).collect::<Vec<_>>();
+    let mut ro_l1 = (0u8..64).map(|i| 0xC0u8.wrapping_add(i)).collect::<Vec<_>>();
+    let mut rw_l2 = (0u8..32).map(|i| 0x20u8.wrapping_add(i)).collect::<Vec<_>>();
+    let mut ro_l2 = (0u8..32).map(|i| 0xA0u8.wrapping_add(i)).collect::<Vec<_>>();
+
+    const V_RO_FIXED: u64 = 0x1_0000_1000;
+    const V_RW_FIXED: u64 = 0x3_0000_2000;
+    const V_RW_L1: u64 = 0x4_0010_0000;
+    const V_RO_L1: u64 = 0x4_0020_0000;
+    const V_RW_L2: u64 = 0x4_0010_0180;
+    const V_RO_L2: u64 = 0x4_0020_0280;
+    assert_eq!(tlb_bucket(V_RW_L1), tlb_bucket(V_RW_L2));
+    assert_eq!(tlb_bucket(V_RO_L1), tlb_bucket(V_RO_L2));
+    assert_ne!(small_tlb_bucket(V_RW_L2), small_tlb_bucket(V_RO_L2));
+
+    let make_ctx = |r1: u64,
+                    r2: u64,
+                    stack: &mut [u8],
+                    ro_fixed: &mut [u8],
+                    rw_fixed: &mut [u8],
+                    rw_l1: &mut [u8],
+                    ro_l1: &mut [u8],
+                    rw_l2: &mut [u8],
+                    ro_l2: &mut [u8]|
+     -> SbpfJitContext {
+        let mut regs = [0u64; 11];
+        regs[1] = r1;
+        regs[2] = r2;
+        regs[10] = 0x2_0000_1000;
+        let mut ctx = SbpfJitContext::new_for_invoke(10_000, 0, &regs);
+        ctx.fixed_regions[1] = TlbEntry {
+            vaddr: V_RO_FIXED,
+            read_len: ro_fixed.len() as u64,
+            write_len: 0,
+            host_ptr: ro_fixed.as_mut_ptr() as u64,
+        };
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: 0x2_0000_0000,
+            read_len: stack.len() as u64,
+            write_len: stack.len() as u64,
+            host_ptr: stack.as_mut_ptr() as u64,
+        };
+        ctx.fixed_regions[3] = TlbEntry {
+            vaddr: V_RW_FIXED,
+            read_len: rw_fixed.len() as u64,
+            write_len: rw_fixed.len() as u64,
+            host_ptr: rw_fixed.as_mut_ptr() as u64,
+        };
+        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+        ctx.tlb[tlb_bucket(V_RW_L1)] = TlbEntry {
+            vaddr: V_RW_L1,
+            read_len: rw_l1.len() as u64,
+            write_len: rw_l1.len() as u64,
+            host_ptr: rw_l1.as_mut_ptr() as u64,
+        };
+        ctx.tlb[tlb_bucket(V_RO_L1)] = TlbEntry {
+            vaddr: V_RO_L1,
+            read_len: ro_l1.len() as u64,
+            write_len: 0,
+            host_ptr: ro_l1.as_mut_ptr() as u64,
+        };
+        ctx.small_tlb[small_tlb_bucket(V_RW_L2)] = TlbEntry {
+            vaddr: V_RW_L2,
+            read_len: rw_l2.len() as u64,
+            write_len: rw_l2.len() as u64,
+            host_ptr: rw_l2.as_mut_ptr() as u64,
+        };
+        ctx.small_tlb[small_tlb_bucket(V_RO_L2)] = TlbEntry {
+            vaddr: V_RO_L2,
+            read_len: ro_l2.len() as u64,
+            write_len: 0,
+            host_ptr: ro_l2.as_mut_ptr() as u64,
+        };
+        ctx
+    };
+
+    // 1. Test ALL 8 single-access widths/dirs (`emit_mem_resolve_fast_hot`) across EVERY tier + edge!
+    let width_specs: &[(u64, u8, u8)] = &[
+        (1, 0x71, 0x73), // ldxb / stxb
+        (2, 0x69, 0x6b), // ldxh / stxh
+        (4, 0x61, 0x63), // ldxw / stxw
+        (8, 0x79, 0x7b), // ldxdw / stxdw
+    ];
+    for &(w, ld_op, st_op) in width_specs {
+        let ld_text: Vec<u8> = [enc(ld_op, 0, 1, 0, 0), enc(0x95, 0, 0, 0, 0)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let st_text: Vec<u8> = [enc(st_op, 1, 2, 0, 0), enc(0x95, 0, 0, 0, 0)]
+            .into_iter()
+            .flatten()
+            .collect();
+        let ld_prog = SbpfCompiledProgram::compile(cfg, &ld_text, 0, &|_| false, &|_| None).unwrap();
+        let st_prog = SbpfCompiledProgram::compile(cfg, &st_text, 0, &|_| false, &|_| None).unwrap();
+
+        let regions: &[(&str, u64, u64, bool)] = &[
+            ("fixed_ro", V_RO_FIXED, 64, false),
+            ("fixed_rw", V_RW_FIXED, 64, true),
+            ("l1_rw", V_RW_L1, 64, true),
+            ("l1_ro", V_RO_L1, 64, false),
+            ("l2_rw", V_RW_L2, 32, true),
+            ("l2_ro", V_RO_L2, 32, false),
+        ];
+        for &(tier, base, len, writable) in regions {
+            // Exact valid boundaries: start (`base`) and last valid (`base + len - w`)
+            for addr in [base, base + len - w] {
+                let mut ctx = make_ctx(
+                    addr,
+                    0x1122_3344_5566_7788,
+                    &mut stack,
+                    &mut ro_fixed,
+                    &mut rw_fixed,
+                    &mut rw_l1,
+                    &mut ro_l1,
+                    &mut rw_l2,
+                    &mut ro_l2,
+                );
+                let (rc, _) = unsafe {
+                    ld_prog
+                        .run_with_text_counted(&mut ctx, 0, &ld_text, &|_| false, &|_| None, miss_reject_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "load w={w} {tier} addr={addr:#x} must hit");
+                assert_eq!(ctx.slow_mem_calls, 0, "load w={w} {tier} must hit inline fast path");
+
+                let mut ctx_w = make_ctx(
+                    addr,
+                    0xAABB_CCDD_EEFF_0011,
+                    &mut stack,
+                    &mut ro_fixed,
+                    &mut rw_fixed,
+                    &mut rw_l1,
+                    &mut ro_l1,
+                    &mut rw_l2,
+                    &mut ro_l2,
+                );
+                let (rc_w, _) = unsafe {
+                    st_prog
+                        .run_with_text_counted(&mut ctx_w, 0, &st_text, &|_| false, &|_| None, miss_reject_trampoline)
+                        .unwrap()
+                };
+                if writable {
+                    assert_eq!(rc_w, SbpfExitCode::Ok, "store w={w} {tier} addr={addr:#x} must hit");
+                    assert_eq!(ctx_w.slow_mem_calls, 0);
+                } else {
+                    assert_eq!(rc_w, SbpfExitCode::AccessViolation, "RO store w={w} {tier} MUST reject!");
+                    assert_eq!(ctx_w.slow_mem_calls, 1, "RO store must fall through to slow path");
+                }
+            }
+
+            // Invalid boundaries: underflow (`base - 1`), first OOB (`base + len - w + 1`),
+            // exact end (`base + len`), and `u64::MAX` wraparound!
+            for bad_addr in [base - 1, base + len - w + 1, base + len, u64::MAX, u64::MAX - (w - 1)] {
+                let mut ctx = make_ctx(
+                    bad_addr,
+                    0x55,
+                    &mut stack,
+                    &mut ro_fixed,
+                    &mut rw_fixed,
+                    &mut rw_l1,
+                    &mut ro_l1,
+                    &mut rw_l2,
+                    &mut ro_l2,
+                );
+                let (rc, _) = unsafe {
+                    ld_prog
+                        .run_with_text_counted(&mut ctx, 0, &ld_text, &|_| false, &|_| None, miss_reject_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::AccessViolation, "OOB load w={w} {tier} bad={bad_addr:#x} MUST miss!");
+                assert_eq!(ctx.slow_mem_calls, 1);
+
+                let mut ctx_w = make_ctx(
+                    bad_addr,
+                    0x55,
+                    &mut stack,
+                    &mut ro_fixed,
+                    &mut rw_fixed,
+                    &mut rw_l1,
+                    &mut ro_l1,
+                    &mut rw_l2,
+                    &mut ro_l2,
+                );
+                let (rc_w, _) = unsafe {
+                    st_prog
+                        .run_with_text_counted(&mut ctx_w, 0, &st_text, &|_| false, &|_| None, miss_reject_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc_w, SbpfExitCode::AccessViolation, "OOB store w={w} {tier} bad={bad_addr:#x} MUST miss!");
+                assert_eq!(ctx_w.slow_mem_calls, 1);
+            }
+        }
+    }
+
+    // 2. Test production `emit_rce_resolve_fast_hot` (R & W) via 2-load & 2-store 16-byte RCE windows!
+    let rce_ld_text: Vec<u8> = [
+        enc(0x79, 0, 1, 0, 0),  // ldxdw r0, [r1+0]
+        enc(0x79, 3, 1, 8, 0),  // ldxdw r3, [r1+8]
+        enc(0x0f, 0, 3, 0, 0),  // add64 r0, r3
+        enc(0x95, 0, 0, 0, 0),  // exit
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let rce_st_text: Vec<u8> = [
+        enc(0x7b, 1, 2, 0, 0),  // stxdw [r1+0], r2
+        enc(0x7b, 1, 2, 8, 0),  // stxdw [r1+8], r2
+        enc(0x95, 0, 0, 0, 0),  // exit
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let rce_ld = SbpfCompiledProgram::compile(cfg, &rce_ld_text, 0, &|_| false, &|_| None).unwrap();
+    let rce_st = SbpfCompiledProgram::compile(cfg, &rce_st_text, 0, &|_| false, &|_| None).unwrap();
+
+    for &(tier, base, len, writable) in &[
+        ("fixed_ro", V_RO_FIXED, 64u64, false),
+        ("fixed_rw", V_RW_FIXED, 64u64, true),
+        ("l1_rw", V_RW_L1, 64u64, true),
+        ("l1_ro", V_RO_L1, 64u64, false),
+        ("l2_rw", V_RW_L2, 32u64, true),
+        ("l2_ro", V_RO_L2, 32u64, false),
+    ] {
+        // Exact last valid 16B span: `base + len - 16`
+        let ok_addr = base + len - 16;
+        let mut ctx = make_ctx(ok_addr, 0xCAFE, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+        let (rc, _) = unsafe {
+            rce_ld.run_with_text_counted(&mut ctx, 0, &rce_ld_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok, "RCE load {tier} exact span must hit");
+        assert_eq!(ctx.slow_mem_calls, 0);
+
+        let mut ctx_w = make_ctx(ok_addr, 0xCAFE, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+        let (rc_w, _) = unsafe {
+            rce_st.run_with_text_counted(&mut ctx_w, 0, &rce_st_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+        };
+        if writable {
+            assert_eq!(rc_w, SbpfExitCode::Ok, "RCE store {tier} exact span must hit");
+            assert_eq!(ctx_w.slow_mem_calls, 0);
+        } else {
+            assert_eq!(rc_w, SbpfExitCode::AccessViolation, "RCE RO store {tier} MUST reject!");
+            assert_eq!(ctx_w.slow_mem_calls, 1);
+        }
+
+        // OOB / straddle / underflow / wraparound: `base - 1`, `base + len - 15`, `u64::MAX - 8`
+        for bad_addr in [base - 1, base + len - 15, u64::MAX - 8] {
+            let mut ctx_b = make_ctx(bad_addr, 0xCAFE, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+            let (rc_b, _) = unsafe {
+                rce_ld.run_with_text_counted(&mut ctx_b, 0, &rce_ld_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+            };
+            assert_eq!(rc_b, SbpfExitCode::AccessViolation, "RCE OOB load {tier} {bad_addr:#x} MUST reject!");
+
+            let mut ctx_bw = make_ctx(bad_addr, 0xCAFE, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+            let (rc_bw, _) = unsafe {
+                rce_st.run_with_text_counted(&mut ctx_bw, 0, &rce_st_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+            };
+            assert_eq!(rc_bw, SbpfExitCode::AccessViolation, "RCE OOB store {tier} {bad_addr:#x} MUST reject!");
         }
     }
 }

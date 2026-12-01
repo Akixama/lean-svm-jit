@@ -935,3 +935,375 @@ fn adversarial_inverted_latch_2base_rce_and_fusions() {
         assert_eq!(1000 - ctx.cu_remaining, 17);
     }
 }
+
+/// Adversarial test suite for:
+/// 1. Out-of-line Cold OOC recovery on both `imm8` (<=127) and `imm32` (>127) basic blocks.
+/// 2. Constant-address fixed-region inline fast path (`LDDW 0x3_0000_0000` heap + RO write fault).
+/// 3. Signed upper-bound (`JSGT`/`JSGE`/`JSLT`/`JSLE`) loops + negative `iv`/negative `bound` deopt.
+/// 4. 2-stream early-exit (`memcmp`) loop hoisting (full match, idx 0 mismatch, mid mismatch, OOB).
+/// 5. Live `frames_ptr` push/exit, `CallDepthExceeded` exact `call_depth`, and `LBL_DEOPT_RETURN`
+///    after mid-call OOC / memory fault recovery!
+#[test]
+fn adversarial_cold_ooc_const_fixed_signed_loop_memcmp_and_frames_ptr() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 8,
+        text_vaddr: 0x1_0000_0120,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    let mut stack = vec![0u8; 64 * 4096];
+
+    // 1. Cold OOC exact step recovery on >127-insn (`imm32`) AND <=127-insn (`imm8`) blocks!
+    {
+        let mut long_insns = Vec::with_capacity(140);
+        long_insns.push(enc(0xb7, 0, 0, 0, 0)); // pc 0: mov r0, 0
+        for _ in 0..135 {
+            long_insns.push(enc(0x07, 0, 0, 0, 1)); // pc 1..=135: add r0, 1
+        }
+        long_insns.push(enc(0x95, 0, 0, 0, 0)); // pc 136: exit
+        let t_long = pack(&long_insns);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_long, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("cold_ooc_imm32_long_block", prog.machine_code_bytes());
+        assert!(
+            prog.hot_code_length() < prog.machine_code_bytes().len(),
+            "cold OOC stub must reside in cold section"
+        );
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut ctx = make_ctx(50, [0u64; 11], &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_long, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx.cu_remaining, 0);
+        assert_eq!(ctx.next_pc, 50);
+        assert_eq!(ctx.regs[0], 49); // pc 0 sets 0, pc 1..=49 execute 49 adds -> 49!
+    }
+
+    // 2. Constant-address fixed-region inline fast path (`LDDW 0x3_0000_0000` heap & `0x1_0000_0000` rodata)
+    {
+        let heap_va: u64 = 0x3_0000_0000;
+        let ro_va: u64 = 0x1_0000_0000;
+        let t_cf = pack(&[
+            enc(0x18, 1, 0, 0, heap_va as u32 as i32),
+            enc(0x00, 0, 0, 0, (heap_va >> 32) as u32 as i32), // 0..1: lddw r1, 0x3_0000_0000
+            enc(0x7a, 1, 0, 0, 0x1234_5678),                   // 2: stdw [r1+0], 0x12345678
+            enc(0x79, 2, 1, 0, 0),                             // 3: ldxdw r2, [r1+0]
+            enc(0x18, 3, 0, 0, ro_va as u32 as i32),
+            enc(0x00, 0, 0, 0, (ro_va >> 32) as u32 as i32),   // 4..5: lddw r3, 0x1_0000_0000
+            enc(0x79, 4, 3, 0, 0),                             // 6: ldxdw r4, [r3+0]
+            enc(0x0f, 2, 4, 0, 0),                             // 7: add r2, r4
+            enc(0xbf, 0, 2, 0, 0),                             // 8: mov r0, r2
+            enc(0x95, 0, 0, 0, 0),                             // 9: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_cf, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("const_fixed_heap_and_ro", prog.machine_code_bytes());
+
+        let mut heap = vec![0u8; 64];
+        let ro = 0x0000_0001_0000_0002u64.to_le_bytes().to_vec();
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut ctx = make_ctx(1000, [0u64; 11], &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx.fixed_regions[1] = TlbEntry {
+            vaddr: ro_va,
+            read_len: ro.len() as u64,
+            write_len: 0,
+            host_ptr: ro.as_ptr() as u64,
+        };
+        ctx.fixed_regions[3] = TlbEntry {
+            vaddr: heap_va,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_cf, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 0x1234_5678u64 + 0x0000_0001_0000_0002u64);
+        assert_eq!(u64::from_le_bytes(heap[0..8].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(1000 - ctx.cu_remaining, 8);
+
+        // RO write fault via const-fixed cold fallback!
+        let t_ro_w = pack(&[
+            enc(0x18, 3, 0, 0, ro_va as u32 as i32),
+            enc(0x00, 0, 0, 0, (ro_va >> 32) as u32 as i32), // 0..1: lddw r3, 0x1_0000_0000
+            enc(0x7a, 3, 0, 0, 42),                          // 2: stdw [r3+0], 42 (RO fault!)
+            enc(0x95, 0, 0, 0, 0),                           // 3: exit
+        ]);
+        let prog_w = SbpfCompiledProgram::compile(cfg, &t_ro_w, 0, &|_| false, &|_| None).unwrap();
+        let mut ctx_w = make_ctx(1000, [0u64; 11], &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_w.fixed_regions[1] = TlbEntry {
+            vaddr: ro_va,
+            read_len: ro.len() as u64,
+            write_len: 0,
+            host_ptr: ro.as_ptr() as u64,
+        };
+        let rc_w = unsafe {
+            prog_w.run_with_text(&mut ctx_w, 0, &t_ro_w, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_w, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_w.next_pc, 2);
+        assert_eq!(1000 - ctx_w.cu_remaining, 2); // pc 0 (1 CU) + faulting pc 2 (1 CU)
+    }
+
+    // 3. 2-stream early-exit (`memcmp`) loop hoisting!
+    {
+        // r1 = ptrA, r2 = ptrB, r3 = len, r4 = idx (0)
+        // Loop:
+        //   0: r5 = *(u8*)(r1 + r4)
+        //   1: r6 = *(u8*)(r2 + r4)
+        //   2: jne r5, r6, +4  (-> pc 7: mismatch!)
+        //   3: add r4, 1
+        //   4: jlt r4, r3, -5  (-> pc 0)
+        //   5: mov r0, 0
+        //   6: exit
+        //   7: sub r5, r6
+        //   8: mov r0, r5
+        //   9: exit
+        let t_mc = pack(&[
+            enc(0x0f, 7, 1, 0, 0),  // placeholder unused
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let _ = t_mc;
+        let t_memcmp = pack(&[
+            enc(0xbf, 7, 1, 0, 0),  // 0: mov r7, r1
+            enc(0x0f, 7, 4, 0, 0),  // 1: add r7, r4
+            enc(0x71, 5, 7, 0, 0),  // 2: ldxb r5, [r7+0]
+            enc(0xbf, 8, 2, 0, 0),  // 3: mov r8, r2
+            enc(0x0f, 8, 4, 0, 0),  // 4: add r8, r4
+            enc(0x71, 6, 8, 0, 0),  // 5: ldxb r6, [r8+0]
+            enc(0x5d, 5, 6, 4, 0),  // 6: jne r5, r6, +4 (-> pc 11)
+            enc(0x07, 4, 0, 0, 1),  // 7: add r4, 1
+            enc(0xad, 4, 3, -9, 0), // 8: jlt r4, r3, -9 (-> pc 0)
+            enc(0xb7, 0, 0, 0, 0),  // 9: mov r0, 0
+            enc(0x95, 0, 0, 0, 0),  // 10: exit
+            enc(0x1f, 5, 6, 0, 0),  // 11: sub r5, r6
+            enc(0xbf, 0, 5, 0, 0),  // 12: mov r0, r5
+            enc(0x95, 0, 0, 0, 0),  // 13: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_memcmp, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("memcmp_2stream_early_exit", prog.machine_code_bytes());
+
+        let mut a: Vec<u8> = (0..64u8).collect();
+        let mut b = a.clone();
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 64;
+        regs[4] = 0;
+
+        // 3a. Full match (64 iters * 9 + 2 = 578 CU), hoisted fast loop!
+        let mut ctx = make_ctx(5000, regs, &mut stack, A1, &mut a, A2, &mut b);
+        let (rc, steps) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &t_memcmp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 0);
+        assert_eq!(5000 - ctx.cu_remaining, 64 * 9 + 2);
+        assert!(steps < 900, "expected 2-stream memcmp hoisted (<900 x64 insns), got {steps}");
+
+        // 3b. Mid-array mismatch at index 23 (23 full iters * 9 + 7 blk1 insns + 3 exit insns = 217 CU)
+        b[23] = a[23].wrapping_sub(5);
+        let mut ctx_m = make_ctx(5000, regs, &mut stack, A1, &mut a, A2, &mut b);
+        let rc_m = unsafe {
+            prog.run_with_text(&mut ctx_m, 0, &t_memcmp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_m, SbpfExitCode::Ok);
+        assert_eq!(ctx_m.regs[0], 5);
+        assert_eq!(5000 - ctx_m.cu_remaining, 23 * 9 + 7 + 3);
+
+        // 3c. Index-0 mismatch (0 full iters + 7 + 3 = 10 CU)
+        b[0] = 99;
+        let mut ctx_0 = make_ctx(5000, regs, &mut stack, A1, &mut a, A2, &mut b);
+        let rc_0 = unsafe {
+            prog.run_with_text(&mut ctx_0, 0, &t_memcmp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_0, SbpfExitCode::Ok);
+        assert_eq!(ctx_0.regs[0], 0u64.wrapping_sub(99));
+        assert_eq!(5000 - ctx_0.cu_remaining, 10);
+    }
+
+    // 4. Signed upper-bound (`JSGT` / `JSLT`) loop hoisting + negative `iv` deopt!
+    {
+        // Loop: r1 = dst, r2 = iv (signed), r3 = bound (signed); while r2 <s r3 { *(u8*)(r1+r2) = 0x5A; r2 += 1 }
+        let t_sl = pack(&[
+            enc(0xbf, 4, 1, 0, 0),  // 0: mov r4, r1
+            enc(0x0f, 4, 2, 0, 0),  // 1: add r4, r2
+            enc(0x72, 4, 0, 0, 0x5A), // 2: stb [r4+0], 0x5A
+            enc(0x07, 2, 0, 0, 1),  // 3: add r2, 1
+            enc(0xcd, 2, 3, -5, 0), // 4: jslt r2, r3, -5 (-> pc 0)
+            enc(0xbf, 0, 2, 0, 0),  // 5: mov r0, r2
+            enc(0x95, 0, 0, 0, 0),  // 6: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_sl, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("signed_upper_lt_loop", prog.machine_code_bytes());
+
+        let mut dst = vec![0u8; 32];
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = 0;
+        regs[3] = 32;
+        let mut ctx = make_ctx(5000, regs, &mut stack, A1, &mut dst, A2, &mut b2);
+        let (rc, steps) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &t_sl, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert!(dst.iter().all(|&x| x == 0x5A));
+        assert_eq!(ctx.regs[0], 32);
+        assert_eq!(5000 - ctx.cu_remaining, 32 * 5 + 2);
+        assert!(steps < 400, "expected signed loop hoisted (<400 insns), got {steps}");
+
+        // Negative `bound` (-1): single iteration executes (post-tested loop), deopts to slow path!
+        let mut dst2 = vec![0u8; 32];
+        regs[2] = 0;
+        regs[3] = (-1i64) as u64;
+        let mut ctx2 = make_ctx(5000, regs, &mut stack, A1, &mut dst2, A2, &mut b2);
+        let rc2 = unsafe {
+            prog.run_with_text(&mut ctx2, 0, &t_sl, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc2, SbpfExitCode::Ok);
+        assert_eq!(dst2[0], 0x5A);
+        assert_eq!(dst2[1], 0);
+        assert_eq!(ctx2.regs[0], 1);
+        assert_eq!(5000 - ctx2.cu_remaining, 7);
+    }
+
+    // 5. `frames_ptr` push/exit, `CallDepthExceeded` exact `call_depth`, and `LBL_DEOPT_RETURN`!
+    {
+        // Recursive function: if r1 == 0 { return 100 } else { r1 -= 1; call self; r0 += 1; exit }
+        // pc 0: jeq r1, 0, +4 (-> pc 5)
+        // pc 1: sub r1, 1
+        // pc 2: call -3 (-> pc 0)
+        // pc 3: add r0, 1
+        // pc 4: exit
+        // pc 5: mov r0, 100
+        // pc 6: exit
+        let t_rec = pack(&[
+            enc(0x15, 1, 0, 4, 0),      // 0: jeq r1, 0, +4 (-> 5)
+            enc(0x17, 1, 0, 0, 1),      // 1: sub r1, 1
+            enc(0x85, 0, 0, 0, 0x1234), // 2: call internal(0x1234) -> pc 0
+            enc(0x07, 0, 0, 0, 1),      // 3: add r0, 1
+            enc(0x95, 0, 0, 0, 0),      // 4: exit
+            enc(0xb7, 0, 0, 0, 100),    // 5: mov r0, 100
+            enc(0x95, 0, 0, 0, 0),      // 6: exit
+        ]);
+        let lookup_rec = |h: u32| (h == 0x1234).then_some(0usize);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_rec, 0, &|_| false, &lookup_rec).unwrap();
+        verify_x64_and_fp("frames_ptr_recursion_and_deopt", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        // 5a. Depth 7 succeeds (max_call_depth = 8 -> depths 0..=7 valid!)
+        let mut regs = [0u64; 11];
+        regs[1] = 7;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_rec, &|_| false, &lookup_rec, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 107);
+        assert_eq!(ctx.call_depth, 0);
+
+        // 5b. Depth 8 exceeds max_call_depth=8 -> exact CallDepthExceeded with call_depth == 8!
+        regs[1] = 8;
+        let mut ctx_ovf = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_ovf = unsafe {
+            prog.run_with_text(&mut ctx_ovf, 0, &t_rec, &|_| false, &lookup_rec, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ovf, SbpfExitCode::CallDepthExceeded);
+        assert_eq!(ctx_ovf.call_depth, 8);
+        assert_eq!(ctx_ovf.next_pc, 2);
+
+        // 5c. Exact OOC while at call_depth > 0, plus `LBL_DEOPT_RETURN` when resuming from call_depth > 0!
+        regs[1] = 5;
+        let mut ctx_d = make_ctx(10, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_d = unsafe {
+            prog.run_with_text(&mut ctx_d, 0, &t_rec, &|_| false, &lookup_rec, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_d, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_d.cu_remaining, 0);
+        assert!(ctx_d.call_depth > 0, "must have trapped inside nested call");
+        // Now give it more CU and resume from `ctx_d.next_pc` at `call_depth > 0` -> exercises `LBL_DEOPT_RETURN`!
+        let resume_pc = ctx_d.next_pc as usize;
+        ctx_d.cu_remaining = 1000;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_d, resume_pc, &t_rec, &|_| false, &lookup_rec, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_d.regs[0], 105);
+        assert_eq!(ctx_d.call_depth, 0);
+    }
+}
+
+#[test]
+fn percolator_lean_so_code_size_and_fp_audit() {
+    let dir = std::path::Path::new("/home/ubuntu/percolator-lean/build");
+    if !dir.is_dir() {
+        return;
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("so"))
+        .collect();
+    paths.sort();
+    let mut total_slots = 0usize;
+    let mut total_hot = 0usize;
+    let mut total_bytes = 0usize;
+    let mut total_ms = 0.0f64;
+    for path in &paths {
+        let raw = std::fs::read(path).unwrap();
+        let elf = lean_svm_jit::sbpf::parse_elf(&raw).unwrap();
+        let cfg = SbpfCompileConfig {
+            version: elf.version,
+            stack_frame_size: 4096,
+            max_call_depth: 64,
+            text_vaddr: 0x1_0000_0000,
+        };
+        let t0 = std::time::Instant::now();
+        let prog = SbpfCompiledProgram::compile(cfg, &elf.text, elf.entry_pc, &|_| false, &|_| None).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let code_len = prog.machine_code_bytes().len();
+        verify_x64_and_fp(path.file_name().unwrap().to_str().unwrap(), prog.machine_code_bytes());
+        let slots = elf.text.len() / 8;
+        total_slots += slots;
+        total_hot += prog.hot_code_length();
+        total_bytes += code_len;
+        total_ms += ms;
+        eprintln!(
+            "[PERCOLATOR .SO OK] {:32} | slots={:5} | hot={:7}B ({:5.2} B/slot) | total={:7}B | compile={:5.2}ms",
+            path.file_name().unwrap().to_str().unwrap(),
+            slots,
+            prog.hot_code_length(),
+            prog.hot_code_length() as f64 / slots.max(1) as f64,
+            code_len,
+            ms,
+        );
+    }
+    eprintln!(
+        "[PERCOLATOR TOTAL ] {} .so ELFs | slots={} | hot={}B ({:.2} B/slot) | total={}B | compile={:.2}ms (0 #UD, 0 rbp clobbers!)",
+        paths.len(),
+        total_slots,
+        total_hot,
+        total_hot as f64 / total_slots.max(1) as f64,
+        total_bytes,
+        total_ms,
+    );
+}

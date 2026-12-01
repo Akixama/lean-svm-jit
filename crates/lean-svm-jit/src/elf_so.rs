@@ -663,6 +663,13 @@ impl SharedLibVm {
                     self.write_n(addr, old.wrapping_sub(rhs), 8, pc)?;
                     flags = Flags::sub64(old, rhs);
                 }
+                Insn::SubMemImm32(b, disp, imm) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    let old = self.read_n(addr, 4, pc)? as u32;
+                    let rhs = imm as u32;
+                    self.write_n(addr, old.wrapping_sub(rhs) as u64, 4, pc)?;
+                    flags = Flags::sub32(old, rhs);
+                }
                 Insn::SubMemRR64(b, disp, s) => {
                     let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                     let old = self.read_n(addr, 8, pc)?;
@@ -690,9 +697,21 @@ impl SharedLibVm {
                     flags = Flags::sub64(a, rhs);
                     regs[d as usize] = a.wrapping_sub(rhs);
                 }
+                Insn::StoreMemImm64(b, disp, imm) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, imm as i64 as u64, 8, pc)?;
+                }
                 Insn::StoreMemImm32(b, disp, imm) => {
                     let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                     self.write_n(addr, imm as u32 as u64, 4, pc)?;
+                }
+                Insn::StoreMemImm16(b, disp, imm) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, imm as u64, 2, pc)?;
+                }
+                Insn::StoreMemImm8(b, disp, imm) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    self.write_n(addr, imm as u64, 1, pc)?;
                 }
                 Insn::JmpRel32(rel) => rip = next_rip.wrapping_add(rel as i64 as u64),
                 Insn::JccRel32(cc, rel) => {

@@ -207,10 +207,26 @@ struct DynamicProfile {
     body_rbp_r10_reload: u64,
     body_call: u64,
     body_other: u64,
+    taken_jcc: u64,
+    not_taken_jcc: u64,
+    uncond_jmp: u64,
+    total_calls: u64,
+    total_rets: u64,
+    total_imul: u64,
+    mem_fixed_hits: u64,
+    mem_l1_hits: u64,
+    mem_l2_hits: u64,
+    rce_fixed_hits: u64,
+    rce_l1_hits: u64,
+    rce_l2_hits: u64,
+    unique_cl64: HashSet<(usize, u32)>,
+    unique_pg4k: HashSet<(usize, u32)>,
     /// `(prog_idx, start_pc, sbpf_insn_count)` -> dynamic x86-64 insns
     block_insns: HashMap<(usize, u32, u32), u64>,
     /// `(prog_idx, start_pc)` -> block entries (hits)
     block_entries: HashMap<(usize, u32), u64>,
+    /// `(prog_idx, start_pc, sbpf_insn_count)` -> dynamic LBL_MEM_* calls originating from this block
+    block_mem_calls: HashMap<(usize, u32, u32), u64>,
 }
 
 struct CompiledMainnetProg {
@@ -222,6 +238,7 @@ struct CompiledMainnetProg {
     compiled: SbpfCompiledProgram,
     compile_ms: f64,
     code_bytes: usize,
+    hot_code_bytes: usize,
     helper_ranges: Vec<(&'static str, u32, u32)>,
 }
 
@@ -492,6 +509,7 @@ impl SbpfMainnetEngine {
             .expect("SbpfCompiledProgram::compile");
             let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let code_bytes = compiled.machine_code_length();
+            let hot_code_bytes = compiled.hot_code_length();
             let helper_ranges = build_helper_ranges(&compiled);
 
             engine.programs.insert(
@@ -504,6 +522,7 @@ impl SbpfMainnetEngine {
                     compiled,
                     compile_ms,
                     code_bytes,
+                    hot_code_bytes,
                     helper_ranges,
                 }),
             );
@@ -839,6 +858,10 @@ impl SbpfMainnetEngine {
             .map(|&(off, _, _)| off)
             .unwrap_or(u32::MAX);
 
+        let code_slice = prog.compiled.machine_code_bytes();
+        let mut prev_jcc_fallthrough: Option<u32> = None;
+        let mut last_body_block: Option<(usize, u32, u32)> = None;
+
         let (exit_code, _steps) = unsafe {
             prog.compiled
                 .run_with_text_profiled(
@@ -850,7 +873,40 @@ impl SbpfMainnetEngine {
                     sbpf_mainnet_trampoline,
                     |rip_off, insn| {
                         let off = rip_off as u32;
+                        if let Some(ft) = prev_jcc_fallthrough.take() {
+                            if off == ft {
+                                local_prof.not_taken_jcc += 1;
+                            } else {
+                                local_prof.taken_jcc += 1;
+                            }
+                        }
                         local_prof.total_insns += 1;
+                        local_prof.unique_cl64.insert((prog_idx, off >> 6));
+                        local_prof.unique_pg4k.insert((prog_idx, off >> 12));
+                        match insn {
+                            X64Insn::JccRel32(_, _) => {
+                                let ilen = lean_svm_jit::x64::decode_insn(&code_slice[rip_off..])
+                                    .map_or(6, |(_, n)| n) as u32;
+                                prev_jcc_fallthrough = Some(off + ilen);
+                            }
+                            X64Insn::JmpRel32(_) | X64Insn::JmpReg(_) => {
+                                local_prof.uncond_jmp += 1;
+                            }
+                            X64Insn::CallRel32(_) | X64Insn::CallReg(_) => {
+                                local_prof.total_calls += 1;
+                            }
+                            X64Insn::Ret => {
+                                local_prof.total_rets += 1;
+                            }
+                            X64Insn::ImulRR64(_, _)
+                            | X64Insn::ImulRR32(_, _)
+                            | X64Insn::ImulImm64(_, _, _)
+                            | X64Insn::ImulImm32(_, _, _)
+                            | X64Insn::Imul64(_) => {
+                                local_prof.total_imul += 1;
+                            }
+                            _ => {}
+                        }
                         if off < first_block_off {
                             let idx = helper_ranges
                                 .partition_point(|&(_, start, _)| start <= off)
@@ -860,6 +916,22 @@ impl SbpfMainnetEngine {
                                     *local_prof.helper_insns.entry(name).or_insert(0) += 1;
                                     if off == start {
                                         *local_prof.helper_calls.entry(name).or_insert(0) += 1;
+                                        if name.starts_with("MEM_") || name.starts_with("RCE_") {
+                                            if let Some(blk) = last_body_block {
+                                                *local_prof.block_mem_calls.entry(blk).or_insert(0) += 1;
+                                            }
+                                        }
+                                    }
+                                    // Classify tier hits by AddRegMem64 offset (7512=fixed, 3408=L1, 5456=L2)
+                                    if let X64Insn::AddRegMem64(Reg::Rax, Reg::Rcx, disp) = insn {
+                                        let is_rce = name.starts_with("RCE_");
+                                        if disp == lean_svm_jit::sbpf_jit::CTX_FIXED_REGIONS_OFF + 24 {
+                                            if is_rce { local_prof.rce_fixed_hits += 1; } else { local_prof.mem_fixed_hits += 1; }
+                                        } else if disp == lean_svm_jit::sbpf_jit::CTX_TLB_OFF + 24 {
+                                            if is_rce { local_prof.rce_l1_hits += 1; } else { local_prof.mem_l1_hits += 1; }
+                                        } else if disp == lean_svm_jit::sbpf_jit::CTX_SMALL_TLB_OFF + 24 {
+                                            if is_rce { local_prof.rce_l2_hits += 1; } else { local_prof.mem_l2_hits += 1; }
+                                        }
                                     }
                                     return;
                                 }
@@ -871,6 +943,7 @@ impl SbpfMainnetEngine {
                                 .partition_point(|&(bo, _, _)| bo <= off)
                                 .saturating_sub(1);
                             if let Some(&(bo, sp, ic)) = block_entries.get(bidx) {
+                                last_body_block = Some((prog_idx, sp, ic));
                                 *local_prof.block_insns.entry((prog_idx, sp, ic)).or_insert(0) += 1;
                                 if off == bo {
                                     *local_prof.block_entries.entry((prog_idx, sp)).or_insert(0) += 1;
@@ -912,7 +985,10 @@ impl SbpfMainnetEngine {
                                 | X64Insn::StoreSib32(_, _, _, _)
                                 | X64Insn::StoreSib16(_, _, _, _)
                                 | X64Insn::StoreSib8(_, _, _, _)
-                                | X64Insn::StoreMemImm32(_, _, _) => local_prof.body_mem += 1,
+                                | X64Insn::StoreMemImm64(_, _, _)
+                                | X64Insn::StoreMemImm32(_, _, _)
+                                | X64Insn::StoreMemImm16(_, _, _)
+                                | X64Insn::StoreMemImm8(_, _, _) => local_prof.body_mem += 1,
                                 X64Insn::CmpRR64(_, _)
                                 | X64Insn::CmpRR32(_, _)
                                 | X64Insn::CmpImm64(_, _)
@@ -1000,11 +1076,28 @@ impl SbpfMainnetEngine {
         self.profile.body_rbp_r10_reload += local_prof.body_rbp_r10_reload;
         self.profile.body_call += local_prof.body_call;
         self.profile.body_other += local_prof.body_other;
+        self.profile.taken_jcc += local_prof.taken_jcc;
+        self.profile.not_taken_jcc += local_prof.not_taken_jcc;
+        self.profile.uncond_jmp += local_prof.uncond_jmp;
+        self.profile.total_calls += local_prof.total_calls;
+        self.profile.total_rets += local_prof.total_rets;
+        self.profile.total_imul += local_prof.total_imul;
+        self.profile.mem_fixed_hits += local_prof.mem_fixed_hits;
+        self.profile.mem_l1_hits += local_prof.mem_l1_hits;
+        self.profile.mem_l2_hits += local_prof.mem_l2_hits;
+        self.profile.rce_fixed_hits += local_prof.rce_fixed_hits;
+        self.profile.rce_l1_hits += local_prof.rce_l1_hits;
+        self.profile.rce_l2_hits += local_prof.rce_l2_hits;
+        self.profile.unique_cl64.extend(local_prof.unique_cl64);
+        self.profile.unique_pg4k.extend(local_prof.unique_pg4k);
         for (k, v) in local_prof.block_insns {
             *self.profile.block_insns.entry(k).or_insert(0) += v;
         }
         for (k, v) in local_prof.block_entries {
             *self.profile.block_entries.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in local_prof.block_mem_calls {
+            *self.profile.block_mem_calls.entry(k).or_insert(0) += v;
         }
 
         if let Some(e) = cpi_err {
@@ -1104,6 +1197,11 @@ fn verify_and_report(label: &str, name: &str) {
         .iter()
         .map(|k| engine.programs[k].code_bytes)
         .sum();
+    let total_hot_bytes: usize = engine
+        .prog_order
+        .iter()
+        .map(|k| engine.programs[k].hot_code_bytes)
+        .sum();
 
     let mem_names = [
         "MEM_R_1", "MEM_R_2", "MEM_R_4", "MEM_R_8", "MEM_W_1", "MEM_W_2", "MEM_W_4", "MEM_W_8",
@@ -1145,12 +1243,26 @@ fn verify_and_report(label: &str, name: &str) {
         fix.mainnet_cu
     );
     println!(
-        "  DYNAMIC x86-64: {} insns ({:.3} insns/CU) | Eager compile: {:.2} ms | Code: {} B ({:.1} KiB)",
+        "  DYNAMIC x86-64: {} insns ({:.3} insns/CU) | Eager compile: {:.2} ms | Hot: {} B ({:.1} KiB) | Total: {} B ({:.1} KiB)",
         p.total_insns,
         p.total_insns as f64 / agave_cu.max(1) as f64,
         total_compile_ms,
+        total_hot_bytes,
+        total_hot_bytes as f64 / 1024.0,
         total_code_bytes,
         total_code_bytes as f64 / 1024.0
+    );
+    println!(
+        "  uARCH METRICS  : taken_jcc={} | not_taken_jcc={} | uncond_jmp={} | calls={} | rets={} | imul={}",
+        p.taken_jcc, p.not_taken_jcc, p.uncond_jmp, p.total_calls, p.total_rets, p.total_imul
+    );
+    println!(
+        "  I-CACHE/TLB    : unique_64B_lines={} ({:.1} KiB) | unique_4KiB_pages={} | MEM_tiers(fix={},L1={},L2={}) | RCE_tiers(fix={},L1={},L2={})",
+        p.unique_cl64.len(),
+        (p.unique_cl64.len() * 64) as f64 / 1024.0,
+        p.unique_pg4k.len(),
+        p.mem_fixed_hits, p.mem_l1_hits, p.mem_l2_hits,
+        p.rce_fixed_hits, p.rce_l1_hits, p.rce_l2_hits
     );
     println!("  --- BREAKDOWN ---");
     println!(
@@ -1246,6 +1358,33 @@ fn verify_and_report(label: &str, name: &str) {
                 if cur * 8 + 8 > prog.text.len() {
                     break;
                 }
+                let raw = u64::from_le_bytes(prog.text[cur * 8..cur * 8 + 8].try_into().unwrap());
+                let opc = raw as u8;
+                let dst = ((raw >> 8) as u8) & 0x0F;
+                let src = ((raw >> 8) as u8) >> 4;
+                let off = ((raw >> 16) as u16) as i16;
+                let imm = ((raw >> 32) as u32) as i32;
+                println!("        pc={cur:6}: opc=0x{opc:02x} dst=r{dst} src=r{src} off={off} imm={imm}");
+                cur += if opc == 0x18 { 2 } else { 1 };
+            }
+        }
+    }
+    if std::env::var_os("DUMP_MEM_SITES").is_some() {
+        let mut mblocks: Vec<((usize, u32, u32), u64)> =
+            p.block_mem_calls.iter().map(|(&k, &v)| (k, v)).collect();
+        mblocks.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("  --- TOP 15 BLOCKS BY MEM/RCE HELPER CALLS ---");
+        for (rank, ((pidx, sp, ic), mcalls)) in mblocks.iter().take(15).enumerate() {
+            let hits = *p.block_entries.get(&(*pidx, *sp)).unwrap_or(&0);
+            println!(
+                "    M#{:2}: prog[{pidx}] pc={:6} (+{:2} sbpf) | {:4} mem/rce calls | {:4} hits ({:.1} calls/hit)",
+                rank + 1, sp, ic, mcalls, hits, (*mcalls as f64) / hits.max(1) as f64
+            );
+            let pk = engine.prog_order[*pidx];
+            let prog = &engine.programs[&pk];
+            let mut cur = *sp as usize;
+            for _ in 0..(*ic).min(24) {
+                if cur * 8 + 8 > prog.text.len() { break; }
                 let raw = u64::from_le_bytes(prog.text[cur * 8..cur * 8 + 8].try_into().unwrap());
                 let opc = raw as u8;
                 let dst = ((raw >> 8) as u8) & 0x0F;

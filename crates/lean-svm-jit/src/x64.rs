@@ -224,11 +224,15 @@ pub enum Insn {
     LeaDisp64(Reg, Reg, i32),
     LeaSib64(Reg, Reg, Reg, u8, i32),
     SubMemImm64(Reg, i32, i32),
+    SubMemImm32(Reg, i32, i32),
     SubMemRR64(Reg, i32, Reg),
     CmpMemRR64(Reg, i32, Reg),
     AddRegMem64(Reg, Reg, i32),
     SubRegMem64(Reg, Reg, i32),
+    StoreMemImm64(Reg, i32, i32),
     StoreMemImm32(Reg, i32, i32),
+    StoreMemImm16(Reg, i32, u16),
+    StoreMemImm8(Reg, i32, u8),
     JmpRel32(i32),
     JccRel32(Cond, i32),
     CallRel32(i32),
@@ -371,7 +375,12 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::StoreSib8(..)
         | Insn::LeaSib64(..) => 8,
         Insn::LoadSib16z(..) | Insn::LoadSib8z(..) | Insn::StoreSib16(..) => 9,
-        Insn::SubMemImm64(base, _, _) | Insn::StoreMemImm32(base, _, _) => {
+        Insn::SubMemImm64(base, _, _)
+        | Insn::SubMemImm32(base, _, _)
+        | Insn::StoreMemImm64(base, _, _)
+        | Insn::StoreMemImm32(base, _, _)
+        | Insn::StoreMemImm16(base, _, _)
+        | Insn::StoreMemImm8(base, _, _) => {
             2 + mem_disp32_len(base) + 4
         }
     }
@@ -578,6 +587,17 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
             push_mem_disp32(out, 5, base, disp);
             out.extend_from_slice(&imm.to_le_bytes());
         }
+        Insn::SubMemImm32(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0x83]);
+                push_mem_disp32(out, 5, base, disp);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0x81]);
+                push_mem_disp32(out, 5, base, disp);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
         Insn::SubMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x29]);
             push_mem_disp32(out, s.lo3(), base, disp);
@@ -594,10 +614,25 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
             out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x2B]);
             push_mem_disp32(out, d.lo3(), base, disp);
         }
+        Insn::StoreMemImm64(base, disp, imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0xC7]);
+            push_mem_disp32(out, 0, base, disp);
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
         Insn::StoreMemImm32(base, disp, imm) => {
             out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xC7]);
             push_mem_disp32(out, 0, base, disp);
             out.extend_from_slice(&imm.to_le_bytes());
+        }
+        Insn::StoreMemImm16(base, disp, imm) => {
+            out.extend_from_slice(&[0x66, rex(0, 0, 0, base.hi1()), 0xC7]);
+            push_mem_disp32(out, 0, base, disp);
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        Insn::StoreMemImm8(base, disp, imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xC6]);
+            push_mem_disp32(out, 0, base, disp);
+            out.push(imm);
         }
         Insn::JmpRel32(rel) => {
             out.push(0xE9);
@@ -755,6 +790,54 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             let (rel, n) = dec_i32(&bs[1..])?;
             return Some((Insn::JmpRel32(rel), 1 + n));
         }
+        0xEB => {
+            let rel = (*bs.get(1)? as i8) as i32;
+            return Some((Insn::JmpRel32(rel), 2));
+        }
+        0x50..=0x57 => {
+            return Some((Insn::PushReg(dec_reg(0, b0 - 0x50)?), 1));
+        }
+        0x58..=0x5F => {
+            return Some((Insn::PopReg(dec_reg(0, b0 - 0x58)?), 1));
+        }
+        0xB8..=0xBF => {
+            let (imm, n) = dec_u32(&bs[1..])?;
+            return Some((Insn::MovImm32(dec_reg(0, b0 - 0xB8)?, imm), 1 + n));
+        }
+        0x31 => {
+            let m = *bs.get(1)?;
+            if ((m >> 6) & 3) != 3 {
+                return None;
+            }
+            let d = dec_reg(0, m & 7)?;
+            let s = dec_reg(0, (m >> 3) & 7)?;
+            return Some((Insn::XorRR32(d, s), 2));
+        }
+        0x85 => {
+            let m = *bs.get(1)?;
+            if ((m >> 6) & 3) != 3 {
+                return None;
+            }
+            let d = dec_reg(0, m & 7)?;
+            let s = dec_reg(0, (m >> 3) & 7)?;
+            return Some((Insn::TestRR32(d, s), 2));
+        }
+        0xC6 => {
+            let (rf, base, disp, n) = dec_mem_disp32(0, &bs[1..])?;
+            if rf != 0 {
+                return None;
+            }
+            let imm = *bs.get(1 + n)?;
+            return Some((Insn::StoreMemImm8(base, disp, imm), 2 + n));
+        }
+        0xC7 => {
+            let (rf, base, disp, n) = dec_mem_disp32(0, &bs[1..])?;
+            if rf != 0 {
+                return None;
+            }
+            let (imm, n2) = dec_i32(&bs[1 + n..])?;
+            return Some((Insn::StoreMemImm32(base, disp, imm), 1 + n + n2));
+        }
         0x70..=0x7F => {
             let cc = Cond::of_opcode(0x80 | (b0 & 0x0F))?;
             let rel = (*bs.get(1)? as i8) as i32;
@@ -770,7 +853,18 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             return Some((Insn::JccRel32(cc, rel), 2 + n));
         }
         0x66 => {
-            let rx = *bs.get(1)?;
+            let b1 = *bs.get(1)?;
+            if b1 == 0xC7 {
+                let (rf, base, disp, n) = dec_mem_disp32(0, &bs[2..])?;
+                if rf != 0 {
+                    return None;
+                }
+                let lo = *bs.get(2 + n)?;
+                let hi = *bs.get(3 + n)?;
+                let imm = u16::from_le_bytes([lo, hi]);
+                return Some((Insn::StoreMemImm16(base, disp, imm), 4 + n));
+            }
+            let rx = b1;
             let opc = *bs.get(2)?;
             if (rx & 0xF0) != 0x40 {
                 return None;
@@ -798,6 +892,15 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     _ => return None,
                 };
                 return Some((insn, 3 + n));
+            } else if opc == 0xC7 && rx_r == 0 && rx_x == 0 {
+                let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[3..])?;
+                if rf != 0 {
+                    return None;
+                }
+                let lo = *bs.get(3 + n)?;
+                let hi = *bs.get(4 + n)?;
+                let imm = u16::from_le_bytes([lo, hi]);
+                return Some((Insn::StoreMemImm16(base, disp, imm), 5 + n));
             }
             return None;
         }
@@ -934,13 +1037,28 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 _ => None,
             }
         }
-        0xC7 if rx_w == 0 && rx_r == 0 => {
+        0xC6 if rx_w == 0 && rx_r == 0 => {
+            let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
+            if rf != 0 {
+                return None;
+            }
+            let imm = *bs.get(2 + n)?;
+            Some((Insn::StoreMemImm8(base, disp, imm), 3 + n))
+        }
+        0xC7 if rx_r == 0 => {
             let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
             if rf != 0 {
                 return None;
             }
             let (imm, n2) = dec_i32(&bs[2 + n..])?;
-            Some((Insn::StoreMemImm32(base, disp, imm), 2 + n + n2))
+            Some((
+                if rx_w == 1 {
+                    Insn::StoreMemImm64(base, disp, imm)
+                } else {
+                    Insn::StoreMemImm32(base, disp, imm)
+                },
+                2 + n + n2,
+            ))
         }
         0x89 => {
             let m = *bs.get(2)?;
@@ -971,15 +1089,19 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             }
             let m = *bs.get(2)?;
             if ((m >> 6) & 3) < 3 {
-                if rx_w != 1 {
-                    return None;
-                }
                 let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
                 if rf != 5 {
                     return None;
                 }
                 let (imm, n2) = dec_i32(&bs[2 + n..])?;
-                Some((Insn::SubMemImm64(base, disp, imm), 2 + n + n2))
+                Some((
+                    if rx_w == 1 {
+                        Insn::SubMemImm64(base, disp, imm)
+                    } else {
+                        Insn::SubMemImm32(base, disp, imm)
+                    },
+                    2 + n + n2,
+                ))
             } else {
                 let d = dec_reg(rx_b, m & 7)?;
                 let (imm, n) = dec_i32(&bs[3..])?;
@@ -1007,15 +1129,19 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             }
             let m = *bs.get(2)?;
             if ((m >> 6) & 3) < 3 {
-                if rx_w != 1 {
-                    return None;
-                }
                 let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
                 if rf != 5 {
                     return None;
                 }
                 let imm = (*bs.get(2 + n)? as i8) as i32;
-                Some((Insn::SubMemImm64(base, disp, imm), 3 + n))
+                Some((
+                    if rx_w == 1 {
+                        Insn::SubMemImm64(base, disp, imm)
+                    } else {
+                        Insn::SubMemImm32(base, disp, imm)
+                    },
+                    3 + n,
+                ))
             } else {
                 let d = dec_reg(rx_b, m & 7)?;
                 let imm = (*bs.get(3)? as i8) as i32;
@@ -1674,6 +1800,13 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
                 flags = Flags::sub64(old, rhs);
                 write_host(addr, old.wrapping_sub(rhs), 8, pc)?;
             }
+            Insn::SubMemImm32(b, disp, imm) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                let old = read_host(addr, 4, pc)? as u32;
+                let rhs = imm as u32;
+                flags = Flags::sub32(old, rhs);
+                write_host(addr, old.wrapping_sub(rhs) as u64, 4, pc)?;
+            }
             Insn::SubMemRR64(b, disp, s) => {
                 let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                 let old = read_host(addr, 8, pc)?;
@@ -1701,9 +1834,21 @@ pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
                 flags = Flags::sub64(a, rhs);
                 regs[d as usize] = a.wrapping_sub(rhs);
             }
+            Insn::StoreMemImm64(b, disp, imm) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                write_host(addr, imm as i64 as u64, 8, pc)?;
+            }
             Insn::StoreMemImm32(b, disp, imm) => {
                 let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                 write_host(addr, imm as u32 as u64, 4, pc)?;
+            }
+            Insn::StoreMemImm16(b, disp, imm) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                write_host(addr, imm as u64, 2, pc)?;
+            }
+            Insn::StoreMemImm8(b, disp, imm) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                write_host(addr, imm as u64, 1, pc)?;
             }
             Insn::JmpRel32(rel) => {
                 rip = ((next_rip as isize) + (rel as isize)) as usize;

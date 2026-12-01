@@ -22,6 +22,11 @@ pub const SPL_TOKEN_PROGRAM_ID: [u8; 32] = [
     95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
 ];
 
+/// Real Solana mainnet SPL Token (`p-token` / `pinocchio_token_program.so`) sBPF ELF binary,
+/// automatically deployed at `SPL_TOKEN_PROGRAM_ID` by `SvmEngine::new()`.
+pub const PINOCCHIO_TOKEN_PROGRAM_ELF: &[u8] =
+    include_bytes!("../programs/pinocchio_token_program.so");
+
 /// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`
 pub const SPL_TOKEN_2022_PROGRAM_ID: [u8; 32] = [
     6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252, 77,
@@ -55,7 +60,6 @@ pub const SYSVAR_RENT_ID: [u8; 32] = [
 pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
         || *program_id == COMPUTE_BUDGET_PROGRAM_ID
-        || *program_id == SPL_TOKEN_PROGRAM_ID
         || *program_id == SPL_TOKEN_2022_PROGRAM_ID
         || *program_id == ATA_PROGRAM_ID
 }
@@ -70,7 +74,7 @@ pub fn execute_builtin(
         exec_system_program(accounts, data).map(|()| 150)
     } else if *program_id == COMPUTE_BUDGET_PROGRAM_ID {
         Ok(150)
-    } else if *program_id == SPL_TOKEN_PROGRAM_ID || *program_id == SPL_TOKEN_2022_PROGRAM_ID {
+    } else if *program_id == SPL_TOKEN_2022_PROGRAM_ID {
         exec_spl_token(program_id, accounts, data).map(|()| 2_500)
     } else if *program_id == ATA_PROGRAM_ID {
         exec_ata_program(accounts, data).map(|()| 5_000)

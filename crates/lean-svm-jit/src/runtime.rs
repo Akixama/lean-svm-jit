@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
     execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
+    PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
+    SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -41,11 +43,32 @@ pub enum ExecError {
     HardwareTrap(crate::x64::HardwareTrap),
 }
 
+/// Cached compiled real mainnet SPL Token (`pinocchio_token_program.so`) instances keyed by
+/// `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary with ~0 startup overhead.
+fn bundled_ptoken_program(mode: JitMode) -> Arc<JitProgram> {
+    static PTOKEN_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static PTOKEN_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &PTOKEN_ONTHEFLY,
+        JitMode::Eager => &PTOKEN_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(PINOCCHIO_TOKEN_PROGRAM_ELF)
+            .expect("bundled pinocchio_token_program.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled pinocchio_token_program.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled pinocchio_token_program.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
     pub accounts: HashMap<[u8; 32], RuntimeAccount>,
-    pub programs: HashMap<[u8; 32], std::sync::Arc<JitProgram>>,
+    pub programs: HashMap<[u8; 32], Arc<JitProgram>>,
     pub jit_mode: JitMode,
     pub clock: ClockData,
     pub rent: RentData,
@@ -54,6 +77,7 @@ pub struct SvmEngine {
     pub compute_budget: u64,
     pub heap_size: usize,
     pub check_sigverify: bool,
+    custom_spl_token: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -78,18 +102,49 @@ impl SvmEngine {
             compute_budget: DEFAULT_COMPUTE_BUDGET,
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
+            custom_spl_token: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
         };
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
+        engine.install_bundled_spl_token(engine.jit_mode);
         engine
     }
 
     pub fn with_jit_mode(mut self, mode: JitMode) -> Self {
-        self.jit_mode = mode;
+        self.set_jit_mode(mode);
         self
+    }
+
+    pub fn set_jit_mode(&mut self, mode: JitMode) {
+        if self.jit_mode != mode {
+            self.jit_mode = mode;
+            if !self.custom_spl_token {
+                self.programs
+                    .insert(SPL_TOKEN_PROGRAM_ID, bundled_ptoken_program(mode));
+            }
+        }
+    }
+
+    fn install_bundled_spl_token(&mut self, mode: JitMode) {
+        self.programs
+            .insert(SPL_TOKEN_PROGRAM_ID, bundled_ptoken_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &SPL_TOKEN_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            SPL_TOKEN_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
     }
 
     fn sync_sysvar_accounts(&mut self) {
@@ -146,7 +201,10 @@ impl SvmEngine {
             .map_err(ExecError::InvalidProgram)?;
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, self.jit_mode)
             .map_err(ExecError::RuntimeViolation)?;
-        self.programs.insert(program_id, std::sync::Arc::new(jit_prog));
+        if program_id == SPL_TOKEN_PROGRAM_ID {
+            self.custom_spl_token = true;
+        }
+        self.programs.insert(program_id, Arc::new(jit_prog));
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
         let mut prog_acc_data = [0u8; 36];
         prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
@@ -181,7 +239,10 @@ impl SvmEngine {
         };
         let jit_prog = JitProgram::new(verified, rodata, rodata_vaddr, self.jit_mode)
             .map_err(ExecError::RuntimeViolation)?;
-        self.programs.insert(program_id, std::sync::Arc::new(jit_prog));
+        if program_id == SPL_TOKEN_PROGRAM_ID {
+            self.custom_spl_token = true;
+        }
+        self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
             program_id,
             RuntimeAccount {
@@ -209,9 +270,73 @@ impl SvmEngine {
     ) -> Result<(), ExecError> {
         // Solana clears return data at the start of every instruction / CPI invocation
         return_data.1.clear();
-        // Built-in programs (System, ComputeBudget, SPL Token, Token-2022, ATA) when no ELF is deployed
+        // Built-in programs (System, ComputeBudget, Token-2022/ATA fallbacks) when no ELF is deployed.
+        // Handles duplicate instruction account keys cleanly (0 heap allocs on the non-duplicate fast path!).
         if !self.programs.contains_key(program_id) && is_builtin_program(program_id) {
+            let mut has_dup = false;
+            'dup_scan: for i in 1..accounts.len() {
+                for j in 0..i {
+                    if accounts[j].key == accounts[i].key {
+                        has_dup = true;
+                        break 'dup_scan;
+                    }
+                }
+            }
+            let pre_snap: Option<Vec<RuntimeAccount>> = if has_dup {
+                // Union signer/writable privileges across duplicate occurrences before execution
+                // (matches Agave `TransactionContext` account privilege deduplication).
+                for i in 0..accounts.len() {
+                    let k = accounts[i].key;
+                    let any_signer = accounts.iter().any(|a| a.key == k && a.is_signer);
+                    let any_writable = accounts.iter().any(|a| a.key == k && a.is_writable);
+                    accounts[i].is_signer = any_signer;
+                    accounts[i].is_writable = any_writable;
+                }
+                Some(accounts.iter().map(|a| a.account.clone()).collect())
+            } else {
+                None
+            };
             let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::Custom)?;
+            if let Some(pre) = pre_snap {
+                // Merge net lamport deltas and data/owner updates across duplicate positions so
+                // untouched duplicate copies can never clobber mutated earlier copies on writeback.
+                for first in 0..accounts.len() {
+                    let k = accounts[first].key;
+                    if accounts[..first].iter().any(|prev| prev.key == k) {
+                        continue;
+                    }
+                    let mut net_delta: i128 = 0;
+                    let mut data_src = first;
+                    let mut owner_src = first;
+                    let mut dup_count = 0usize;
+                    for p in first..accounts.len() {
+                        if accounts[p].key == k {
+                            dup_count += 1;
+                            net_delta += (accounts[p].account.lamports as i128)
+                                - (pre[p].lamports as i128);
+                            if accounts[p].account.data != pre[p].data {
+                                data_src = p;
+                            }
+                            if accounts[p].account.owner != pre[p].owner {
+                                owner_src = p;
+                            }
+                        }
+                    }
+                    if dup_count > 1 {
+                        let final_lamports = ((pre[first].lamports as i128) + net_delta)
+                            .clamp(0, u64::MAX as i128) as u64;
+                        let final_data = accounts[data_src].account.data.clone();
+                        let final_owner = accounts[owner_src].account.owner;
+                        for p in first..accounts.len() {
+                            if accounts[p].key == k {
+                                accounts[p].account.lamports = final_lamports;
+                                accounts[p].account.data = final_data.clone();
+                                accounts[p].account.owner = final_owner;
+                            }
+                        }
+                    }
+                }
+            }
             *cu_remaining -= cost as i64;
             if *cu_remaining < 0 {
                 return Err(ExecError::OutOfCompute);
@@ -394,10 +519,17 @@ impl SvmEngine {
             );
             match res {
                 Ok(()) => {
+                    // Deduplicate writeback by unique pubkey (all duplicate slots in `callee_accs`
+                    // are already synchronized by `deserialize_parameters` or builtin duplicate-merge).
                     for (i, mapped) in back_map.iter().enumerate() {
-                        if let Some(_pos) = mapped {
-                            if callee_accs[i].is_writable {
-                                let pk = callee_accs[i].key;
+                        if mapped.is_some() {
+                            let pk = callee_accs[i].key;
+                            if callee_accs[..i].iter().any(|prev| prev.key == pk) {
+                                continue;
+                            }
+                            let any_writable =
+                                callee_accs.iter().any(|a| a.key == pk && a.is_writable);
+                            if any_writable {
                                 for ca in caller_accs.iter_mut() {
                                     if ca.key == pk {
                                         ca.account = callee_accs[i].account.clone();
@@ -646,7 +778,7 @@ pub mod compat {
         }
 
         pub fn with_jit_mode(mut self, mode: JitMode) -> Self {
-            self.engine.jit_mode = mode;
+            self.engine.set_jit_mode(mode);
             self
         }
 
@@ -820,9 +952,21 @@ pub mod compat {
 
                 match res {
                     Ok(()) => {
+                        // Deduplicate writeback by unique account index (all duplicate slots in
+                        // `ix_accs` are already synchronized by `deserialize_parameters` or
+                        // builtin duplicate-merge, so an untouched duplicate can never clobber
+                        // an earlier mutated copy).
                         for (pos, &idx) in ci.accounts.iter().enumerate() {
+                            if ci.accounts[..pos].contains(&idx) {
+                                continue;
+                            }
                             let i = idx as usize;
-                            if ix_accs[pos].is_writable {
+                            let any_writable = ci
+                                .accounts
+                                .iter()
+                                .enumerate()
+                                .any(|(p, &k)| k == idx && ix_accs[p].is_writable);
+                            if any_writable {
                                 working[i].1 = ix_accs[pos].account.clone();
                             }
                         }

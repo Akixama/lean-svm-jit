@@ -5,3 +5,4 @@ crates/lean-svm-jit/target
 *.olean
 *.ilean
 *.so
+!crates/lean-svm-jit/programs/pinocchio_token_program.so

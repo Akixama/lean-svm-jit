@@ -39,6 +39,9 @@ pub enum ExecError {
     SyscallAbort,
     RuntimeViolation(&'static str),
     InsufficientFundsForFee,
+    /// A writable account ended the transaction in a disallowed rent state (Agave's
+    /// `TransactionError::InsufficientFundsForRent`). `account_index` is the transaction account index.
+    InsufficientFundsForRent { account_index: u8 },
     BlockhashNotFound,
     HardwareTrap(crate::x64::HardwareTrap),
 }
@@ -661,6 +664,88 @@ impl SvmEngine {
     }
 }
 
+/// `1nc1nerator11111111111111111111111111111111`, exempt from rent-state checks in Agave.
+pub const INCINERATOR_ID: [u8; 32] = [
+    0x00, 0x33, 0x90, 0x72, 0x8d, 0x34, 0x11, 0x60, 0x79, 0xbd, 0xc9, 0x11, 0xbf, 0xff, 0x00, 0xdb,
+    0xd4, 0x4d, 0x2e, 0xcd, 0xcc, 0xf7, 0x9c, 0xa6, 0xe1, 0x00, 0x38, 0xe1, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Rent state of an account, as Agave's SVM classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RentState {
+    Uninitialized,
+    RentPaying { lamports: u64, data_size: usize },
+    RentExempt,
+}
+
+impl RentState {
+    pub fn of(rent: &RentData, lamports: u64, data_size: usize) -> RentState {
+        if lamports == 0 {
+            RentState::Uninitialized
+        } else if lamports >= rent.minimum_balance(data_size) {
+            RentState::RentExempt
+        } else {
+            RentState::RentPaying { lamports, data_size }
+        }
+    }
+
+    /// Agave's rent-state transition rule: an account may only end a transaction rent-paying if it
+    /// started rent-paying with the same size and did not gain lamports.
+    pub fn transition_allowed(pre: &RentState, post: &RentState) -> bool {
+        match (pre, post) {
+            (_, RentState::Uninitialized | RentState::RentExempt) => true,
+            (
+                RentState::RentPaying { lamports: pre_lamports, data_size: pre_size },
+                RentState::RentPaying { lamports: post_lamports, data_size: post_size },
+            ) => post_size == pre_size && post_lamports <= pre_lamports,
+            _ => false,
+        }
+    }
+}
+
+/// Pre-execution rent snapshot of one account, with SIMD-0392 (`relax_post_exec_min_balance_check`,
+/// active on mainnet and in LiteSVM's default feature set): an account that starts below the
+/// minimum balance is treated as exempt, and stays so after execution only if it keeps its owner,
+/// does not grow, and does not lose lamports.
+#[derive(Debug, Clone, Copy)]
+pub struct RentStateInfo {
+    pub state: RentState,
+    balance: u64,
+    data_size: usize,
+    owner: [u8; 32],
+}
+
+impl RentStateInfo {
+    pub fn pre_exec(rent: &RentData, balance: u64, data_size: usize, owner: [u8; 32]) -> Self {
+        let state = match RentState::of(rent, balance, data_size) {
+            RentState::RentPaying { .. } => RentState::RentExempt,
+            state => state,
+        };
+        Self { state, balance, data_size, owner }
+    }
+
+    pub fn post_exec(&self, rent: &RentData, balance: u64, data_size: usize, owner: [u8; 32]) -> RentState {
+        let grandfathered = self.state == RentState::RentExempt
+            && self.owner == owner
+            && self.data_size >= data_size
+            && balance >= self.balance;
+        match RentState::of(rent, balance, data_size) {
+            RentState::RentPaying { .. } if grandfathered => RentState::RentExempt,
+            state => state,
+        }
+    }
+
+    /// `Err(account_index)` when the account's transition is not allowed.
+    pub fn check(&self, rent: &RentData, key: &[u8; 32], post: &RuntimeAccount, account_index: usize) -> Result<(), ExecError> {
+        let post_state = self.post_exec(rent, post.lamports, post.data.len(), post.owner);
+        if *key != INCINERATOR_ID && !RentState::transition_allowed(&self.state, &post_state) {
+            Err(ExecError::InsufficientFundsForRent { account_index: account_index as u8 })
+        } else {
+            Ok(())
+        }
+    }
+}
+
 // ============================================================================
 // Drop-in `LiteSVM` API (`#[cfg(feature = "litesvm-compat")]`)
 // ============================================================================
@@ -904,7 +989,18 @@ pub mod compat {
                     meta: TransactionMetadata::default(),
                 });
             }
+            // Agave checks the fee payer's rent-state transition when it charges the fee.
+            let rent = self.engine.rent;
+            let payer_pre = RentStateInfo::pre_exec(&rent, working[0].1.lamports, working[0].1.data.len(), working[0].1.owner);
             working[0].1.lamports -= fee;
+            if let Err(err) = payer_pre.check(&rent, &payer_key, &working[0].1, 0) {
+                return Err(FailedTransactionMetadata { err, meta: TransactionMetadata::default() });
+            }
+            // Pre-execution rent states (after the fee), checked again for writable accounts below.
+            let pre_rent: Vec<RentStateInfo> = working
+                .iter()
+                .map(|(_, a)| RentStateInfo::pre_exec(&rent, a.lamports, a.data.len(), a.owner))
+                .collect();
 
             let compiled_ixs = msg.instructions();
             let ix_slices: Vec<([u8; 32], &[u8])> = compiled_ixs
@@ -998,6 +1094,32 @@ pub mod compat {
 
             self.engine.heap_size = old_heap;
             let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
+
+            // Agave rejects the transaction if any writable account ends in a disallowed rent state.
+            // Like an instruction error, nothing but the fee is committed.
+            let rent_check = (0..keys.len())
+                .filter(|&i| msg.is_maybe_writable_with_reserved_addresses(i, None::<&std::collections::HashSet<Address>>))
+                .try_for_each(|i| pre_rent[i].check(&rent, &keys[i].to_bytes(), &working[i].1, i));
+            if let Err(err) = rent_check {
+                if commit {
+                    if let Some(payer) = self.engine.accounts.get_mut(&payer_key) {
+                        payer.lamports = payer.lamports.saturating_sub(fee);
+                    }
+                }
+                return Err(FailedTransactionMetadata {
+                    err,
+                    meta: TransactionMetadata {
+                        logs,
+                        compute_units_consumed: consumed,
+                        return_data: ReturnData {
+                            program_id: Address::new_from_array(return_data.0),
+                            data: return_data.1,
+                        },
+                        fee,
+                    },
+                });
+            }
+
             let post_accounts: Vec<(Address, Account)> = working
                 .iter()
                 .map(|(k, a)| (*k, from_runtime_account(a)))

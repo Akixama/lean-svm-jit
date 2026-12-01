@@ -37,6 +37,10 @@ name = "diff_fuzz_litesvm"
 required-features = ["litesvm-compat"]
 
 [[test]]
+name = "rent_state_litesvm"
+required-features = ["litesvm-compat"]
+
+[[test]]
 name = "bench_vs_agave"
 required-features = ["litesvm-compat"]
 

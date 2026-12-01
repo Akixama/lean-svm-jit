@@ -1307,3 +1307,249 @@ fn percolator_lean_so_code_size_and_fp_audit() {
         total_ms,
     );
 }
+
+/// Round 2 Trace-JIT adversarial correctness suite:
+/// 1. Hwu Superblock CU coalescing: exact fallthrough CU, exact warm side-exit refund CU,
+///    and exact mid-superblock OOC step recovery (`B0`, `B1`, `B2`).
+/// 2. Cross-block superblock-wide RCE across `Jcc` side-exits:
+///    - hot path coalesces read before `Jcc` + write after `Jcc`,
+///    - adversarial short/RO buffer taking side-exit does NOT false-trap (exact cold slow fallback),
+///    - adversarial OOB after `Jcc` recovers exact fault PC & CU via `ColdRceEntry`.
+/// 3. Pure-leaf fast call (`LBL_PUSH_LEAF_HELPER` + inline 4-insn `EXIT`) + `LBL_MATERIALIZE_LEAF`
+///    on cold panic side-exit + mid-leaf OOC `LEAF_FRAME_TAG` frame materialization + exact `r10`.
+/// 4. 1-instruction `EXIT` (`dealloc`) inline fast path: normal 1-CU call, `CallDepthExceeded`,
+///    and exact OOC at `call_depth + 1`!
+#[test]
+fn adversarial_superblock_cross_block_rce_pure_leaf_and_dealloc() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 8,
+        text_vaddr: 0x1_0000_0120,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    let mut stack = vec![0u8; 64 * 4096];
+
+    // 1 + 2. Superblock with 2 forward `Jcc` side-exits AND cross-block RCE (`[r1+0]` R before Jcc, `[r1+8]` W after Jcc)!
+    {
+        // pc 0: ldxdw r3, [r1+0]       (B0, 3 insns)
+        // pc 1: add r3, 1
+        // pc 2: jeq r2, 0, +6 (-> pc 9: warm side-exit 1, rem_k = 6)
+        // pc 3: stxdw [r1+8], r3       (B1, 3 insns - coalesced with [r1+0] across pc 2 Jcc!)
+        // pc 4: add r3, 10
+        // pc 5: jeq r4, 0, +5 (-> pc 11: warm side-exit 2, rem_k = 3)
+        // pc 6: add r3, 100            (B2, 3 insns)
+        // pc 7: mov r0, r3
+        // pc 8: exit
+        // pc 9: mov r0, r3             (side-exit 1 target: 2 insns)
+        // pc 10: exit
+        // pc 11: mov r0, r3            (side-exit 2 target: 2 insns)
+        // pc 12: exit
+        let t_sb = pack(&[
+            enc(0x79, 3, 1, 0, 0),    // 0
+            enc(0x07, 3, 0, 0, 1),    // 1
+            enc(0x15, 2, 0, 6, 0),    // 2: jeq r2, 0, -> 9
+            enc(0x7b, 1, 3, 8, 0),    // 3
+            enc(0x07, 3, 0, 0, 10),   // 4
+            enc(0x15, 4, 0, 5, 0),    // 5: jeq r4, 0, -> 11
+            enc(0x07, 3, 0, 0, 100),  // 6
+            enc(0xbf, 0, 3, 0, 0),    // 7
+            enc(0x95, 0, 0, 0, 0),    // 8
+            enc(0xbf, 0, 3, 0, 0),    // 9
+            enc(0x95, 0, 0, 0, 0),    // 10
+            enc(0xbf, 0, 3, 0, 0),    // 11
+            enc(0x95, 0, 0, 0, 0),    // 12
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_sb, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("superblock_cross_block_rce", prog.machine_code_bytes());
+
+        let mut buf = vec![0u8; 16];
+        buf[0..8].copy_from_slice(&41u64.to_le_bytes());
+        let mut b2 = vec![];
+
+        // 1a. Full fallthrough (B0 -> B1 -> B2 = 9 CU)
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = 1;
+        regs[4] = 1;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_sb, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 152);
+        assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 42);
+        assert_eq!(1000 - ctx.cu_remaining, 9);
+
+        // 1b. Side-exit 1 taken (r2 == 0) WITH an 8-byte (short!) buffer so `[r1+8]` is OOB:
+        // RCE pre-check MUST fail cleanly -> cold slow fallback reads `[r1+0]` and takes side-exit 1
+        // with exact 3 + 2 = 5 CU and ZERO false trap!
+        let mut short_buf = 41u64.to_le_bytes().to_vec();
+        regs[2] = 0;
+        regs[4] = 1;
+        let mut ctx_se1 = make_ctx(1000, regs, &mut stack, A1, &mut short_buf, A2, &mut b2);
+        let rc_se1 = unsafe {
+            prog.run_with_text(&mut ctx_se1, 0, &t_sb, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_se1, SbpfExitCode::Ok);
+        assert_eq!(ctx_se1.regs[0], 42);
+        assert_eq!(1000 - ctx_se1.cu_remaining, 5);
+
+        // 1c. Side-exit 2 taken (r2 == 1, r4 == 0): exact 6 + 2 = 8 CU!
+        regs[2] = 1;
+        regs[4] = 0;
+        let mut ctx_se2 = make_ctx(1000, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc_se2 = unsafe {
+            prog.run_with_text(&mut ctx_se2, 0, &t_sb, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_se2, SbpfExitCode::Ok);
+        assert_eq!(ctx_se2.regs[0], 52);
+        assert_eq!(1000 - ctx_se2.cu_remaining, 8);
+
+        // 1d. Genuine OOB on `[r1+8]` (r2 == 1, short 8-byte buffer): faults at pc=3, exact 4 CU!
+        regs[2] = 1;
+        regs[4] = 1;
+        let mut ctx_oob = make_ctx(1000, regs, &mut stack, A1, &mut short_buf, A2, &mut b2);
+        let rc_oob = unsafe {
+            prog.run_with_text(&mut ctx_oob, 0, &t_sb, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_oob.next_pc, 3);
+        assert_eq!(1000 - ctx_oob.cu_remaining, 4);
+
+        // 1e. Exact mid-superblock OOC at cu=5 (executes pc 0..=4, OOC at pc 5, cu_remaining == 0!)
+        regs[2] = 1;
+        regs[4] = 1;
+        let mut ctx_ooc = make_ctx(5, regs, &mut stack, A1, &mut buf, A2, &mut b2);
+        let rc_ooc = unsafe {
+            prog.run_with_text(&mut ctx_ooc, 0, &t_sb, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ooc.cu_remaining, 0);
+        assert_eq!(ctx_ooc.next_pc, 5);
+        assert_eq!(ctx_ooc.regs[3], 52);
+    }
+
+    // 3 + 4. Pure-leaf fast call with cold `abort` side-exit + 1-insn `exit` (`dealloc`) inline!
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        // pc 0: mov r6, 0xAAAA     (caller callee-saved sentinel!)
+        // pc 1: mov r7, 0xBBBB
+        // pc 2: call leaf_fn (0x1111 -> pc 7)
+        // pc 3: call dealloc_fn (0x2222 -> pc 13)
+        // pc 4: add r0, r6
+        // pc 5: add r0, r7
+        // pc 6: exit
+        // --- leaf_fn (pc 7..=12): pure leaf with cold panic side-exit to pc 14! ---
+        // pc 7: jeq r1, 0, +6 (-> pc 14: cold abort!)
+        // pc 8: mov r0, r1
+        // pc 9: add r0, 1
+        // pc 10: add r0, 2
+        // pc 11: add r0, 3
+        // pc 12: exit
+        // --- dealloc_fn (pc 13): 1-insn EXIT! ---
+        // pc 13: exit
+        // --- cold panic (pc 14): call abort ---
+        // pc 14: call abort
+        let t_leaf = pack(&[
+            enc(0xb7, 6, 0, 0, 0x1000),          // 0
+            enc(0xb7, 7, 0, 0, 0x2000),          // 1
+            enc(0x85, 0, 0, 0, 0x1111),          // 2: call leaf_fn (pc 7)
+            enc(0x85, 0, 0, 0, 0x2222),          // 3: call dealloc_fn (pc 13)
+            enc(0x0f, 0, 6, 0, 0),               // 4
+            enc(0x0f, 0, 7, 0, 0),               // 5
+            enc(0x95, 0, 0, 0, 0),               // 6: exit
+            enc(0x15, 1, 0, 6, 0),               // 7: jeq r1, 0, -> 14 (cold abort!)
+            enc(0xbf, 0, 1, 0, 0),               // 8
+            enc(0x07, 0, 0, 0, 1),               // 9
+            enc(0x07, 0, 0, 0, 2),               // 10
+            enc(0x07, 0, 0, 0, 3),               // 11
+            enc(0x95, 0, 0, 0, 0),               // 12: exit
+            enc(0x95, 0, 0, 0, 0),               // 13: exit (1-insn dealloc!)
+            enc(0x85, 0, 0, 0, abort_h as i32),  // 14: call abort
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let lookup_int = |h: u32| match h {
+            0x1111 => Some(7usize),
+            0x2222 => Some(13usize),
+            _ => None,
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_leaf, 0, &is_sys, &lookup_int).unwrap();
+        verify_x64_and_fp("pure_leaf_cold_panic_and_dealloc", prog.machine_code_bytes());
+
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+
+        // 3a. Hot path: pure leaf + inlined dealloc! Exact CU = 3 + 6 + 1 + 1 + 3 = 14!
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx.regs[10];
+        let rc = unsafe {
+            prog.run_with_text(&mut ctx, 0, &t_leaf, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 16 + 0x1000 + 0x2000);
+        assert_eq!(ctx.regs[6], 0x1000);
+        assert_eq!(ctx.regs[7], 0x2000);
+        assert_eq!(ctx.regs[10], init_r10);
+        assert_eq!(ctx.call_depth, 0);
+        assert_eq!(1000 - ctx.cu_remaining, 14);
+
+        // 3b. Cold panic side-exit from pure leaf (`r1 == 0`) -> exercises `LBL_MATERIALIZE_LEAF`!
+        regs[1] = 0;
+        let mut ctx_p = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_p = unsafe {
+            prog.run_with_text(&mut ctx_p, 0, &t_leaf, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_p, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_p.call_depth, 1);
+        assert_eq!(ctx_p.next_pc, 14);
+        assert_eq!(ctx_p.regs[10], init_r10 + 4096, "materialized leaf frame must have exact bumped r10!");
+
+        // 3c. Mid-leaf OOC trap (cu = 6 -> runs pc 0,1,2 [3 CU], then pc 7,8,9 [3 CU] -> OOC at pc 10!)
+        // Exercises `sync_live_frames_after_exec` (`LEAF_FRAME_TAG` materialization + bumped r10),
+        // then resumes to completion and verifies exact `r0, r6, r7, r10`!
+        regs[1] = 10;
+        let mut ctx_looc = make_ctx(6, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_looc = unsafe {
+            prog.run_with_text(&mut ctx_looc, 0, &t_leaf, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_looc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_looc.cu_remaining, 0);
+        assert_eq!(ctx_looc.call_depth, 1);
+        assert_eq!(ctx_looc.next_pc, 10);
+        assert_eq!(ctx_looc.regs[10], init_r10 + 4096);
+        let resume_pc = ctx_looc.next_pc as usize;
+        ctx_looc.cu_remaining = 1000;
+        let rc_res = unsafe {
+            prog.run_with_text(&mut ctx_looc, resume_pc, &t_leaf, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_res, SbpfExitCode::Ok);
+        assert_eq!(ctx_looc.regs[0], 16 + 0x1000 + 0x2000);
+        assert_eq!(ctx_looc.regs[10], init_r10);
+        assert_eq!(ctx_looc.call_depth, 0);
+
+        // 4. 1-insn `dealloc` OOC at `call_depth + 1` (cu = 10 -> pc 0..2 [3] + leaf [6] + pc 3 call [1] = 10 -> OOC inside pc 13!)
+        regs[1] = 10;
+        let mut ctx_dooc = make_ctx(10, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_dooc = unsafe {
+            prog.run_with_text(&mut ctx_dooc, 0, &t_leaf, &is_sys, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_dooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_dooc.cu_remaining, 0);
+        assert_eq!(ctx_dooc.call_depth, 1);
+        assert_eq!(ctx_dooc.next_pc, 13);
+    }
+}

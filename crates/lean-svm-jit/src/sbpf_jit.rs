@@ -319,7 +319,14 @@ const LBL_RCE_RESOLVE_R: u32 = 26;
 const LBL_RCE_RESOLVE_W: u32 = 27;
 const LBL_EXACT_OOC_COLD8: u32 = 28;
 const LBL_EXACT_OOC_COLD32: u32 = 29;
-const NUM_GLOBAL_LBLS: usize = 30;
+const LBL_PUSH_LEAF_HELPER: u32 = 30;
+const LBL_MATERIALIZE_LEAF: u32 = 31;
+const NUM_GLOBAL_LBLS: usize = 32;
+
+/// Bit-63 tag stored in `JitCallFrame.return_pc` by `LBL_PUSH_LEAF_HELPER` so pure-leaf calls
+/// skip saving/restoring `r6..r10` on the hot path and materialize them ONLY on a rare mid-leaf
+/// trap/OOC/deopt exit to Rust!
+const LEAF_FRAME_TAG: u64 = 1u64 << 63;
 
 const LBL_BLOCK_BASE: u32 = 32;
 const LBL_LOCAL_BASE: u32 = 0x4000_0000;
@@ -776,6 +783,26 @@ struct FastEmitter {
     /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
     /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
     rcx_is_host_r10: bool,
+    /// Hwu Superblock coalescing state (`superblock_total_k > 0` when emitting a merged multi-block
+    /// superblock `B0..Bm` sharing ONE CU header with cold side-exit CU refund stubs).
+    superblock_total_k: u32,
+    superblock_end_pc: usize,
+    superblock_cur_step: u32,
+    /// Per-function warm side-exit refund stubs `(jcc_patch_off, rem_k, target_pc)` flushed right
+    /// after unconditional terminators (`EXIT`/`Ja`) so taken side-exits stay on the SAME 4KiB page!
+    pending_side_exits: Vec<(u32, u8, isize)>,
+    /// Read-only bitset pointers valid during Eager compilation (null otherwise).
+    cold_bits_ptr: *const u64,
+    cold_bits_words: usize,
+    pure_leaf_entries_ptr: *const u64,
+    pure_leaf_body_ptr: *const u64,
+    noop_exit_entries_ptr: *const u64,
+    leaf_bits_words: usize,
+    /// `true` while emitting a verified pure-leaf callee body (inline 4-insn `EXIT`!).
+    in_pure_leaf_body: bool,
+    /// Pure-leaf entry PCs to zero out in `pc_offsets` AFTER static fixups resolve (so adversarial
+    /// `CALL_REG` to a pure-leaf entry safely falls back to `Adhoc` with full `LBL_EXIT_HELPER`).
+    leaf_clear_pcs: Vec<usize>,
     num_slots: usize,
 }
 
@@ -860,6 +887,18 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            superblock_total_k: 0,
+            superblock_end_pc: 0,
+            superblock_cur_step: 0,
+            pending_side_exits: Vec::with_capacity(64),
+            cold_bits_ptr: std::ptr::null(),
+            cold_bits_words: 0,
+            pure_leaf_entries_ptr: std::ptr::null(),
+            pure_leaf_body_ptr: std::ptr::null(),
+            noop_exit_entries_ptr: std::ptr::null(),
+            leaf_bits_words: 0,
+            in_pure_leaf_body: false,
+            leaf_clear_pcs: Vec::new(),
             num_slots,
         }
     }
@@ -910,6 +949,18 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            superblock_total_k: 0,
+            superblock_end_pc: 0,
+            superblock_cur_step: 0,
+            pending_side_exits: Vec::new(),
+            cold_bits_ptr: std::ptr::null(),
+            cold_bits_words: 0,
+            pure_leaf_entries_ptr: std::ptr::null(),
+            pure_leaf_body_ptr: std::ptr::null(),
+            noop_exit_entries_ptr: std::ptr::null(),
+            leaf_bits_words: 0,
+            in_pure_leaf_body: false,
+            leaf_clear_pcs: Vec::new(),
             num_slots,
         }
     }
@@ -961,6 +1012,18 @@ impl FastEmitter {
             rce_alias1: [STACK_OFF_UNKNOWN; 10],
             const_reg_val: [None; 10],
             rcx_is_host_r10: false,
+            superblock_total_k: 0,
+            superblock_end_pc: 0,
+            superblock_cur_step: 0,
+            pending_side_exits: Vec::new(),
+            cold_bits_ptr: std::ptr::null(),
+            cold_bits_words: 0,
+            pure_leaf_entries_ptr: std::ptr::null(),
+            pure_leaf_body_ptr: std::ptr::null(),
+            noop_exit_entries_ptr: std::ptr::null(),
+            leaf_bits_words: 0,
+            in_pure_leaf_body: false,
+            leaf_clear_pcs: Vec::new(),
             num_slots: 0,
         }
     }
@@ -1023,7 +1086,95 @@ impl FastEmitter {
         self.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
         self.const_reg_val = [None; 10];
         self.rcx_is_host_r10 = false;
+        self.superblock_total_k = 0;
+        self.superblock_end_pc = 0;
+        self.superblock_cur_step = 0;
+        self.pending_side_exits.clear();
+        self.cold_bits_ptr = std::ptr::null();
+        self.cold_bits_words = 0;
+        self.pure_leaf_entries_ptr = std::ptr::null();
+        self.pure_leaf_body_ptr = std::ptr::null();
+        self.noop_exit_entries_ptr = std::ptr::null();
+        self.leaf_bits_words = 0;
+        self.in_pure_leaf_body = false;
+        self.leaf_clear_pcs.clear();
         self.num_slots = num_slots;
+    }
+
+    #[inline(always)]
+    fn is_cold_target(&self, pc: usize) -> bool {
+        if self.cold_bits_ptr.is_null() {
+            return false;
+        }
+        let w = pc >> 6;
+        if w >= self.cold_bits_words {
+            return false;
+        }
+        unsafe { ((*self.cold_bits_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+    }
+
+    #[inline(always)]
+    fn is_pure_leaf_entry(&self, pc: usize) -> bool {
+        if self.pure_leaf_entries_ptr.is_null() {
+            return false;
+        }
+        let w = pc >> 6;
+        if w >= self.leaf_bits_words {
+            return false;
+        }
+        unsafe { ((*self.pure_leaf_entries_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+    }
+
+    #[inline(always)]
+    fn is_pure_leaf_body(&self, pc: usize) -> bool {
+        if self.pure_leaf_body_ptr.is_null() {
+            return false;
+        }
+        let w = pc >> 6;
+        if w >= self.leaf_bits_words {
+            return false;
+        }
+        unsafe { ((*self.pure_leaf_body_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+    }
+
+    #[inline(always)]
+    fn is_noop_exit_entry(&self, pc: usize) -> bool {
+        if self.noop_exit_entries_ptr.is_null() {
+            return false;
+        }
+        let w = pc >> 6;
+        if w >= self.leaf_bits_words {
+            return false;
+        }
+        unsafe { ((*self.noop_exit_entries_ptr.add(w) >> (pc & 63)) & 1) != 0 }
+    }
+
+    /// Flush accumulated warm side-exit CU refund stubs (`add qword [r15], rem_k; jmp target`)
+    /// immediately after an unconditional terminator (`EXIT`/`Ja`) so taken side-exits stay on
+    /// the SAME 4KiB page as their superblock (0 extra iTLB pages, 0 jump-over `jmp`!).
+    #[inline]
+    fn flush_pending_side_exits(&mut self) {
+        if self.pending_side_exits.is_empty() {
+            return;
+        }
+        let n = self.pending_side_exits.len();
+        for i in 0..n {
+            let (jcc_po, rem_k, target_pc) = self.pending_side_exits[i];
+            let stub_off = self.hot.len() as u32;
+            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    self.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
+            self.reserve_hot(16);
+            unsafe {
+                self.put4(0x49, 0x83, 0x07, rem_k);
+            }
+            self.jmp_hot(LBL_BLOCK_BASE + (target_pc as u32));
+        }
+        self.pending_side_exits.clear();
     }
 
     /// Ensure at least `extra` bytes of spare capacity in `self.hot` (1 branch per sBPF insn).
@@ -1836,6 +1987,13 @@ impl FastEmitter {
     }
 
     #[inline(always)]
+    fn call_cold(&mut self, lbl: u32) {
+        let patch_off = (self.cold.len() + 1) as u32;
+        self.cold.extend_from_slice(&[0xE8, 0, 0, 0, 0]);
+        self.fixups_cold.push((patch_off, lbl));
+    }
+
+    #[inline(always)]
     fn lea_code_base_hot(&mut self, dst: Reg) {
         let next_ip = (self.hot.len() + 7) as i64;
         x64::encode_insn(X64Insn::LeaRip(dst, (-next_ip) as i32), &mut self.hot);
@@ -1956,6 +2114,15 @@ impl FastEmitter {
             self.hot.extend_from_slice(&self.cold);
         }
 
+        // Hide pure-leaf entry PCs from dynamic `pc_offsets` dispatch (`CALL_REG`) AFTER all
+        // static `CALL_IMM` fixups have been resolved, so any adversarial `CALL_REG` targeting a
+        // pure-leaf entry cleanly falls back to `Adhoc` with full `LBL_EXIT_HELPER`!
+        for &pc in &self.leaf_clear_pcs {
+            if pc < self.pc_offsets.len() {
+                self.pc_offsets[pc] = 0;
+            }
+        }
+
         #[cfg(all(target_arch = "x86_64", unix))]
         {
             let native = x64::NativeCodeBuffer::from_bytes(&self.hot)
@@ -2057,6 +2224,14 @@ fn get_bit(bits: &[u64], idx: usize) -> bool {
 }
 
 /// Fast LUT-accelerated bitset scan over raw `.text` (`num_slots / 8` bytes, L2-resident even for 10 MiB).
+struct LeaderScan {
+    leaders: Vec<u64>,
+    branch_targets: Vec<u64>,
+    jmp_targets: Vec<u64>,
+    call_targets: Vec<u64>,
+    lddw_second_slots: Vec<usize>,
+}
+
 fn scan_leaders(
     ver: Version,
     text: &[u8],
@@ -2065,15 +2240,29 @@ fn scan_leaders(
     resolve_syscall: &dyn Fn(u32) -> Option<u64>,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
     sym_cache: &mut [SymCacheEntry; 256],
-) -> Result<(Vec<u64>, Vec<usize>), SbpfCompileError> {
-    let mut leaders = vec![0u64; (num_slots + 63) / 64];
+) -> Result<LeaderScan, SbpfCompileError> {
+    let words = (num_slots + 63) / 64;
+    let mut leaders = vec![0u64; words];
+    let mut branch_targets = vec![0u64; words];
+    let mut jmp_targets = vec![0u64; words];
+    let mut call_targets = vec![0u64; words];
     let mut lddw_second_slots = Vec::new();
     if num_slots == 0 {
-        return Ok((leaders, lddw_second_slots));
+        return Ok(LeaderScan {
+            leaders,
+            branch_targets,
+            jmp_targets,
+            call_targets,
+            lddw_second_slots,
+        });
     }
     set_bit(&mut leaders, 0);
+    set_bit(&mut branch_targets, 0);
+    set_bit(&mut jmp_targets, 0);
     if entry_pc < num_slots {
         set_bit(&mut leaders, entry_pc);
+        set_bit(&mut branch_targets, entry_pc);
+        set_bit(&mut jmp_targets, entry_pc);
     }
 
     let enable_jmp32 = ver.enable_jmp32();
@@ -2094,6 +2283,8 @@ fn scan_leaders(
                     return Err(SbpfCompileError::UnsupportedInstruction);
                 }
                 set_bit(&mut leaders, pc + 1);
+                set_bit(&mut branch_targets, pc + 1);
+                set_bit(&mut jmp_targets, pc + 1);
                 lddw_second_slots.push(pc + 1);
                 pc += 2;
                 continue;
@@ -2110,14 +2301,20 @@ fn scan_leaders(
                     if src == 1 {
                         let tgt = (pc as i64).saturating_add(1).saturating_add((imm_u as i32) as i64);
                         if tgt >= 0 && (tgt as usize) < num_slots {
-                            set_bit(&mut leaders, tgt as usize);
+                            let t = tgt as usize;
+                            set_bit(&mut leaders, t);
+                            set_bit(&mut branch_targets, t);
+                            set_bit(&mut call_targets, t);
                         }
                     }
                 } else {
                     let (tag, val) =
                         resolve_call_cached(sym_cache, imm_u, resolve_syscall, lookup_internal);
                     if tag == SYM_CACHE_TAG_INTERNAL && (val as usize) < num_slots {
-                        set_bit(&mut leaders, val as usize);
+                        let t = val as usize;
+                        set_bit(&mut leaders, t);
+                        set_bit(&mut branch_targets, t);
+                        set_bit(&mut call_targets, t);
                     }
                 }
                 if pc + 1 < num_slots {
@@ -2131,7 +2328,10 @@ fn scan_leaders(
                 let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
                 let tgt = (pc as isize) + 1 + (o16 as isize);
                 if tgt >= 0 && (tgt as usize) < num_slots {
-                    set_bit(&mut leaders, tgt as usize);
+                    let t = tgt as usize;
+                    set_bit(&mut leaders, t);
+                    set_bit(&mut branch_targets, t);
+                    set_bit(&mut jmp_targets, t);
                 }
                 if pc + 1 < num_slots {
                     set_bit(&mut leaders, pc + 1);
@@ -2141,7 +2341,10 @@ fn scan_leaders(
             let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
             let tgt = (pc as isize) + 1 + (o16 as isize);
             if tgt >= 0 && (tgt as usize) < num_slots {
-                set_bit(&mut leaders, tgt as usize);
+                let t = tgt as usize;
+                set_bit(&mut leaders, t);
+                set_bit(&mut branch_targets, t);
+                set_bit(&mut jmp_targets, t);
             }
             if pc + 1 < num_slots {
                 set_bit(&mut leaders, pc + 1);
@@ -2155,7 +2358,379 @@ fn scan_leaders(
         pc += 1;
     }
 
-    Ok((leaders, lddw_second_slots))
+    Ok(LeaderScan {
+        leaders,
+        branch_targets,
+        jmp_targets,
+        call_targets,
+        lddw_second_slots,
+    })
+}
+
+/// Fast O(B) Pettis-Hansen / Ball-Larus transitive cold-panic block classifier:
+/// identifies blocks ending in `abort` / `sol_panic_`, multi-block panic/formatting helpers
+/// (`core::panicking::panic*`, `unwrap_failed`, `panic_bounds_check`), and all callers / `Ja` /
+/// fallthrough predecessors that unconditionally enter them, so they can be sunk into `e.cold`!
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn classify_eager_cold_blocks(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    entry_pc: usize,
+    blocks: &[(usize, usize, u32)],
+    call_targets: &[u64],
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    sym_cache: &mut [SymCacheEntry; 256],
+) -> (Vec<u64>, Vec<(usize, usize)>, Vec<(usize, usize, usize)>) {
+    let mut cold = vec![0u64; (num_slots + 63) / 64];
+    if blocks.is_empty() {
+        return (cold, Vec::new(), Vec::new());
+    }
+    let static_syscalls = cfg.version.static_syscalls();
+    let enable_jmp32 = cfg.version.enable_jmp32();
+    let abort_h = crate::syscalls::SYSCALL_HASHES.abort;
+    let panic_h = crate::syscalls::SYSCALL_HASHES.sol_panic;
+    let log_h = crate::syscalls::SYSCALL_HASHES.sol_log;
+
+    // Helper: resolve internal CALL target at `last_pc`.
+    let resolve_call_pc = |last_pc: usize, sym_cache: &mut [SymCacheEntry; 256]| -> (u32, Option<usize>) {
+        let off = last_pc * 8;
+        let src = text[off + 1] >> 4;
+        let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+        if static_syscalls {
+            if src == 0 {
+                (imm_u, None)
+            } else if src == 1 {
+                let tgt = (last_pc as i64).saturating_add(1).saturating_add((imm_u as i32) as i64);
+                if tgt >= 0 && (tgt as usize) < num_slots {
+                    (0, Some(tgt as usize))
+                } else {
+                    (0, None)
+                }
+            } else {
+                (0, None)
+            }
+        } else {
+            let (tag, val) = resolve_call_cached(sym_cache, imm_u, resolve_syscall, lookup_internal);
+            if tag == SYM_CACHE_TAG_SYSCALL {
+                (imm_u, None)
+            } else if tag == SYM_CACHE_TAG_INTERNAL && (val as usize) < num_slots {
+                (0, Some(val as usize))
+            } else {
+                (0, None)
+            }
+        }
+    };
+
+    // Pass 1: Seed blocks directly ending in `abort` or `sol_panic_`, and cache call edges ONCE
+    // so fixed-point sweeps NEVER re-invoke `resolve_syscall`/`lookup_internal`!
+    let mut call_edges: Vec<(usize, usize)> = Vec::new();
+    let mut ja_edges: Vec<(usize, usize)> = Vec::new();
+    let mut ft_edges: Vec<(usize, usize)> = Vec::new();
+    let mut jcc_edges: Vec<(usize, usize, usize)> = Vec::new();
+    for &(s, e, _) in blocks {
+        if e <= s {
+            continue;
+        }
+        let last = e - 1;
+        let opc = text[last * 8];
+        let cls = opc & 0x07;
+        if opc == 0x05 {
+            let o16 = i16::from_le_bytes([text[last * 8 + 2], text[last * 8 + 3]]);
+            let tgt = (last as isize) + 1 + (o16 as isize);
+            if tgt >= 0 && (tgt as usize) < num_slots {
+                ja_edges.push((s, tgt as usize));
+            }
+            continue;
+        }
+        if cls == 0x05 || (cls == 0x06 && enable_jmp32) {
+            if opc == 0x85 {
+                if s != 0 && s != entry_pc {
+                    let (sys_h, int_tgt) = resolve_call_pc(last, sym_cache);
+                    if sys_h == abort_h || sys_h == panic_h {
+                        set_bit(&mut cold, s);
+                    } else if let Some(t) = int_tgt {
+                        call_edges.push((s, t));
+                        // If a call returns straight into a cold panic continuation (e.g.
+                        // `call fmt::write; call sol_panic_`), this block is also cold!
+                        if e < num_slots && !get_bit(call_targets, e) {
+                            ft_edges.push((s, e));
+                        }
+                    } else if sys_h == log_h && e < num_slots && !get_bit(call_targets, e) {
+                        call_edges.push((s, e));
+                    }
+                }
+            } else if opc != 0x8d && opc != 0x95 && opc != 0x9d {
+                let o16 = i16::from_le_bytes([text[last * 8 + 2], text[last * 8 + 3]]);
+                let tgt = (last as isize) + 1 + (o16 as isize);
+                if tgt >= 0 && (tgt as usize) < num_slots {
+                    jcc_edges.push((s, e, tgt as usize));
+                }
+            }
+        } else if s != 0 && s != entry_pc && e < num_slots {
+            ft_edges.push((s, e));
+        }
+    }
+
+    // Pass 2..=9: Ultra-fast bitset-only fixed-point propagation (0 symbol lookups, <0.5ms!).
+    for _pass in 0..8 {
+        let mut changed = false;
+        for &(s, t) in call_edges.iter().rev() {
+            if !get_bit(&cold, s) && get_bit(&cold, t) {
+                set_bit(&mut cold, s);
+                changed = true;
+            }
+        }
+        for &(s, t) in ja_edges.iter().rev() {
+            if s != 0 && s != entry_pc && !get_bit(&cold, s) && get_bit(&cold, t) {
+                set_bit(&mut cold, s);
+                changed = true;
+            }
+        }
+        for &(s, t) in ft_edges.iter().rev() {
+            if !get_bit(&cold, s) && get_bit(&cold, t) {
+                set_bit(&mut cold, s);
+                changed = true;
+            }
+        }
+        for &(s, ft, t) in jcc_edges.iter().rev() {
+            if s != 0 && s != entry_pc && ft < num_slots && !get_bit(&cold, s) && get_bit(&cold, ft) && get_bit(&cold, t) {
+                set_bit(&mut cold, s);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (cold, ja_edges, jcc_edges)
+}
+
+struct PureLeafInfo {
+    entry_bits: Vec<u64>,
+    body_bits: Vec<u64>,
+    noop_exit_bits: Vec<u64>,
+    entry_pcs: Vec<usize>,
+}
+
+/// Detect statically verified pure-leaf internal callees (`!uses_r6..r9`, `!uses_r10`, no nested
+/// `CALL`/`CALL_REG`/`SYSCALL` on the hot body, `<= 56` slots, allowing cold-panic side-exits
+/// that materialize the full `JitCallFrame` out-of-line via `LBL_MATERIALIZE_LEAF`!) and
+/// 1-instruction `EXIT` (`dealloc`) no-op callees.
+#[allow(clippy::too_many_arguments)]
+fn detect_pure_leaf_funcs(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    entry_pc: usize,
+    call_targets: &[u64],
+    jmp_targets: &[u64],
+    cold_bits: &[u64],
+    ja_edges: &[(usize, usize)],
+    jcc_edges: &[(usize, usize, usize)],
+) -> PureLeafInfo {
+    let words = (num_slots + 63) / 64;
+    let mut entry_bits = vec![0u64; words];
+    let mut body_bits = vec![0u64; words];
+    let mut noop_exit_bits = vec![0u64; words];
+    let mut entry_pcs = Vec::new();
+    if num_slots == 0 || cfg.max_call_depth <= 1 || cfg.max_call_depth > 64 {
+        return PureLeafInfo {
+            entry_bits,
+            body_bits,
+            noop_exit_bits,
+            entry_pcs,
+        };
+    }
+
+    let disable_lddw = cfg.version.disable_lddw();
+    let enable_jmp32 = cfg.version.enable_jmp32();
+    let move_mem = cfg.version.move_mem_classes();
+
+    // Collect candidate pure-leaf intervals `(f_start, f_end, is_noop)` sorted by `f_start`.
+    let mut candidates: Vec<(usize, usize, bool)> = Vec::new();
+    let mut prev_end = 0usize;
+    for (wi, &word) in call_targets.iter().enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            let f_start = (wi << 6) | bit;
+            if f_start == 0
+                || f_start == entry_pc
+                || f_start < prev_end
+                || get_bit(jmp_targets, f_start)
+                || get_bit(cold_bits, f_start)
+            {
+                continue;
+            }
+            if f_start >= num_slots {
+                continue;
+            }
+            // Fast case: 1-instruction `EXIT` (`dealloc`)!
+            if text[f_start * 8] == 0x95 {
+                candidates.push((f_start, f_start + 1, true));
+                prev_end = f_start + 1;
+                continue;
+            }
+            // General pure-leaf scan (`<= 56` slots, hot body self-contained + optional cold-panic exits).
+            let max_end = num_slots.min(f_start + 56);
+            let mut cur = f_start;
+            let mut max_tgt = f_start;
+            let mut ok = true;
+            let mut has_exit = false;
+            let mut f_end = 0usize;
+            while cur < max_end {
+                if cur > f_start && (get_bit(call_targets, cur) || get_bit(cold_bits, cur)) {
+                    ok = false;
+                    break;
+                }
+                let off = cur * 8;
+                let opc = text[off];
+                let regs = text[off + 1];
+                let dst = regs & 0x0F;
+                let src = regs >> 4;
+                if opc == 0x18 {
+                    if disable_lddw || cur + 1 >= max_end || dst >= 6 {
+                        ok = false;
+                        break;
+                    }
+                    cur += 2;
+                    continue;
+                }
+                if opc == 0x85 || opc == 0x8d || opc == 0x9d {
+                    ok = false;
+                    break;
+                }
+                if opc == 0x95 {
+                    has_exit = true;
+                    cur += 1;
+                    if cur > max_tgt {
+                        f_end = cur;
+                        break;
+                    }
+                    continue;
+                }
+                if opc == 0x05 {
+                    let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
+                    let t = (cur as isize) + 1 + (o16 as isize);
+                    if t < (f_start as isize) || (t as usize) >= max_end || get_bit(cold_bits, t as usize) {
+                        ok = false;
+                        break;
+                    }
+                    if (t as usize) > max_tgt {
+                        max_tgt = t as usize;
+                    }
+                    cur += 1;
+                    if cur > max_tgt {
+                        f_end = cur;
+                        break;
+                    }
+                    continue;
+                }
+                let cls = opc & 0x07;
+                if cls == 0x05 || (cls == 0x06 && enable_jmp32) {
+                    let is_reg = (opc & 0x08) != 0;
+                    if dst >= 6 || (is_reg && src >= 6) {
+                        ok = false;
+                        break;
+                    }
+                    let o16 = i16::from_le_bytes([text[off + 2], text[off + 3]]);
+                    let t = (cur as isize) + 1 + (o16 as isize);
+                    if t < 0 || (t as usize) >= num_slots {
+                        ok = false;
+                        break;
+                    }
+                    let tu = t as usize;
+                    if get_bit(cold_bits, tu) {
+                        // Cold panic side-exit: will materialize full frame via `LBL_MATERIALIZE_LEAF`!
+                        cur += 1;
+                        continue;
+                    }
+                    if tu < f_start || tu >= max_end {
+                        ok = false;
+                        break;
+                    }
+                    if tu > max_tgt {
+                        max_tgt = tu;
+                    }
+                    cur += 1;
+                    continue;
+                }
+                // ALU / MEM / END: reject any instruction touching `r6..r10`!
+                if dst >= 6 {
+                    ok = false;
+                    break;
+                }
+                let reads_src = if !move_mem {
+                    cls == 0x01 || cls == 0x03 || ((cls == 0x04 || cls == 0x07) && (opc & 0x08) != 0)
+                } else {
+                    (opc & 0x0F) == 0x0F
+                        || matches!(opc, 0x22 | 0x32 | 0x82 | 0x92 | 0x2c | 0x3c | 0x8c | 0x9c)
+                        || ((cls == 0x04 || cls == 0x07) && (opc & 0x08) != 0)
+                };
+                if reads_src && src >= 6 {
+                    ok = false;
+                    break;
+                }
+                cur += 1;
+            }
+            if ok && has_exit && f_end > f_start {
+                candidates.push((f_start, f_end, false));
+                prev_end = f_end;
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return PureLeafInfo {
+            entry_bits,
+            body_bits,
+            noop_exit_bits,
+            entry_pcs,
+        };
+    }
+
+    // Disqualify any candidate whose interior `(f_start..f_end)` is targeted by a jump from
+    // outside `[f_start, f_end)` using the already-extracted `ja_edges` & `jcc_edges` (0 ELF rescan!).
+    let mut alive = vec![true; candidates.len()];
+    let mut check_ext_edge = |src_blk: usize, tgt: usize| {
+        let idx = candidates.partition_point(|&(s, _, _)| s <= tgt);
+        if idx > 0 {
+            let (cs, ce, _) = candidates[idx - 1];
+            if tgt < ce && (src_blk < cs || src_blk >= ce) {
+                alive[idx - 1] = false;
+            }
+        }
+    };
+    for &(s, t) in ja_edges {
+        check_ext_edge(s, t);
+    }
+    for &(s, _, t) in jcc_edges {
+        check_ext_edge(s, t);
+    }
+
+    for (i, &(fs, fe, is_noop)) in candidates.iter().enumerate() {
+        if !alive[i] {
+            continue;
+        }
+        set_bit(&mut entry_bits, fs);
+        entry_pcs.push(fs);
+        if is_noop {
+            set_bit(&mut noop_exit_bits, fs);
+        } else {
+            for p in fs..fe {
+                set_bit(&mut body_bits, p);
+            }
+        }
+    }
+    PureLeafInfo {
+        entry_bits,
+        body_bits,
+        noop_exit_bits,
+        entry_pcs,
+    }
 }
 
 // ============================================================================
@@ -2913,6 +3488,8 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     {
         e.define_hot(LBL_PUSH_FRAME_HELPER);
         if cfg.max_call_depth <= 1 {
+            e.define_hot(LBL_PUSH_LEAF_HELPER);
+            e.define_hot(LBL_MATERIALIZE_LEAF);
             e.emit_hot_all(&[
                 X64Insn::Load32(Reg::Rdx, Reg::R15, CTX_CALL_DEPTH_OFF),
                 X64Insn::AddImm32(Reg::Rdx, 1),
@@ -2955,8 +3532,56 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::SubImm64(Reg::Rax, 1),
             ]);
             e.jmp_hot(LBL_TRAP_DEPTH);
+
+            // Pure-leaf push helper (`!uses_r6..r9 && !uses_r10`): 10 insns, 1 store (tagged
+            // `return_pc | LEAF_FRAME_TAG`), 0 `r6..r9` spills, 0 `[rbp-48]` RMW!
+            e.define_hot(LBL_PUSH_LEAF_HELPER);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
+                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::Ae, depth_trap);
+            e.emit_hot_all(&[
+                X64Insn::MovImm64(Reg::Rcx, LEAF_FRAME_TAG),
+                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, 48),
+                X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_FRAMES_PTR_OFF),
+                X64Insn::Ret,
+            ]);
+
+            // Out-of-line leaf frame materializer: invoked ONLY on a rare cold panic side-exit
+            // leaving a pure-leaf callee, upgrading the topmost leaf frame into a full canonical
+            // `JitCallFrame` (`saved_r6..r10` + cleared `LEAF_FRAME_TAG` + bumped `[rbp-48]`)!
+            e.define_hot(LBL_MATERIALIZE_LEAF);
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
+                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
+                X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
+                X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
+                X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+            ]);
+            if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
+                e.emit_hot_all(&[
+                    X64Insn::AddImm64(Reg::Rcx, cfg.stack_frame_size as i32),
+                    X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF),
+                ]);
+            }
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rax, Reg::Rdx, 40),
+                X64Insn::MovImm64(Reg::Rcx, !LEAF_FRAME_TAG),
+                X64Insn::AndRR64(Reg::Rax, Reg::Rcx),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::Ret,
+            ]);
         } else {
             let depth_trap = e.fresh_local();
+            e.define_hot(LBL_PUSH_LEAF_HELPER);
+            e.define_hot(LBL_MATERIALIZE_LEAF);
             e.emit_hot_all(&[
                 X64Insn::Load32(Reg::Rdx, Reg::R15, CTX_CALL_DEPTH_OFF),
                 X64Insn::CmpImm32(Reg::Rdx, (cfg.max_call_depth - 1) as i32),
@@ -3887,8 +4512,68 @@ fn emit_jcc(
     target_pc: isize,
     next_pc: usize,
     fallthrough_pc: Option<usize>,
-) {
+) -> bool {
     let xcc = map_jmp_cond(cond);
+    let leaf_exiting_target = e.in_pure_leaf_body
+        && (target_pc < 0
+            || (target_pc as usize) >= e.num_slots
+            || !e.is_pure_leaf_body(target_pc as usize));
+    // Hwu Superblock internal side-exit: emit a not-taken `jcc` to a 9B cold/warm CU-refund stub
+    // (`add qword [r15], rem_k; [call LBL_MATERIALIZE_LEAF;] jmp target_pc`) and fall straight
+    // through to `next_pc` WITHOUT resetting CU header, stack offsets, constants, or RCE bases!
+    if e.superblock_total_k > 0 && next_pc < e.superblock_end_pc {
+        let rem_k = e.superblock_total_k.saturating_sub(e.superblock_cur_step + 1);
+        debug_assert!((1..=127).contains(&rem_k));
+        if !e.cold_emit_mode {
+            if !leaf_exiting_target
+                && e.eager
+                && target_pc >= 0
+                && (target_pc as usize) < e.num_slots
+                && !e.is_cold_target(target_pc as usize)
+            {
+                // Warm/hot side-exit: patch to per-function inline pool flushed right after the
+                // next `EXIT`/`Ja` so taken side-exits stay on the SAME 4KiB iTLB page!
+                e.reserve_hot(8);
+                let po = (e.hot.len() + 2) as u32;
+                unsafe {
+                    e.put2_u32(0x0F, xcc.opcode(), 0);
+                }
+                e.pending_side_exits.push((po, rem_k as u8, target_pc));
+            } else {
+                // Cold panic, leaf-exit, or OOB side-exit: keep completely out-of-line in `e.cold`!
+                let cold_off = e.cold.len() as u32;
+                e.cold.extend_from_slice(&[0x49, 0x83, 0x07, rem_k as u8]);
+                if leaf_exiting_target {
+                    e.call_cold(LBL_MATERIALIZE_LEAF);
+                }
+                if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
+                    e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
+                } else {
+                    e.emit_cold_all(&[
+                        X64Insn::MovImm64(Reg::Rax, target_pc as i64 as u64),
+                        X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                        X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
+                    ]);
+                    e.jmp_cold(LBL_EPILOGUE);
+                }
+                e.jcc_hot_to_cold_off(xcc, cold_off);
+            }
+        } else {
+            // Inside a cold RCE slow fallback spanning a superblock side-exit: inline refund!
+            let skip_lbl = e.fresh_local();
+            e.jcc_hot(xcc.invert(), skip_lbl);
+            e.reserve_hot(8);
+            unsafe {
+                e.put4(0x49, 0x83, 0x07, rem_k as u8);
+            }
+            if leaf_exiting_target {
+                e.call_hot(LBL_MATERIALIZE_LEAF);
+            }
+            emit_transfer(e, target_pc, None);
+            e.define_hot(skip_lbl);
+        }
+        return false;
+    }
     if e.lazy_batch_mode {
         // Branch inversion: when Ball-Larus skipped the cold fallthrough arm and placed `target_pc`
         // immediately next (`fallthrough_pc == Some(target_pc)`), invert `jcc` so the 99% hot
@@ -3904,7 +4589,7 @@ fn emit_jcc(
                 let cold_off = emit_cold_continue_stub(e, next_pc as isize);
                 e.jcc_hot_to_cold_off(inv_cc, cold_off);
             }
-            return;
+            return true;
         }
         if target_pc >= 0 && (target_pc as usize) < e.num_slots {
             emit_lazy_edge_hot(e, 2, xcc.opcode(), target_pc as usize);
@@ -3913,9 +4598,39 @@ fn emit_jcc(
             e.jcc_hot_to_cold_off(xcc, cold_off);
         }
         emit_transfer(e, next_pc as isize, fallthrough_pc);
-        return;
+        return true;
     }
     if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
+        // Pure-leaf cold panic exit: route through a 10B out-of-line bridge in `e.cold` that
+        // materializes the canonical `JitCallFrame` via `LBL_MATERIALIZE_LEAF` before jumping!
+        if leaf_exiting_target && !e.cold_emit_mode {
+            let cold_off = e.cold.len() as u32;
+            e.call_cold(LBL_MATERIALIZE_LEAF);
+            e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
+            e.jcc_hot_to_cold_off(xcc, cold_off);
+            if fallthrough_pc != Some(next_pc) {
+                emit_transfer(e, next_pc as isize, None);
+            }
+            return true;
+        }
+        // Branch inversion (Pettis-Hansen / Ball-Larus): when cold block sinking placed `target_pc`
+        // immediately next (`fallthrough_pc == Some(target_pc)`), invert `jcc` so the hot path
+        // falls straight through with 0 taken branches and 0 extra `jmp` bytes!
+        if fallthrough_pc == Some(target_pc as usize) && Some(next_pc) != fallthrough_pc {
+            let inv_cc = xcc.invert();
+            if next_pc < e.num_slots {
+                e.jcc_hot(inv_cc, LBL_BLOCK_BASE + (next_pc as u32));
+            } else {
+                let taken = e.fresh_local();
+                e.jcc_hot(inv_cc, taken);
+                let skip = e.fresh_local();
+                e.jmp_hot(skip);
+                e.define_hot(taken);
+                emit_transfer(e, next_pc as isize, None);
+                e.define_hot(skip);
+            }
+            return true;
+        }
         e.jcc_hot(xcc, LBL_BLOCK_BASE + (target_pc as u32));
         if fallthrough_pc != Some(next_pc) {
             emit_transfer(e, next_pc as isize, None);
@@ -3927,6 +4642,7 @@ fn emit_jcc(
         e.define_hot(taken);
         emit_transfer(e, target_pc, None);
     }
+    true
 }
 
 /// Fused decode + emit of a single sBPF instruction at `pc`.
@@ -4621,8 +5337,8 @@ fn emit_sbpf_insn(
                     e.fast_imm32(0, 0x81, 7, xd, imm_s);
                 }
             }
-            emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
-            (1, true)
+            let term = emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
+            (1, term)
         }
         0x1e | 0x2e | 0x3e | 0x4e | 0x5e | 0x6e | 0x7e | 0xae | 0xbe | 0xce | 0xde
             if ver.enable_jmp32() =>
@@ -4649,8 +5365,8 @@ fn emit_sbpf_insn(
                     e.fast_rr(0, 0x39, xd, xs);
                 }
             }
-            emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
-            (1, true)
+            let term = emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
+            (1, term)
         }
         // PQR ops (when `!enable_jmp32()` and `enable_pqr()`)
         0x86 if ver.enable_pqr() => {
@@ -4851,8 +5567,8 @@ fn emit_sbpf_insn(
                     e.fast_imm32(1, 0x81, 7, xd, imm_s);
                 }
             }
-            emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
-            (1, true)
+            let term = emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
+            (1, term)
         }
         0x1d | 0x2d | 0x3d | 0x4d | 0x5d | 0x6d | 0x7d | 0xad | 0xbd | 0xcd | 0xdd => {
             let cond = match opc {
@@ -4877,8 +5593,8 @@ fn emit_sbpf_insn(
                     e.fast_rr(1, 0x39, xd, xs);
                 }
             }
-            emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
-            (1, true)
+            let term = emit_jcc(e, cond, (pc as isize) + 1 + (o16 as isize), pc + 1, fallthrough_pc);
+            (1, term)
         }
 
         // ---- CALL_IMM / SYSCALL ----
@@ -4928,10 +5644,71 @@ fn emit_sbpf_insn(
                 return (1, true);
             }
             if let Some(target_pc) = call_tgt {
+                if e.eager
+                    && !e.cold_emit_mode
+                    && cfg.max_call_depth > 1
+                    && cfg.max_call_depth <= 64
+                    && target_pc < e.num_slots
+                    && e.is_noop_exit_entry(target_pc)
+                {
+                    // 1-instruction `EXIT` (`dealloc`) inline fast path: 6 insns vs 34 insns!
+                    // Preserves 100% exact `CallDepthExceeded` and exact OOC at `call_depth + 1`.
+                    let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
+                        X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                    ]);
+                    e.reserve_hot(16);
+                    let depth_po = (e.hot.len() + 2) as u32;
+                    unsafe {
+                        e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                        e.put4(0x49, 0x83, 0x2F, 1); // sub qword [r15], 1
+                    }
+                    let ooc_po = (e.hot.len() + 2) as u32;
+                    unsafe {
+                        e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                    }
+                    let done_hot_off = e.hot.len() as u32;
+                    e.begin_cold_emit();
+                    let ooc_cold_off = e.hot.len() as u32;
+                    e.reserve_hot(8);
+                    unsafe {
+                        e.put4(0x49, 0x83, 0x07, 1); // add qword [r15], 1 (restore CU before trap!)
+                    }
+                    let depth_cold_off = e.hot.len() as u32;
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                    }
+                    e.call_hot(LBL_PUSH_FRAME_HELPER);
+                    e.call_hot(LBL_BLOCK_BASE + (target_pc as u32));
+                    e.reserve_hot(8);
+                    let ret_patch = (e.hot.len() + 1) as u32;
+                    unsafe {
+                        e.put1_u32(0xE9, 0);
+                    }
+                    e.fixups_cold_to_hot.push((ret_patch, done_hot_off));
+                    e.end_cold_emit();
+                    e.fixups_hot_to_cold.push((ooc_po, ooc_cold_off));
+                    e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                    emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                    return (1, true);
+                }
                 unsafe {
                     e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
                 }
-                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                let push_lbl = if e.eager
+                    && cfg.max_call_depth > 1
+                    && cfg.max_call_depth <= 64
+                    && target_pc < e.num_slots
+                    && e.is_pure_leaf_entry(target_pc)
+                {
+                    LBL_PUSH_LEAF_HELPER
+                } else {
+                    LBL_PUSH_FRAME_HELPER
+                };
+                e.call_hot(push_lbl);
                 if cfg.max_call_depth > 1 {
                     if target_pc < e.num_slots {
                         emit_native_call(e, target_pc, pc + 1, fallthrough_pc);
@@ -4979,8 +5756,18 @@ fn emit_sbpf_insn(
 
         // ---- EXIT ----
         0x95 => {
-            unsafe { e.fast_mov_imm32(Reg::Rax, pc as u32); }
-            e.jmp_hot(LBL_EXIT_HELPER);
+            if e.in_pure_leaf_body {
+                // Pure-leaf inline return: 4 insns, 0 `r6..r10` reloads, 0 `jmp LBL_EXIT_HELPER`!
+                e.emit_hot_all(&[
+                    X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                    X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, -48),
+                    X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_FRAMES_PTR_OFF),
+                    X64Insn::Ret,
+                ]);
+            } else {
+                unsafe { e.fast_mov_imm32(Reg::Rax, pc as u32); }
+                e.jmp_hot(LBL_EXIT_HELPER);
+            }
             (1, true)
         }
 
@@ -5570,7 +6357,32 @@ fn find_rce_window(
     let mut p = start_pc + 1;
     while p < win_cap {
         let (opc, dst, src, o16, _, imm_s) = read_raw_insn(text, p);
-        if opc == 0x18 || (opc & 0x07) == 0x05 || (opc & 0x07) == 0x06 {
+        if opc == 0x18 {
+            break;
+        }
+        if (opc & 0x07) == 0x05 || (opc & 0x07) == 0x06 {
+            // Superblock-wide RCE guard elimination (Dynamo / LuaJIT 2.x): scan right across
+            // superblock-internal forward conditional `Jcc` side-exits (which read only `r0..r9`,
+            // never clobber `Rax`/`Rdx`, and exit cleanly on taken side-exits!).
+            if e.superblock_total_k > 0 && p + 1 < e.superblock_end_pc {
+                let cls = opc & 0x07;
+                let is_cond_jcc = (cls == 0x05
+                    && opc != 0x05
+                    && opc != 0x85
+                    && opc != 0x8d
+                    && opc != 0x95
+                    && opc != 0x9d)
+                    || (cls == 0x06 && ver.enable_jmp32());
+                let is_reg = (opc & 0x08) != 0;
+                if is_cond_jcc && dst < 10 && (!is_reg || src < 10) {
+                    non_mem_gap += 1;
+                    if non_mem_gap > 14 {
+                        break;
+                    }
+                    p += 1;
+                    continue;
+                }
+            }
             break;
         }
         if let Some((is_ld, is_st, br, ld_dst, mo, w)) = decode_mem_meta(ver, opc, dst, src, o16) {
@@ -5736,7 +6548,7 @@ fn find_rce_window(
             }
         }
         non_mem_gap += 1;
-        if non_mem_gap > 10 {
+        if non_mem_gap > 14 {
             break;
         }
         p += 1;
@@ -5817,6 +6629,7 @@ fn emit_block_body(
                 break;
             }
         }
+        e.superblock_cur_step = step_idx;
         let max_rem = max_insns - (step_idx as usize);
         let opc0 = unsafe { *text_ptr.add(cur * 8) };
 
@@ -5928,12 +6741,15 @@ fn emit_block_body(
                     e.rce_alias1[win.base_r2 as usize] = 0;
                 }
                 let mut p = cur;
+                let mut f_step = step_idx;
                 while p < win.end_pc_excl {
+                    e.superblock_cur_step = f_step;
                     if unsafe { *text_ptr.add(p * 8) } == 0xbf {
                         let rem = win.end_pc_excl - p;
                         let fused = try_emit_lea_fusion(cfg, text, p, win.end_pc_excl, rem, e);
                         if fused > 0 {
                             p += fused;
+                            f_step += fused as u32;
                             continue;
                         }
                     }
@@ -5949,6 +6765,7 @@ fn emit_block_body(
                         e,
                     );
                     p += slots;
+                    f_step += 1;
                 }
                 e.rce_base_reg = 0xFF;
                 e.rce_base_reg2 = 0xFF;
@@ -5973,6 +6790,7 @@ fn emit_block_body(
                     let mut sp = cur;
                     let mut s_step = step_idx;
                     while sp < win.end_pc_excl {
+                        e.superblock_cur_step = s_step;
                         let before = (e.hot.len() as u32) - slow0_cold_off;
                         let (slots, _) = emit_sbpf_insn(
                             cfg,
@@ -8178,10 +8996,15 @@ fn find_fault_pc_in_block(
             end_limit += 1;
         }
     }
-    let mut e = FastEmitter::new_compact(num_slots, false, use_stack_fast);
+    let mut e = FastEmitter::new_compact(num_slots, use_cold_rce, use_stack_fast);
     e.global_offs = [0u32; NUM_GLOBAL_LBLS];
     e.use_cold_rce = use_cold_rce;
     let _ = begin_streaming_block_ex(&mut e, start_pc, header_mode != 0, header_mode == 1);
+    if use_cold_rce && header_mode == 1 {
+        e.superblock_total_k = insn_count;
+        e.superblock_end_pc = end_limit;
+        e.superblock_cur_step = 0;
+    }
     let mut hit: Option<(usize, u32)> = None;
     let _ = emit_block_body(
         cfg,
@@ -9387,7 +10210,13 @@ impl SbpfCompiledProgram {
         }
 
         let mut sym_cache = [SymCacheEntry::EMPTY; 256];
-        let (leaders, lddw_second_slots) = scan_leaders(
+        let LeaderScan {
+            leaders,
+            branch_targets,
+            jmp_targets,
+            call_targets,
+            lddw_second_slots,
+        } = scan_leaders(
             cfg.version,
             text,
             num_slots,
@@ -9396,6 +10225,76 @@ impl SbpfCompiledProgram {
             lookup_internal,
             &mut sym_cache,
         )?;
+
+        // Collect all non-LDDW2 basic blocks `(start_pc, blk_end, insn_count)` in one linear pass.
+        let disable_lddw = cfg.version.disable_lddw();
+        let enable_jmp32 = cfg.version.enable_jmp32();
+        let mut all_blocks: Vec<(usize, usize, u32)> = Vec::with_capacity((num_slots / 5).min(131_072) + 16);
+        {
+            let mut lddw_idx = 0usize;
+            let mut pc = 0usize;
+            while pc < num_slots {
+                if !get_bit(&leaders, pc) {
+                    pc += 1;
+                    continue;
+                }
+                while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < pc {
+                    lddw_idx += 1;
+                }
+                if lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] == pc {
+                    pc += 1;
+                    continue;
+                }
+                let start_pc = pc;
+                let mut blk_end = num_slots;
+                let mut insn_cnt = 1u32;
+                let mut p = start_pc + if !disable_lddw && text[start_pc * 8] == 0x18 { 2 } else { 1 };
+                while p < num_slots {
+                    if get_bit(&leaders, p) {
+                        blk_end = p;
+                        break;
+                    }
+                    insn_cnt += 1;
+                    p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
+                }
+                all_blocks.push((start_pc, blk_end, insn_cnt));
+                pc = blk_end;
+            }
+        }
+
+        // Pettis-Hansen / Ball-Larus transitive cold-panic block splitting: move panic/abort
+        // blocks and panic-formatting helpers out of `e.hot` into `e.cold`!
+        let (cold_bits, ja_edges, jcc_edges) = classify_eager_cold_blocks(
+            cfg,
+            text,
+            num_slots,
+            entry_pc,
+            &all_blocks,
+            &call_targets,
+            resolve_syscall,
+            lookup_internal,
+            &mut sym_cache,
+        );
+        let leaf_info = detect_pure_leaf_funcs(
+            cfg,
+            text,
+            num_slots,
+            entry_pc,
+            &call_targets,
+            &jmp_targets,
+            &cold_bits,
+            &ja_edges,
+            &jcc_edges,
+        );
+        let mut hot_blocks: Vec<(usize, usize, u32)> = Vec::with_capacity(all_blocks.len());
+        let mut cold_blocks_list: Vec<(usize, usize)> = Vec::new();
+        for &(s, end, ic) in &all_blocks {
+            if get_bit(&cold_bits, s) {
+                cold_blocks_list.push((s, end));
+            } else {
+                hot_blocks.push((s, end, ic));
+            }
+        }
 
         let (
             scratch_hot,
@@ -9466,35 +10365,22 @@ impl SbpfCompiledProgram {
         ));
         e.jmp_hot(LBL_EPILOGUE);
 
-        // Single-pass fused decode + emit over all basic blocks!
-        let mut lddw_idx = 0usize;
-        let mut pc = 0usize;
-        while pc < num_slots {
-            if !get_bit(&leaders, pc) {
-                pc += 1;
-                continue;
+        // Single-pass fused decode + emit over all HOT basic blocks (with branch inversion around
+        // sunk cold panic blocks, Hwu superblocks, warm side-exit pools, and pure-leaf fast calls!).
+        e.cold_bits_ptr = cold_bits.as_ptr();
+        e.cold_bits_words = cold_bits.len();
+        e.pure_leaf_entries_ptr = leaf_info.entry_bits.as_ptr();
+        e.pure_leaf_body_ptr = leaf_info.body_bits.as_ptr();
+        e.noop_exit_entries_ptr = leaf_info.noop_exit_bits.as_ptr();
+        e.leaf_bits_words = leaf_info.entry_bits.len();
+        for &pc in &leaf_info.entry_pcs {
+            if !get_bit(&leaf_info.noop_exit_bits, pc) {
+                e.leaf_clear_pcs.push(pc);
             }
-            while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < pc {
-                lddw_idx += 1;
-            }
-            if lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] == pc {
-                pc += 1;
-                continue;
-            }
-            let start_pc = pc;
-            let disable_lddw = cfg.version.disable_lddw();
-            let enable_jmp32 = cfg.version.enable_jmp32();
-            let first_next = start_pc + if !disable_lddw && text[start_pc * 8] == 0x18 { 2 } else { 1 };
-            // Single leader scan to find `blk_end` ONCE (eliminates duplicate scan per block!).
-            let mut blk_end = num_slots;
-            let mut p = first_next;
-            while p < num_slots {
-                if get_bit(&leaders, p) {
-                    blk_end = p;
-                    break;
-                }
-                p += if !disable_lddw && text[p * 8] == 0x18 { 2 } else { 1 };
-            }
+        }
+        let mut hi = 0usize;
+        while hi < hot_blocks.len() {
+            let (start_pc, blk_end, blk_insns) = hot_blocks[hi];
             // O(1) backedge pre-filter: skip `analyze_memory_loop` on >99% of non-loop blocks!
             let loop_plan = if blk_end > start_pc && (blk_end - start_pc) <= 64 {
                 let last_pc = blk_end - 1;
@@ -9510,7 +10396,7 @@ impl SbpfCompiledProgram {
                     let tgt = (last_pc as isize) + 1 + (o16 as isize);
                     if tgt == start_pc as isize {
                         analyze_memory_loop(cfg, text, num_slots, start_pc, blk_end, blk_end, true)
-                    } else if blk_end < num_slots {
+                    } else if blk_end < num_slots && !get_bit(&cold_bits, blk_end) {
                         // Check if block 2 ends in a backedge (Jcc or Ja -> start_pc) within 64 slots!
                         let loop_cap = num_slots.min(start_pc + 64);
                         let mut lim2 = loop_cap;
@@ -9553,20 +10439,11 @@ impl SbpfCompiledProgram {
                 None
             };
             if let Some(plan) = loop_plan {
-                let next_expected = plan.end_pc + 1;
-                let ft = if next_expected < num_slots && get_bit(&leaders, next_expected) {
-                    while lddw_idx < lddw_second_slots.len()
-                        && lddw_second_slots[lddw_idx] < next_expected
-                    {
-                        lddw_idx += 1;
-                    }
-                    let is_lddw2 = lddw_second_slots
-                        .get(lddw_idx)
-                        .is_some_and(|&s| s == next_expected);
-                    if is_lddw2 { None } else { Some(next_expected) }
-                } else {
-                    None
-                };
+                let mut next_hi = hi + 1;
+                while next_hi < hot_blocks.len() && hot_blocks[next_hi].0 <= plan.end_pc {
+                    next_hi += 1;
+                }
+                let ft = hot_blocks.get(next_hi).map(|&(s, _, _)| s);
                 emit_loop_optimized_block(
                     cfg,
                     text,
@@ -9579,29 +10456,65 @@ impl SbpfCompiledProgram {
                     Some(&mut sym_cache),
                     &mut e,
                 );
-                pc = next_expected;
+                hi = next_hi;
                 continue;
             }
-            let use_imm8 = (blk_end.saturating_sub(start_pc)) <= 127;
+            // Hwu Superblock Formation + Superblock CU Coalescing + Cross-Block RCE:
+            // Merge contiguous single-predecessor fallthrough hot blocks `[hi..=hi_end]` across
+            // forward conditional `Jcc`s (`o16 > 0`, `!branch_targets[next]`, total insns <= 127)
+            // into ONE superblock sharing ONE 10B `imm8` CU header with warm/cold side-exit refunds!
+            let mut sb_hi_end = hi;
+            let mut sb_end = blk_end;
+            let mut sb_insns = blk_insns;
+            if sb_insns <= 127 {
+                while sb_hi_end + 1 < hot_blocks.len() && (sb_hi_end - hi) < 7 {
+                    let (next_s, next_e, next_k) = hot_blocks[sb_hi_end + 1];
+                    if next_s != sb_end || get_bit(&branch_targets, next_s) || sb_end <= start_pc {
+                        break;
+                    }
+                    let last = sb_end - 1;
+                    let last_opc = text[last * 8];
+                    let last_cls = last_opc & 0x07;
+                    let is_cond_jcc = (last_cls == 0x05
+                        && last_opc != 0x05
+                        && last_opc != 0x85
+                        && last_opc != 0x8d
+                        && last_opc != 0x95
+                        && last_opc != 0x9d)
+                        || (last_cls == 0x06 && enable_jmp32);
+                    if !is_cond_jcc {
+                        break;
+                    }
+                    let o16 = i16::from_le_bytes([text[last * 8 + 2], text[last * 8 + 3]]);
+                    // Ball-Larus: only coalesce across forward conditional branches (`o16 > 0`)!
+                    if o16 <= 0 {
+                        break;
+                    }
+                    if sb_insns + next_k > 127 {
+                        break;
+                    }
+                    sb_insns += next_k;
+                    sb_end = next_e;
+                    sb_hi_end += 1;
+                }
+            }
+            let use_imm8 = sb_insns <= 127;
             let (block_hot_off, k_patch_pos, blk_imm8) =
                 begin_streaming_block_ex(&mut e, start_pc, true, use_imm8);
-            let ft = if blk_end < num_slots && get_bit(&leaders, blk_end) {
-                while lddw_idx < lddw_second_slots.len() && lddw_second_slots[lddw_idx] < blk_end {
-                    lddw_idx += 1;
-                }
-                let is_lddw2 = lddw_second_slots
-                    .get(lddw_idx)
-                    .is_some_and(|&s| s == blk_end);
-                if is_lddw2 { None } else { Some(blk_end) }
-            } else {
-                None
-            };
+            let ft = hot_blocks.get(sb_hi_end + 1).map(|&(s, _, _)| s);
+            if sb_hi_end > hi {
+                e.superblock_total_k = sb_insns;
+                e.superblock_end_pc = sb_end;
+                e.superblock_cur_step = 0;
+            }
+            let is_leaf_blk = get_bit(&leaf_info.body_bits, start_pc);
+            e.in_pure_leaf_body = is_leaf_blk;
             let (cur, step_idx, terminated) = emit_block_body(
                 cfg,
                 text,
                 num_slots,
                 start_pc,
-                blk_end,
+                sb_end,
                 usize::MAX,
                 ft,
                 resolve_syscall,
@@ -9610,21 +10523,68 @@ impl SbpfCompiledProgram {
                 &mut e,
                 None,
             );
+            e.in_pure_leaf_body = false;
+            e.superblock_total_k = 0;
+            e.superblock_end_pc = 0;
             if !terminated {
-                let ft_end = if cur < num_slots && get_bit(&leaders, cur) {
-                    Some(cur)
-                } else {
-                    None
-                };
-                emit_transfer(&mut e, cur as isize, ft_end);
+                emit_transfer(&mut e, cur as isize, ft);
             }
             finish_streaming_block_ex(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos, blk_imm8);
-            pc = cur;
+            // Flush warm side-exit refund stubs immediately after any non-falling-through
+            // unconditional terminator (`EXIT` or non-fallthrough `Ja`) so taken side-exits stay
+            // on the SAME 4KiB iTLB page with 0 extra `jmp` instructions!
+            if !e.pending_side_exits.is_empty() && sb_end > start_pc {
+                let last_pc = sb_end - 1;
+                let last_opc = text[last_pc * 8];
+                let can_flush = if last_opc == 0x95 {
+                    true
+                } else if last_opc == 0x05 {
+                    let o16 = i16::from_le_bytes([text[last_pc * 8 + 2], text[last_pc * 8 + 3]]);
+                    let tgt = (last_pc as isize) + 1 + (o16 as isize);
+                    tgt < 0 || ft != Some(tgt as usize)
+                } else {
+                    false
+                };
+                if can_flush {
+                    e.flush_pending_side_exits();
+                }
+            }
+            hi = sb_hi_end + 1;
         }
+        e.flush_pending_side_exits();
+        e.cold_bits_ptr = std::ptr::null();
+        e.cold_bits_words = 0;
+        e.pure_leaf_entries_ptr = std::ptr::null();
+        e.pure_leaf_body_ptr = std::ptr::null();
+        e.noop_exit_entries_ptr = std::ptr::null();
+        e.leaf_bits_words = 0;
 
-        // Emit 1-slot trap blocks for every LDDW 2nd slot (in `e.cold` — never executed on valid programs!).
-        if !lddw_second_slots.is_empty() {
+        // Emit all cold panic/abort blocks + 1-slot trap blocks for LDDW 2nd slots into `e.cold`!
+        if !cold_blocks_list.is_empty() || !lddw_second_slots.is_empty() {
             e.begin_cold_emit();
+            for ci in 0..cold_blocks_list.len() {
+                let (start_pc, blk_end) = cold_blocks_list[ci];
+                let ft = cold_blocks_list.get(ci + 1).map(|&(s, _)| s);
+                let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, start_pc);
+                let (cur, step_idx, terminated) = emit_block_body(
+                    cfg,
+                    text,
+                    num_slots,
+                    start_pc,
+                    blk_end,
+                    usize::MAX,
+                    ft,
+                    resolve_syscall,
+                    lookup_internal,
+                    Some(&mut sym_cache),
+                    &mut e,
+                    None,
+                );
+                if !terminated {
+                    emit_transfer(&mut e, cur as isize, ft);
+                }
+                finish_streaming_block(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos);
+            }
             for pc2 in lddw_second_slots {
                 let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, pc2);
                 emit_trap_hot(&mut e, pc2, LBL_TRAP_UNSUPPORTED);
@@ -9732,6 +10692,8 @@ impl SbpfCompiledProgram {
             (LBL_RCE_RESOLVE_W, "RCE_RESOLVE_W"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
+            (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
+            (LBL_MATERIALIZE_LEAF, "MATERIALIZE_LEAF"),
             (LBL_DISPATCH_PC, "DISPATCH_PC"),
             (LBL_DEOPT_RETURN, "DEOPT_RETURN"),
             (LBL_CALL_REG_HELPER, "CALL_REG"),
@@ -9906,7 +10868,7 @@ impl SbpfCompiledProgram {
             ctx.next_pc = start_pc as u64;
             let res = unit.execute_at_start_counted(ctx, trampoline, true);
             if live_frames_ptr {
-                ctx.call_depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true);
             }
             let steps = res?;
             total_steps = total_steps.saturating_add(steps);
@@ -9962,7 +10924,7 @@ impl SbpfCompiledProgram {
             ctx.next_pc = start_pc as u64;
             let res = unit.execute_at_start_profiled(ctx, trampoline, true, on_insn);
             if live_frames_ptr {
-                ctx.call_depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true);
             }
             let steps = res?;
             total_steps = total_steps.saturating_add(steps);
@@ -9979,6 +10941,42 @@ impl SbpfCompiledProgram {
         }
         let code = self.run_with_text(ctx, start_pc, text, lookup_syscall, lookup_internal, trampoline)?;
         Ok((code, total_steps))
+    }
+
+    /// Synchronize `ctx.call_depth` from live `ctx.frames_ptr` after JIT execution, and if a trap
+    /// or OOC exited from inside a pure-leaf callee (`LEAF_FRAME_TAG` on the topmost frame),
+    /// materialize its deferred `saved_r6..r10` and bumped `ctx.regs[10]` for 100% exact deopt/ABI!
+    #[inline]
+    fn sync_live_frames_after_exec(
+        cfg: SbpfCompileConfig,
+        ctx: &mut SbpfJitContext,
+        frames_base: u64,
+        stack_fast: bool,
+    ) {
+        let depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+        ctx.call_depth = depth;
+        if depth > 0
+            && (depth as usize) < cfg.max_call_depth
+            && (depth as usize) <= ctx.frames.len()
+            && SbpfExitCode::from_u32(ctx.exit_code) != SbpfExitCode::CallDepthExceeded
+        {
+            let top = &mut ctx.frames[(depth as usize) - 1];
+            if (top.return_pc & LEAF_FRAME_TAG) != 0 {
+                top.return_pc &= !LEAF_FRAME_TAG;
+                top.saved_r6 = ctx.regs[6];
+                top.saved_r7 = ctx.regs[7];
+                top.saved_r8 = ctx.regs[8];
+                top.saved_r9 = ctx.regs[9];
+                top.saved_r10 = if use_host_r10(cfg, stack_fast) {
+                    ctx.regs[10].wrapping_add(ctx.stack_bias)
+                } else {
+                    ctx.regs[10]
+                };
+                if !cfg.version.manual_stack_frame_bump() {
+                    ctx.regs[10] = ctx.regs[10].wrapping_add(cfg.stack_frame_size as u64);
+                }
+            }
+        }
     }
 
     /// Execute with **compile-time syscall target resolution**: `resolve_syscall(hash)` returns
@@ -10014,9 +11012,11 @@ impl SbpfCompiledProgram {
         };
         ctx.cb_kind = CB_KIND_SYSCALL as u32;
 
-        // Only use the fast static `[r10+off]` stack path when `stack_bias != 0` (or V3+ which
-        // never emits the static stack fast path anyway).
-        let stack_fast_ok = self.cfg.version.manual_stack_frame_bump() || ctx.stack_bias != 0;
+        // Only use the fast static `[r10+off]` host-r10 path when `stack_bias != 0 && call_depth == 0`
+        // (resuming at `call_depth > 0` has VM-space `saved_r10` in `ctx.frames[0..call_depth]`),
+        // or on V3+ which never emits the static stack fast path anyway.
+        let stack_fast_ok = self.cfg.version.manual_stack_frame_bump()
+            || (ctx.stack_bias != 0 && ctx.call_depth == 0);
 
         let convert_frames_to_vm_r10 =
             |ctx: &mut SbpfJitContext, extra_frames: &mut Vec<JitCallFrame>, ssm: &mut bool| {
@@ -10077,7 +11077,7 @@ impl SbpfCompiledProgram {
                 let unit = self.eager_unit.as_ref().unwrap();
                 let res = unit.execute_at_start(ctx, trampoline, true);
                 if live_frames_ptr {
-                    ctx.call_depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+                    Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok);
                 }
                 res?;
                 active_src = ActiveSource::Eager;
@@ -10169,7 +11169,7 @@ impl SbpfCompiledProgram {
                                 body_addr,
                             );
                             if live_frames_ptr {
-                                ctx.call_depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+                                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok);
                             }
                             ctx.compile_cb = 0;
                             ctx.compile_data = 0;
@@ -10224,7 +11224,7 @@ impl SbpfCompiledProgram {
                     };
                     let res = unit.execute_at_start(ctx, trampoline, false);
                     if live_frames_ptr {
-                        ctx.call_depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+                        Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, adhoc_stack_fast);
                     }
                     res?;
                     let (b_off, b_pc, b_insns) = unit

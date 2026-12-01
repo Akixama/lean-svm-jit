@@ -1224,6 +1224,8 @@ fn verify_and_report(label: &str, name: &str) {
         + *p.helper_calls.get("RCE_RESOLVE_W").unwrap_or(&0);
     let push_insns = *p.helper_insns.get("PUSH_FRAME").unwrap_or(&0);
     let push_calls = *p.helper_calls.get("PUSH_FRAME").unwrap_or(&0);
+    let push_leaf_insns = *p.helper_insns.get("PUSH_LEAF").unwrap_or(&0);
+    let push_leaf_calls = *p.helper_calls.get("PUSH_LEAF").unwrap_or(&0);
     let exit_insns = *p.helper_insns.get("EXIT_FRAME").unwrap_or(&0);
     let exit_calls = *p.helper_calls.get("EXIT_FRAME").unwrap_or(&0);
     let sys_insns = *p.helper_insns.get("SYSCALL").unwrap_or(&0);
@@ -1234,7 +1236,7 @@ fn verify_and_report(label: &str, name: &str) {
     let disp_calls = *p.helper_calls.get("DISPATCH_PC").unwrap_or(&0);
 
     let mem_total = mem_insns + mem_miss_insns + loop_res_insns;
-    let frame_total = push_insns + exit_insns;
+    let frame_total = push_insns + push_leaf_insns + exit_insns;
 
     println!("\n===========================================================================");
     println!("SBPF-JIT REAL MAINNET PROFILE: {label}");
@@ -1287,11 +1289,13 @@ fn verify_and_report(label: &str, name: &str) {
         100.0 * mem_total as f64 / total
     );
     println!(
-        "    PUSH+EXIT_FRAME: {:7} insns ({:5.2}%) | push={} ({:.1}/c), exit={} ({:.1}/c)",
+        "    PUSH+EXIT_FRAME: {:7} insns ({:5.2}%) | push={} ({:.1}/c), leaf_push={} ({:.1}/c), exit={} ({:.1}/c)",
         frame_total,
         100.0 * frame_total as f64 / total,
         push_calls,
         push_insns as f64 / push_calls.max(1) as f64,
+        push_leaf_calls,
+        push_leaf_insns as f64 / push_leaf_calls.max(1) as f64,
         exit_calls,
         exit_insns as f64 / exit_calls.max(1) as f64
     );
@@ -1393,6 +1397,227 @@ fn verify_and_report(label: &str, name: &str) {
                 let imm = ((raw >> 32) as u32) as i32;
                 println!("        pc={cur:6}: opc=0x{opc:02x} dst=r{dst} src=r{src} off={off} imm={imm}");
                 cur += if opc == 0x18 { 2 } else { 1 };
+            }
+        }
+    }
+    if std::env::var_os("DUMP_TRACE_STATS").is_some() {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        let panic_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_panic;
+        let log_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_log;
+        let mut total_blks = 0usize;
+        let mut cold_panic_blks = 0usize;
+        let mut cold_log_blks = 0usize;
+        let mut dyn_total_hits = 0u64;
+        let mut dyn_cold_panic_hits = 0u64;
+        let mut dyn_ft_single_pred_hits = 0u64;
+        let mut dyn_ft_after_cold_jcc_hits = 0u64;
+        let mut dyn_jcc_over_cold_hits = 0u64;
+        let mut dyn_int_calls = 0u64;
+        let mut dyn_leaf_calls_24 = 0u64;
+        let mut dyn_leaf_calls_48 = 0u64;
+        let mut dyn_leaf_nor69_calls = 0u64;
+        let mut dyn_leaf_nostack_calls = 0u64;
+        let mut top_callees: std::collections::HashMap<(usize, usize), (u64, usize, bool, bool, bool)> = std::collections::HashMap::new();
+
+        for (pidx, pk) in engine.prog_order.iter().enumerate() {
+            let prog = &engine.programs[pk];
+            let text = &prog.text;
+            let n = text.len() / 8;
+            let be = prog.compiled.debug_block_entries();
+            let mut blk_starts: Vec<usize> = be.iter().map(|&(_, sp, _)| sp as usize).collect();
+            blk_starts.sort_unstable();
+            blk_starts.dedup();
+            total_blks += blk_starts.len();
+
+            // Build branch target set & per-block terminator info
+            let mut is_tgt = vec![false; n];
+            let mut is_call_tgt = vec![false; n];
+            let mut is_panic_blk = vec![false; n];
+            let mut is_log_blk = vec![false; n];
+            let mut blk_end_map = vec![0usize; n];
+            for w in 0..blk_starts.len() {
+                let s = blk_starts[w];
+                let e = blk_starts.get(w + 1).copied().unwrap_or(n);
+                blk_end_map[s] = e;
+                if e == s { continue; }
+                let mut cur = s;
+                while cur < e {
+                    let opc = text[cur * 8];
+                    let imm = i32::from_le_bytes(text[cur * 8 + 4..cur * 8 + 8].try_into().unwrap());
+                    let imm_u = imm as u32;
+                    let off = i16::from_le_bytes(text[cur * 8 + 2..cur * 8 + 4].try_into().unwrap());
+                    let src = text[cur * 8 + 1] >> 4;
+                    if opc == 0x85 {
+                        if imm_u == abort_h || imm_u == panic_h {
+                            is_panic_blk[s] = true;
+                        } else if imm_u == log_h {
+                            is_log_blk[s] = true;
+                        } else if prog.elf.version.static_syscalls() && src == 1 {
+                            let t = (cur as i64 + 1 + imm as i64) as usize;
+                            if t < n { is_tgt[t] = true; is_call_tgt[t] = true; }
+                        } else if let Some(&t) = prog.internal_targets.get(&imm_u) {
+                            if t < n { is_tgt[t] = true; is_call_tgt[t] = true; }
+                        }
+                    } else if (opc & 0x07) == 0x05 && opc != 0x8d && opc != 0x95 && opc != 0x9d {
+                        let t = (cur as isize + 1 + off as isize) as usize;
+                        if t < n { is_tgt[t] = true; }
+                    } else if (opc & 0x07) == 0x06 && prog.elf.version.enable_jmp32() {
+                        let t = (cur as isize + 1 + off as isize) as usize;
+                        if t < n { is_tgt[t] = true; }
+                    }
+                    cur += if opc == 0x18 && !prog.elf.version.disable_lddw() { 2 } else { 1 };
+                }
+            }
+            // Fixed-point backward propagation of panic blocks (unconditional Ja/fallthrough into panic,
+            // or CALL to a known panic function? Keep it intra-procedural Ja/fallthrough first!)
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for &s in &blk_starts {
+                    if is_panic_blk[s] { continue; }
+                    let e = blk_end_map[s];
+                    if e == s { continue; }
+                    let last = e - 1;
+                    let opc = text[last * 8];
+                    if opc == 0x05 {
+                        let off = i16::from_le_bytes(text[last * 8 + 2..last * 8 + 4].try_into().unwrap());
+                        let t = (last as isize + 1 + off as isize) as usize;
+                        if t < n && is_panic_blk[t] {
+                            is_panic_blk[s] = true;
+                            changed = true;
+                        }
+                    } else if opc == 0x85 {
+                        // Also check if an internal function ALWAYS panics!
+                        let imm_u = u32::from_le_bytes(text[last * 8 + 4..last * 8 + 8].try_into().unwrap());
+                        let src = text[last * 8 + 1] >> 4;
+                        let tgt = if prog.elf.version.static_syscalls() && src == 1 {
+                            Some((last as i64 + 1 + (imm_u as i32) as i64) as usize)
+                        } else {
+                            prog.internal_targets.get(&imm_u).copied()
+                        };
+                        if let Some(t) = tgt {
+                            if t < n && is_panic_blk[t] {
+                                is_panic_blk[s] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for &s in &blk_starts {
+                if is_panic_blk[s] { cold_panic_blks += 1; }
+                if is_log_blk[s] { cold_log_blks += 1; }
+            }
+
+            // Analyze dynamic block hits
+            for &s in &blk_starts {
+                let hits = *p.block_entries.get(&(pidx, s as u32)).unwrap_or(&0);
+                if hits == 0 { continue; }
+                dyn_total_hits += hits;
+                if is_panic_blk[s] { dyn_cold_panic_hits += hits; }
+                let e = blk_end_map[s];
+                if e > s {
+                    let last = e - 1;
+                    let opc = text[last * 8];
+                    let cls = opc & 0x07;
+                    let is_jcc = (cls == 0x05 && opc != 0x05 && opc != 0x85 && opc != 0x8d && opc != 0x95 && opc != 0x9d)
+                        || (cls == 0x06 && prog.elf.version.enable_jmp32());
+                    if is_jcc {
+                        let off = i16::from_le_bytes(text[last * 8 + 2..last * 8 + 4].try_into().unwrap());
+                        let t = (last as isize + 1 + off as isize) as usize;
+                        if e < n && !is_tgt[e] {
+                            let ft_hits = *p.block_entries.get(&(pidx, e as u32)).unwrap_or(&0);
+                            dyn_ft_single_pred_hits += ft_hits;
+                            if t < n && is_panic_blk[t] {
+                                dyn_ft_after_cold_jcc_hits += ft_hits;
+                            }
+                        }
+                        if e < n && is_panic_blk[e] && t < n && !is_panic_blk[t] {
+                            dyn_jcc_over_cold_hits += hits;
+                        }
+                    }
+                    if opc == 0x85 {
+                        let imm_u = u32::from_le_bytes(text[last * 8 + 4..last * 8 + 8].try_into().unwrap());
+                        let src = text[last * 8 + 1] >> 4;
+                        let tgt = if prog.elf.version.static_syscalls() && src == 1 {
+                            Some((last as i64 + 1 + (imm_u as i32) as i64) as usize)
+                        } else {
+                            prog.internal_targets.get(&imm_u).copied()
+                        };
+                        if let Some(t) = tgt {
+                            if t < n {
+                                dyn_int_calls += hits;
+                                // Check if callee `t` is a small leaf function
+                                let mut c = t;
+                                let mut slots = 0usize;
+                                let mut is_leaf = true;
+                                let mut uses_r69 = false;
+                                let mut uses_r10 = false;
+                                let mut found_exit = false;
+                                while c < n && slots < 64 {
+                                    let copc = text[c * 8];
+                                    let dst = text[c * 8 + 1] & 0x0F;
+                                    let csrc = text[c * 8 + 1] >> 4;
+                                    if (6..=9).contains(&dst) || (6..=9).contains(&csrc) { uses_r69 = true; }
+                                    if dst == 10 || csrc == 10 { uses_r10 = true; }
+                                    if copc == 0x85 || copc == 0x8d { is_leaf = false; break; }
+                                    if copc == 0x95 { found_exit = true; slots += 1; break; }
+                                    let ccls = copc & 0x07;
+                                    if (ccls == 0x05 || ccls == 0x06) && copc != 0x95 {
+                                        let coff = i16::from_le_bytes(text[c * 8 + 2..c * 8 + 4].try_into().unwrap());
+                                        let ct = c as isize + 1 + coff as isize;
+                                        if ct < (t as isize) || ct >= (t as isize + 64) { is_leaf = false; break; }
+                                    }
+                                    c += if copc == 0x18 && !prog.elf.version.disable_lddw() { 2 } else { 1 };
+                                    slots += 1;
+                                }
+                                if !found_exit { is_leaf = false; }
+                                if is_leaf && slots <= 24 { dyn_leaf_calls_24 += hits; }
+                                if is_leaf && slots <= 48 { dyn_leaf_calls_48 += hits; }
+                                if is_leaf && !uses_r69 { dyn_leaf_nor69_calls += hits; }
+                                if is_leaf && !uses_r10 { dyn_leaf_nostack_calls += hits; }
+                                let ent = top_callees.entry((pidx, t)).or_insert((0, slots, is_leaf, uses_r69, uses_r10));
+                                ent.0 += hits;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("  --- TRACE-JIT OPPORTUNITY PROFILE ---");
+        println!(
+            "    COLD BLOCKS    : total_blks={total_blks}, panic_blks={cold_panic_blks} ({:.1}%), log_blks={cold_log_blks} ({:.1}%) | dyn_panic_hits={dyn_cold_panic_hits}/{dyn_total_hits}",
+            100.0 * cold_panic_blks as f64 / total_blks.max(1) as f64,
+            100.0 * cold_log_blks as f64 / total_blks.max(1) as f64,
+        );
+        println!(
+            "    SUPERBLOCKS    : dyn_ft_single_pred={dyn_ft_single_pred_hits}/{dyn_total_hits} ({:.1}%), after_cold_panic_jcc={dyn_ft_after_cold_jcc_hits} ({:.1}%), jcc_jumping_over_cold_panic={dyn_jcc_over_cold_hits}",
+            100.0 * dyn_ft_single_pred_hits as f64 / dyn_total_hits.max(1) as f64,
+            100.0 * dyn_ft_after_cold_jcc_hits as f64 / dyn_total_hits.max(1) as f64,
+        );
+        println!(
+            "    LEAF CALLEES   : dyn_int_calls={dyn_int_calls}, leaf<=24={dyn_leaf_calls_24} ({:.1}%), leaf<=48={dyn_leaf_calls_48} ({:.1}%), leaf_no_r69={dyn_leaf_nor69_calls}, leaf_no_stack={dyn_leaf_nostack_calls}",
+            100.0 * dyn_leaf_calls_24 as f64 / dyn_int_calls.max(1) as f64,
+            100.0 * dyn_leaf_calls_48 as f64 / dyn_int_calls.max(1) as f64,
+        );
+        let mut cv: Vec<_> = top_callees.into_iter().collect();
+        cv.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        for ((pidx, pc), (hits, slots, is_leaf, r69, r10)) in cv.into_iter().take(10) {
+            println!("      callee prog[{pidx}] pc={pc:6}: {hits:4} calls | slots={slots:2} | leaf={is_leaf} | uses_r69={r69} | uses_r10={r10}");
+            let pk = engine.prog_order[pidx];
+            let prog = &engine.programs[&pk];
+            let mut c = pc;
+            for _ in 0..slots.max(4).min(12) {
+                if c * 8 + 8 > prog.text.len() { break; }
+                let raw = u64::from_le_bytes(prog.text[c * 8..c * 8 + 8].try_into().unwrap());
+                let opc = raw as u8;
+                let dst = ((raw >> 8) as u8) & 0x0F;
+                let src = ((raw >> 8) as u8) >> 4;
+                let off = ((raw >> 16) as u16) as i16;
+                let imm = ((raw >> 32) as u32) as i32;
+                println!("          pc={c:6}: opc=0x{opc:02x} dst=r{dst} src=r{src} off={off} imm={imm}");
+                if opc == 0x95 { break; }
+                c += if opc == 0x18 { 2 } else { 1 };
             }
         }
     }

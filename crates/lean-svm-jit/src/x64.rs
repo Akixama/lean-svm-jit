@@ -226,6 +226,8 @@ pub enum Insn {
     SubMemImm64(Reg, i32, i32),
     SubMemRR64(Reg, i32, Reg),
     CmpMemRR64(Reg, i32, Reg),
+    AddRegMem64(Reg, Reg, i32),
+    SubRegMem64(Reg, Reg, i32),
     StoreMemImm32(Reg, i32, i32),
     JmpRel32(i32),
     JccRel32(Cond, i32),
@@ -356,7 +358,9 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::Store8(base, _, _)
         | Insn::LeaDisp64(_, base, _)
         | Insn::SubMemRR64(base, _, _)
-        | Insn::CmpMemRR64(base, _, _) => 2 + mem_disp32_len(base),
+        | Insn::CmpMemRR64(base, _, _)
+        | Insn::AddRegMem64(_, base, _)
+        | Insn::SubRegMem64(_, base, _) => 2 + mem_disp32_len(base),
         Insn::Load16z(_, base, _) | Insn::Load8z(_, base, _) | Insn::Store16(base, _, _) => {
             3 + mem_disp32_len(base)
         }
@@ -581,6 +585,14 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
         Insn::CmpMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x39]);
             push_mem_disp32(out, s.lo3(), base, disp);
+        }
+        Insn::AddRegMem64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x03]);
+            push_mem_disp32(out, d.lo3(), base, disp);
+        }
+        Insn::SubRegMem64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x2B]);
+            push_mem_disp32(out, d.lo3(), base, disp);
         }
         Insn::StoreMemImm32(base, disp, imm) => {
             out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xC7]);
@@ -1109,6 +1121,19 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             }
             Some((Insn::Movsx64_32(dec_reg(rx_r, (m >> 3) & 7)?, dec_reg(rx_b, m & 7)?), 3))
         }
+        0x03 | 0x2B => {
+            if rx_w != 1 {
+                return None;
+            }
+            let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
+            let d = dec_reg(rx_r, rf)?;
+            let insn = if opc == 0x03 {
+                Insn::AddRegMem64(d, base, disp)
+            } else {
+                Insn::SubRegMem64(d, base, disp)
+            };
+            Some((insn, 2 + n))
+        }
         0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 => {
             let m = *bs.get(2)?;
             if ((m >> 6) & 3) != 3 {
@@ -1290,6 +1315,20 @@ pub unsafe fn exec_x64_bytes_counted(
     ctx_ptr: u64,
     trampoline: unsafe extern "C" fn(u64) -> u32,
 ) -> Result<u64, HardwareTrap> {
+    exec_x64_bytes_profiled(code, ctx_ptr, trampoline, |_, _| {})
+}
+
+/// Exact verified x86-64 machine-code executor invoking `on_insn(rip_offset, insn)` for every
+/// dynamically executed x86-64 instruction and returning total dynamic instruction count.
+///
+/// # Safety
+/// Same safety invariants as [`exec_x64_bytes`].
+pub unsafe fn exec_x64_bytes_profiled<F: FnMut(usize, Insn)>(
+    code: &[u8],
+    ctx_ptr: u64,
+    trampoline: unsafe extern "C" fn(u64) -> u32,
+    mut on_insn: F,
+) -> Result<u64, HardwareTrap> {
     const SENTINEL_RET: u64 = 0xDEAD_BEEF_CAFE_0000;
     let code_base = code.as_ptr() as u64;
     let code_end = code_base + code.len() as u64;
@@ -1357,6 +1396,7 @@ pub unsafe fn exec_x64_bytes_counted(
             return Err(HardwareTrap::UndefinedOpcode(rip));
         }
         let (insn, ilen) = decode_insn(&code[rip..]).ok_or(HardwareTrap::UndefinedOpcode(rip))?;
+        on_insn(rip, insn);
         steps = steps.wrapping_add(1);
         let next_rip = rip + ilen;
         let pc = rip;
@@ -1646,6 +1686,20 @@ pub unsafe fn exec_x64_bytes_counted(
                 let old = read_host(addr, 8, pc)?;
                 let rhs = regs[s as usize];
                 flags = Flags::sub64(old, rhs);
+            }
+            Insn::AddRegMem64(d, b, disp) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                let a = regs[d as usize];
+                let rhs = read_host(addr, 8, pc)?;
+                flags = Flags::add64(a, rhs);
+                regs[d as usize] = a.wrapping_add(rhs);
+            }
+            Insn::SubRegMem64(d, b, disp) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                let a = regs[d as usize];
+                let rhs = read_host(addr, 8, pc)?;
+                flags = Flags::sub64(a, rhs);
+                regs[d as usize] = a.wrapping_sub(rhs);
             }
             Insn::StoreMemImm32(b, disp, imm) => {
                 let addr = regs[b as usize].wrapping_add(disp as i64 as u64);

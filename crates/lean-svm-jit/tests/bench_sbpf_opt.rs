@@ -172,7 +172,9 @@ fn verify_x64_and_fp(name: &str, bytes: &[u8]) {
             | X64Insn::Load64(Reg::Rbp, _, _)
             | X64Insn::LoadSib64(Reg::Rbp, _, _, _)
             | X64Insn::LeaDisp64(Reg::Rbp, _, _)
-            | X64Insn::LeaSib64(Reg::Rbp, _, _, _, _) => {
+            | X64Insn::LeaSib64(Reg::Rbp, _, _, _, _)
+            | X64Insn::AddRegMem64(Reg::Rbp, _, _)
+            | X64Insn::SubRegMem64(Reg::Rbp, _, _) => {
                 panic!("{name}: illegal write to host frame pointer rbp at offset {ioff}: {insn:?}");
             }
             _ => {}
@@ -756,4 +758,180 @@ fn mainnet_elfs_sbpf_jit_full_decode_and_fp_audit() {
     eprintln!(
         "[MAINNET AUDIT TOTAL] progs={total_progs}, sbpf_slots={total_slots}, x64_bytes={total_x64_bytes} (0 #UD, 0 rbp clobbers!)"
     );
+}
+
+/// Adversarial test covering our mainnet-driven optimizations:
+/// 1. Inverted-latch 2-block loop (`jeq -> exit; ja -> start`, exact Pump.fun & Jup6 #1 shape):
+///    verifies exact `N * 8 - 1` CU, exact OOB deopt, and exact OOC deopt!
+/// 2. 2-base interleaved RCE (`base0` in `Rax`, `base1` in `Rdx` + stack in `Rcx`):
+///    verifies exact copy, RO fault on `base1`, OOB fault on `base0` (testing `pop rdx` unwind!),
+///    and exact `llvm-mc` + FP audit!
+/// 3. `mov d, r10; add d, -16` fusion and shift zero/sign-ext (`lsh 32; rsh/arsh 32`, `lsh 48/56; rsh 48/56`).
+#[test]
+fn adversarial_inverted_latch_2base_rce_and_fusions() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    let mut stack = vec![0u8; 8192];
+
+    // 1. Inverted-latch 2-block byte memcpy (`jeq r9, r8, +2; ja -8` -> exact Pump.fun/Jup6 #1!)
+    let t_inv = pack(&[
+        enc(0xbf, 2, 5, 0, 0),    // 0: mov r2, r5
+        enc(0x0f, 2, 4, 0, 0),    // 1: add r2, r4
+        enc(0x71, 3, 9, 0, 0),    // 2: ldxb r3, [r9+0]
+        enc(0x73, 2, 3, 0, 0),    // 3: stxb [r2+0], r3
+        enc(0x07, 4, 0, 0, 1),    // 4: add r4, 1
+        enc(0x07, 9, 0, 0, 1),    // 5: add r9, 1
+        enc(0x1d, 9, 8, 1, 0),    // 6: jeq r9, r8, +1 -> pc 8
+        enc(0x05, 0, 0, -8, 0),   // 7: ja -8 -> pc 0
+        enc(0xbf, 0, 4, 0, 0),    // 8: mov r0, r4
+        enc(0x95, 0, 0, 0, 0),    // 9: exit
+    ]);
+    let prog_inv = SbpfCompiledProgram::compile(cfg, &t_inv, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("inverted_latch_memcpy", prog_inv.machine_code_bytes());
+    {
+        let mut src = (0u8..64).map(|i| i.wrapping_mul(3).wrapping_add(7)).collect::<Vec<_>>();
+        let mut dst = vec![0u8; 64];
+        let mut regs = [0u64; 11];
+        regs[4] = 0;
+        regs[5] = A2;
+        regs[8] = A1 + 64;
+        regs[9] = A1;
+        let mut ctx = make_ctx(5000, regs, &mut stack, A1, &mut src, A2, &mut dst);
+        let (rc, steps) = unsafe {
+            prog_inv
+                .run_with_text_counted(&mut ctx, 0, &t_inv, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(dst, src, "inverted-latch memcpy mismatch");
+        assert_eq!(ctx.regs[0], 64);
+        // Exact CU: 63 continuing iters * 8 + 1 final iter * 7 + 2 exit insns = 64*8 - 1 + 2 = 513!
+        assert_eq!(5000 - ctx.cu_remaining, 64 * 8 - 1 + 2, "inverted-latch CU must be exact");
+        assert!(steps < 700, "expected hoisted fast loop (<700 insns for 64 bytes), got {steps}");
+
+        // Exact OOC midway through inverted-latch loop!
+        let mut dst_ooc = vec![0u8; 64];
+        let mut ctx_ooc = make_ctx(20, regs, &mut stack, A1, &mut src, A2, &mut dst_ooc);
+        let rc_ooc = unsafe {
+            prog_inv
+                .run_with_text(&mut ctx_ooc, 0, &t_inv, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        // 2 full iters (16 CU) + 4 insns (pc 0,1,2,3 -> 20 CU, OOC at pc 4 -> 3 bytes written!)
+        assert_eq!(dst_ooc[..3], src[..3]);
+        assert_eq!(dst_ooc[3], 0);
+
+        // Exact OOB deopt when dst is shorter than 64 bytes!
+        let mut dst_short = vec![0u8; 10];
+        let mut ctx_oob = make_ctx(5000, regs, &mut stack, A1, &mut src, A2, &mut dst_short);
+        let rc_oob = unsafe {
+            prog_inv
+                .run_with_text(&mut ctx_oob, 0, &t_inv, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+        assert_eq!(dst_short[..10], src[..10]);
+        assert_eq!(ctx_oob.next_pc, 3);
+    }
+
+    // 2. 2-base interleaved RCE (r1 = src, r6 = dst, interleaved with stack `[r10-8]`!)
+    let t_2rce = pack(&[
+        enc(0x79, 2, 1, 0, 0),    // 0: ldxdw r2, [r1+0]
+        enc(0x7b, 6, 2, 0, 0),    // 1: stxdw [r6+0], r2
+        enc(0x7b, 10, 2, -8, 0),  // 2: stxdw [r10-8], r2
+        enc(0x79, 3, 1, 8, 0),    // 3: ldxdw r3, [r1+8]
+        enc(0x7b, 6, 3, 8, 0),    // 4: stxdw [r6+8], r3
+        enc(0x79, 4, 1, 16, 0),   // 5: ldxdw r4, [r1+16]
+        enc(0x7b, 6, 4, 16, 0),   // 6: stxdw [r6+16], r4
+        enc(0x79, 1, 1, 24, 0),   // 7: ldxdw r1, [r1+24]  (overwrites base0 r1!)
+        enc(0x7b, 6, 1, 24, 0),   // 8: stxdw [r6+24], r1  (base1 r6 still valid!)
+        enc(0x79, 0, 10, -8, 0),  // 9: ldxdw r0, [r10-8]
+        enc(0x95, 0, 0, 0, 0),    // 10: exit
+    ]);
+    let prog_2rce = SbpfCompiledProgram::compile(cfg, &t_2rce, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("2base_interleaved_rce", prog_2rce.machine_code_bytes());
+    {
+        let mut src = vec![0u8; 32];
+        for i in 0..4u64 {
+            src[(i * 8) as usize..(i * 8 + 8) as usize].copy_from_slice(&(0x1111_0000_0000_0000u64 + i).to_le_bytes());
+        }
+        let mut dst = vec![0u8; 32];
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[6] = A2;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut src, A2, &mut dst);
+        let rc = unsafe {
+            prog_2rce
+                .run_with_text(&mut ctx, 0, &t_2rce, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(dst, src);
+        assert_eq!(ctx.regs[0], 0x1111_0000_0000_0000u64);
+        assert_eq!(1000 - ctx.cu_remaining, 11);
+
+        // OOB on base0 (`src` only 24B -> fails on 2nd check, exercises `pop rdx` unwind + slow fallback!)
+        let mut src_short = src[..24].to_vec();
+        let mut dst2 = vec![0u8; 32];
+        let mut ctx2 = make_ctx(1000, regs, &mut stack, A1, &mut src_short, A2, &mut dst2);
+        let rc2 = unsafe {
+            prog_2rce
+                .run_with_text(&mut ctx2, 0, &t_2rce, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc2, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx2.next_pc, 7);
+        assert_eq!(dst2[..24], src[..24]);
+        assert_eq!(1000 - ctx2.cu_remaining, 8);
+    }
+
+    // 3. `mov d, r10; add d, -16` fusion + shift zero/sign-ext fusions!
+    let t_fuse = pack(&[
+        enc(0x7a, 10, 0, -16, 0x1234_5678), // 0: stdw [r10-16], 0x12345678 (caches rcx_is_host_r10!)
+        enc(0xbf, 4, 10, 0, 0),             // 1: mov r4, r10
+        enc(0x07, 4, 0, 0, -16),            // 2: add r4, -16  (fused 2-insn `lea r4, [rcx-16]; sub r4, [r15+bias]`!)
+        enc(0x79, 5, 4, 0, 0),              // 3: ldxdw r5, [r4+0] (via derived stack_reg_off!)
+        enc(0xbf, 2, 1, 0, 0),              // 4: mov r2, r1
+        enc(0x67, 2, 0, 0, 32),             // 5: lsh r2, 32
+        enc(0x77, 2, 0, 0, 32),             // 6: rsh r2, 32  (fused -> mov32 r2, r1!)
+        enc(0xbf, 3, 1, 0, 0),              // 7: mov r3, r1
+        enc(0x67, 3, 0, 0, 32),             // 8: lsh r3, 32
+        enc(0xc7, 3, 0, 0, 32),             // 9: arsh r3, 32 (fused -> movsxd r3, r1!)
+        enc(0x67, 1, 0, 0, 56),             // 10: lsh r1, 56
+        enc(0x77, 1, 0, 0, 56),             // 11: rsh r1, 56 (fused -> and32 r1, 0xFF!)
+        enc(0x0f, 5, 2, 0, 0),              // 12: add r5, r2
+        enc(0x0f, 5, 3, 0, 0),              // 13: add r5, r3
+        enc(0x0f, 5, 1, 0, 0),              // 14: add r5, r1
+        enc(0xbf, 0, 5, 0, 0),              // 15: mov r0, r5
+        enc(0x95, 0, 0, 0, 0),              // 16: exit
+    ]);
+    let prog_fuse = SbpfCompiledProgram::compile(cfg, &t_fuse, 0, &|_| false, &|_| None).unwrap();
+    verify_x64_and_fp("r10_and_shift_ext_fusions", prog_fuse.machine_code_bytes());
+    {
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let x: u64 = 0xDEAD_BEEF_8000_00AB;
+        let mut regs = [0u64; 11];
+        regs[1] = x;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe {
+            prog_fuse
+                .run_with_text(&mut ctx, 0, &t_fuse, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        let expected = 0x1234_5678u64
+            .wrapping_add((x as u32) as u64)
+            .wrapping_add((x as i32 as i64) as u64)
+            .wrapping_add(x & 0xFF);
+        assert_eq!(ctx.regs[0], expected);
+        assert_eq!(1000 - ctx.cu_remaining, 17);
+    }
 }

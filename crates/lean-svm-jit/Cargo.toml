@@ -51,3 +51,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "bench_mainnet_pump_jup"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "bench_sbpf_mainnet_pump_jup"
+required-features = ["litesvm-compat"]

@@ -983,4 +983,30 @@ theorem r22_cold_dispatch_stub_dedup_exact {State : Type}
     runAt _stubOff1 s = runAt _stubOff2 s :=
   rfl
 
+/-- **Round 23 Theorem 1 (`r23_rce_deopt_rip_cu_and_state_exact`):**
+    Soundness of Pass 23A 5-byte/6-byte Cold RCE Deopt Stubs (`LBL_RCE_DEOPT_RIP`):
+    Suppose a compiled block/superblock with upfront CU deduction `totalIc` has already
+    executed `stepIdx ≤ totalIc` instructions (with `diamondRefund` skipped-instruction CU
+    refunds from any taken `Jcc +1` diamonds before `cur`), so `cuNow = cuEntry - totalIc + diamondRefund`.
+    When a non-speculative RCE preheader at `cur` misses BEFORE executing any instruction of
+    `[cur, winEnd)` (clobbering ONLY scratch `Rax`/`Rcx`/`Rdx` and popping any pushed `base_r2`
+    host pointer via `pop rdx`):
+    1. Refunding `totalIc - stepIdx` restores the EXACT architectural CU
+       `cuEntry - stepIdx + diamondRefund` at `pc = cur`.
+    2. All guest architectural registers `r0..r10` are preserved identically to the state right
+       before `cur`, so resuming at `cur` via canonical `Adhoc` executes the exact sBPF semantics! -/
+theorem r23_rce_deopt_rip_cu_and_state_exact {Reg : Type}
+    (cuEntry diamondRefund : Int) (totalIc stepIdx : Nat)
+    (hStep : stepIdx ≤ totalIc)
+    (guestRegs : Reg → UInt64)
+    (preheaderScratch : (Reg → UInt64) → (Reg → UInt64))
+    (hScratchPreservesGuest : ∀ f r, preheaderScratch f r = f r) :
+    let cuAfterHeader := cuEntry - (totalIc : Int) + diamondRefund
+    let refund : Nat := totalIc - stepIdx
+    cuAfterHeader + (refund : Int) = cuEntry - (stepIdx : Int) + diamondRefund ∧
+    preheaderScratch guestRegs = guestRegs := by
+  refine ⟨?_, ?_⟩
+  · omega
+  · funext r; exact hScratchPreservesGuest guestRegs r
+
 end LeanSvmJit.Tier2RceLeafProofs

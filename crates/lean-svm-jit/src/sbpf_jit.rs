@@ -105,6 +105,7 @@ pub enum SbpfExitCode {
     ExactStepOocRip = 13,
     TrapDivZeroRip = 14,
     TrapDivOverflowRip = 15,
+    RceDeoptRip = 16,
     Continue = 0xFFFF_FFFF,
 }
 
@@ -127,6 +128,7 @@ impl SbpfExitCode {
             13 => Self::ExactStepOocRip,
             14 => Self::TrapDivZeroRip,
             15 => Self::TrapDivOverflowRip,
+            16 => Self::RceDeoptRip,
             0xFFFF_FFFF => Self::Continue,
             _ => Self::UnsupportedInstruction,
         }
@@ -360,7 +362,8 @@ const LBL_RCE_W_55: u32 = 63;
 const LBL_RCE_W_63: u32 = 64;
 const LBL_RCE_W_71: u32 = 65;
 const LBL_RCE_W_87: u32 = 66;
-const NUM_GLOBAL_LBLS: usize = 67;
+const LBL_RCE_DEOPT_RIP: u32 = 67;
+const NUM_GLOBAL_LBLS: usize = 68;
 
 /// Return the specialized `Rcx`-preserving RCE helper label for common Rust/Anchor/Borsh ABI
 /// object spans (`span_m1 ∈ {7, 11, 15, 23, 31, 39, 47, 55, 63, 71, 87}`), or `None` for generic.
@@ -5048,10 +5051,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         e.jmp_hot(LBL_EPILOGUE);
     }
 
-    // Return-address divide-by-zero / divide-overflow trap handlers (0 cold stubs!)
+    // Return-address divide-by-zero, divide-overflow, and cold RCE deopt handlers (5B cold stubs!)
     for &(lbl, code) in &[
         (LBL_TRAP_DIV_ZERO_RIP, SbpfExitCode::TrapDivZeroRip),
         (LBL_TRAP_DIV_OVERFLOW_RIP, SbpfExitCode::TrapDivOverflowRip),
+        (LBL_RCE_DEOPT_RIP, SbpfExitCode::RceDeoptRip),
     ] {
         e.define_hot(lbl);
         e.emit_hot(X64Insn::PopReg(Reg::Rax));
@@ -9357,6 +9361,9 @@ struct RceWindow {
     needs_write2: bool,
     /// True if 1-base window spans a bypassed single-access non-base memory op (e.g. Borsh cursor deref).
     has_bypass: bool,
+    /// True if a post-`Jcc` memory op widened `(min_off, max_end, needs_write)` or introduced `base_r2`
+    /// (making the preheader span speculative and able to miss on valid shorter regions).
+    has_speculative_span: bool,
     /// Pass 13C / 14A: `[stack_alias_min, stack_alias_max)` r10-relative stack interval read for
     /// spilled pointer aliases (`stack_alias_min < stack_alias_max` iff any spilled alias was reloaded),
     /// plus up to 6 dirty-spill runtime verification entries `(rbp_off, base_idx 0|1, delta)`.
@@ -9500,6 +9507,8 @@ fn find_rce_window(
 
     let win_cap = end_limit.min(start_pc.saturating_add(160));
     let mut non_mem_gap = 0u32;
+    let mut saw_cond_jcc = false;
+    let mut has_speculative_span = false;
     let mut steps = 1usize;
     let mut p = start_pc + 1;
     while p < win_cap && steps < max_remaining {
@@ -9540,6 +9549,7 @@ fn find_rce_window(
                 let is_reg = (opc & 0x08) != 0;
                 if is_cond_jcc && dst < 10 && (!is_reg || src < 10) {
                     if o16 != 1 {
+                        saw_cond_jcc = true;
                         non_mem_gap += 1;
                         if non_mem_gap > 14 {
                             break;
@@ -9720,11 +9730,14 @@ fn find_rce_window(
                 let hi = ee.max(aoff);
                 if lo < min_off {
                     min_off = lo;
+                    if saw_cond_jcc { has_speculative_span = true; }
                 }
                 if hi > max_end {
                     max_end = hi;
+                    if saw_cond_jcc { has_speculative_span = true; }
                 }
                 if is_st {
+                    if !needs_write && saw_cond_jcc { has_speculative_span = true; }
                     needs_write = true;
                     vn_stack_mark_dirty_arr(&mut vn_stack);
                 }
@@ -9752,11 +9765,14 @@ fn find_rce_window(
                 let hi = ee.max(aoff);
                 if lo < min_off2 {
                     min_off2 = lo;
+                    if saw_cond_jcc { has_speculative_span = true; }
                 }
                 if hi > max_end2 {
                     max_end2 = hi;
+                    if saw_cond_jcc { has_speculative_span = true; }
                 }
                 if is_st {
+                    if !needs_write2 && saw_cond_jcc { has_speculative_span = true; }
                     needs_write2 = true;
                     vn_stack_mark_dirty_arr(&mut vn_stack);
                 }
@@ -9791,6 +9807,7 @@ fn find_rce_window(
                 snap_sa_max = stack_alias_max;
                 snap_dc = num_dirty_checks;
                 base_r2 = br;
+                if saw_cond_jcc { has_speculative_span = true; }
                 if br < 10 {
                     sum1 = vn_sum[br as usize];
                     let (v1_i, v1_o) = vn_reg[br as usize];
@@ -10078,6 +10095,7 @@ fn find_rce_window(
         max_end2,
         needs_write2,
         has_bypass: bypass_cnt > 0,
+        has_speculative_span,
         stack_alias_min,
         stack_alias_max,
         dirty_checks,
@@ -12186,6 +12204,51 @@ fn emit_block_body(
                 if win.needs_write || win.needs_write2 || win.has_bypass {
                     vn_stack_mark_dirty_arr(&mut saved_fast_vn_stack);
                     saved_fast_svc = [(0, 0xFF); 8];
+                }
+
+                if e.use_cold_rce
+                    && !e.cold_emit_mode
+                    && !win.has_speculative_span
+                    && win.num_dirty_checks == 0
+                    && !has_stack_alias
+                    && fault_probe.is_none()
+                {
+                    // Pass 23A: 5-byte (1-base) / 6-byte (2-base) Cold RCE Deopt Stub!
+                    // Replaces 100–400 bytes of duplicated cold `LBL_MEM_*` re-emission with a single
+                    // `call LBL_RCE_DEOPT_RIP` + `fault_sites_cold` entry recording `(cur, step_idx, ic)`!
+                    // On an RCE miss (cold TLB / CoW / OOB / dirty alias), Rust refunds `ic - step_idx`
+                    // CU and executes the single block from `cur` via cached `Adhoc`, then resumes hot!
+                    e.begin_cold_emit();
+                    let slow1_cold_off = e.hot.len() as u32;
+                    if slow1_cnt > 0 {
+                        e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+                    }
+                    let slow0_cold_off = e.hot.len() as u32;
+                    e.cur_fault_pc = cur as u32;
+                    e.cur_fault_step = step_idx as u16;
+                    e.call_hot(LBL_RCE_DEOPT_RIP);
+                    e.record_fault_site();
+                    e.end_cold_emit();
+
+                    for &po in &slow1_patches[..slow1_cnt] {
+                        e.fixups_hot_to_cold.push((po, slow1_cold_off));
+                    }
+                    for &po in &slow0_patches[..slow0_cnt] {
+                        e.fixups_hot_to_cold.push((po, slow0_cold_off));
+                    }
+                    e.stack_reg_off = saved_fast_stack_off;
+                    e.const_reg_val = saved_fast_const_val;
+                    e.vn_next = saved_fast_vn_next;
+                    e.vn_reg = saved_fast_vn_reg;
+                    e.vn_sum = saved_fast_vn_sum;
+                    e.vn_stack = saved_fast_vn_stack;
+                    e.stack_val_cache = saved_fast_svc;
+                    e.last_mem_rax = None;
+                    e.rcx_is_host_r10 = saved_fast_rcx;
+                    e.zf_reg = None;
+                    step_idx = f_step;
+                    cur = win.end_pc_excl;
+                    continue;
                 }
 
                 if e.use_cold_rce && !e.cold_emit_mode {
@@ -19472,6 +19535,7 @@ impl SbpfCompiledProgram {
             (LBL_RCE_W_63, "RCE_W_63"),
             (LBL_RCE_W_71, "RCE_W_71"),
             (LBL_RCE_W_87, "RCE_W_87"),
+            (LBL_RCE_DEOPT_RIP, "RCE_DEOPT_RIP"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -19666,9 +19730,11 @@ impl SbpfCompiledProgram {
             ctx.cb_kind = CB_KIND_SYSCALL as u32;
             ctx.next_pc = start_pc as u64;
             let res = unit.execute_at_start_counted(ctx, trampoline, true);
-            if live_frames_ptr {
-                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true);
-            }
+            let mat = if live_frames_ptr {
+                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true)
+            } else {
+                false
+            };
             let steps = res?;
             total_steps = total_steps.saturating_add(steps);
             // Convert any live `host_r10` frames back to canonical VM-space `saved_r10` before
@@ -19686,6 +19752,7 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::ResolveMemFault
                 && code != SbpfExitCode::TrapDivZeroRip
                 && code != SbpfExitCode::TrapDivOverflowRip
+                && code != SbpfExitCode::RceDeoptRip
             {
                 return Ok((code, total_steps));
             }
@@ -19693,6 +19760,30 @@ impl SbpfCompiledProgram {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
                 return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptRip {
+                let ret_hot_off = ctx.slow_mem_val as u32;
+                let idx = unit.fault_sites.partition_point(|&(ro, _, _, _)| ro < ret_hot_off);
+                if idx < unit.fault_sites.len() && unit.fault_sites[idx].0 == ret_hot_off {
+                    let (_, fpc, st, ic) = unit.fault_sites[idx];
+                    ctx.cu_remaining += (ic.saturating_sub(st)) as i64;
+                    let mat_depth = if mat && ctx.call_depth > 0 {
+                        Some(ctx.call_depth)
+                    } else {
+                        None
+                    };
+                    let code = self.run_with_text_inner(
+                        ctx,
+                        fpc as usize,
+                        text,
+                        &|h| lookup_syscall(h).then_some(u64::from(h)),
+                        lookup_internal,
+                        trampoline,
+                        true,
+                        mat_depth,
+                    )?;
+                    return Ok((code, total_steps));
+                }
             }
             if code == SbpfExitCode::ExactStepOocRip {
                 let block_hot_off = ctx.slow_mem_val as u32;
@@ -19752,9 +19843,11 @@ impl SbpfCompiledProgram {
             ctx.cb_kind = CB_KIND_SYSCALL as u32;
             ctx.next_pc = start_pc as u64;
             let res = unit.execute_at_start_profiled(ctx, trampoline, true, on_insn);
-            if live_frames_ptr {
-                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true);
-            }
+            let mat = if live_frames_ptr {
+                Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true)
+            } else {
+                false
+            };
             // MEDIUM-1: Unbias `fr.saved_r10` back to VM-space when `use_host_r10` was active!
             let stack_fast_ok = self.cfg.version.manual_stack_frame_bump()
                 || (ctx.stack_bias != 0 && ctx.call_depth == 0);
@@ -19781,6 +19874,7 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::ResolveMemFault
                 && code != SbpfExitCode::TrapDivZeroRip
                 && code != SbpfExitCode::TrapDivOverflowRip
+                && code != SbpfExitCode::RceDeoptRip
             {
                 return Ok((code, total_steps));
             }
@@ -19788,6 +19882,30 @@ impl SbpfCompiledProgram {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
                 return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptRip {
+                let ret_hot_off = ctx.slow_mem_val as u32;
+                let idx = unit.fault_sites.partition_point(|&(ro, _, _, _)| ro < ret_hot_off);
+                if idx < unit.fault_sites.len() && unit.fault_sites[idx].0 == ret_hot_off {
+                    let (_, fpc, st, ic) = unit.fault_sites[idx];
+                    ctx.cu_remaining += (ic.saturating_sub(st)) as i64;
+                    let mat_depth = if mat && ctx.call_depth > 0 {
+                        Some(ctx.call_depth)
+                    } else {
+                        None
+                    };
+                    let code = self.run_with_text_inner(
+                        ctx,
+                        fpc as usize,
+                        text,
+                        &|h| lookup_syscall(h).then_some(u64::from(h)),
+                        lookup_internal,
+                        trampoline,
+                        true,
+                        mat_depth,
+                    )?;
+                    return Ok((code, total_steps));
+                }
             }
             }
         }
@@ -19804,7 +19922,8 @@ impl SbpfCompiledProgram {
         ctx: &mut SbpfJitContext,
         frames_base: u64,
         stack_fast: bool,
-    ) {
+    ) -> bool {
+        let mut materialized_tagged = false;
         let depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
         ctx.call_depth = depth;
         let is_depth_trap =
@@ -19847,6 +19966,7 @@ impl SbpfCompiledProgram {
                     continue;
                 }
                 fr.return_pc &= !ANY_FRAME_TAG_MASK;
+                materialized_tagged = true;
                 if (tag & LEAF_FRAME_TAG) != 0 {
                     fr.saved_r6 = cur_r6;
                     fr.saved_r7 = cur_r7;
@@ -19929,6 +20049,7 @@ impl SbpfCompiledProgram {
                 }
             }
         }
+        materialized_tagged
     }
 
     /// Execute with **compile-time syscall target resolution**: `resolve_syscall(hash)` returns
@@ -19945,6 +20066,29 @@ impl SbpfCompiledProgram {
         resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         trampoline: unsafe extern "C" fn(u64) -> u32,
+    ) -> Result<SbpfExitCode, x64::HardwareTrap> {
+        self.run_with_text_inner(
+            ctx,
+            start_pc,
+            text,
+            resolve_syscall,
+            lookup_internal,
+            trampoline,
+            false,
+            None,
+        )
+    }
+
+    unsafe fn run_with_text_inner(
+        &self,
+        ctx: &mut SbpfJitContext,
+        start_pc: usize,
+        text: &[u8],
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+        trampoline: unsafe extern "C" fn(u64) -> u32,
+        mut force_adhoc_once: bool,
+        mut materialized_min_depth: Option<u32>,
     ) -> Result<SbpfExitCode, x64::HardwareTrap> {
         let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
             vec![JitCallFrame::default(); self.cfg.max_call_depth]
@@ -20034,7 +20178,15 @@ impl SbpfCompiledProgram {
 
             ctx.next_pc = cur_pc as u64;
 
-            let can_use_eager = stack_fast_ok
+            if let Some(d) = materialized_min_depth {
+                if ctx.call_depth < d {
+                    materialized_min_depth = None;
+                }
+            }
+
+            let can_use_eager = !force_adhoc_once
+                && materialized_min_depth.is_none()
+                && stack_fast_ok
                 && !single_step_mode
                 && eager_entry_ok
                 && self.eager_unit.as_ref().is_some_and(|u| {
@@ -20055,13 +20207,20 @@ impl SbpfCompiledProgram {
                 let unit = self.eager_unit.as_ref().unwrap();
                 let res = unit.execute_at_start(ctx, trampoline, true);
                 if live_frames_ptr {
-                    Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok);
+                    if Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok)
+                        && ctx.call_depth > 0
+                    {
+                        materialized_min_depth = Some(
+                            materialized_min_depth
+                                .map_or(ctx.call_depth, |old| old.min(ctx.call_depth)),
+                        );
+                    }
                 }
                 res?;
                 active_src = ActiveSource::Eager;
             } else {
                 let ran_in_lazy_arena =
-                    if stack_fast_ok && !single_step_mode && self.eager_unit.is_none() {
+                    if !force_adhoc_once && stack_fast_ok && !single_step_mode && self.eager_unit.is_none() {
                         let dispatch: Option<(u64, u64, u64, u64, usize)> = {
                             let mut guard = self
                                 .lazy_arena
@@ -20194,6 +20353,7 @@ impl SbpfCompiledProgram {
                 if ran_in_lazy_arena {
                     active_src = ActiveSource::LazyArena;
                 } else {
+                    force_adhoc_once = false;
                     let adhoc_stack_fast = stack_fast_ok && !single_step_mode;
                     let key = (cur_pc, single_step_mode, adhoc_stack_fast);
                     let unit = {
@@ -20382,6 +20542,15 @@ impl SbpfCompiledProgram {
                     convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
                     continue;
                 }
+                SbpfExitCode::RceDeoptRip => {
+                    let ret_hot_off = ctx.slow_mem_val as u32;
+                    let (fault_pc, step_idx, ic) = resolve_fault_in_active(ret_hot_off);
+                    let refund = ic.saturating_sub(step_idx);
+                    ctx.cu_remaining += refund as i64;
+                    cur_pc = fault_pc;
+                    force_adhoc_once = true;
+                    continue;
+                }
                 SbpfExitCode::TrapDivZeroRip | SbpfExitCode::TrapDivOverflowRip => {
                     let ret_hot_off = ctx.slow_mem_val as u32;
                     let (fault_pc, step_idx, ic) = resolve_fault_in_active(ret_hot_off);
@@ -20537,6 +20706,7 @@ impl SbpfCompiledProgram {
                 ("rce_w_63", LBL_RCE_W_63),
                 ("rce_w_71", LBL_RCE_W_71),
                 ("rce_w_87", LBL_RCE_W_87),
+                ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
             ] {
                 let _ = writeln!(out, "helper={name},{}", h[lbl as usize]);
             }
@@ -20631,6 +20801,7 @@ impl SbpfCompiledProgram {
             ("rce_w_63", LBL_RCE_W_63),
             ("rce_w_71", LBL_RCE_W_71),
             ("rce_w_87", LBL_RCE_W_87),
+            ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
         ] {
             let _ = writeln!(out, "helper={name},{}", rel_h(lbl));
         }

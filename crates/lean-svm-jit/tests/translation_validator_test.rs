@@ -945,8 +945,9 @@ fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
         "expected 3 PureLeafSuperblocks verified on jup6[3], got: {stdout0}"
     );
 
-    // Find the first `PureLeafSuperblock` block (`49 8B 97 30 0D 00 00` = `mov rdx, [r15+3376]`)
-    // and corrupt its merged `sub qword [r15], sb_k` immediate (`49 83 2F sb_k`) by +1!
+    // Find the first `PureLeafSuperblock` / zero-push wrapper block (`mov rdx, [r15+3376]` 7-insn
+    // header with `sub [r15], sb_k` at +23, OR 5-insn `lea rcx, [r15+lim]; cmp [r15+3376], rcx`
+    // header with `sub [r15], sb_k` at +20) and corrupt `sb_k` by +1!
     let blocks = parse_artifact_blocks(&art);
     let mut x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let mut patched = false;
@@ -960,6 +961,21 @@ fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
             && x64[bo + 25] == 0x2F
         {
             x64[bo + 26] = x64[bo + 26].wrapping_add(1); // wrong sb_k!
+            patched = true;
+            break;
+        }
+        if bo + 24 < x64.len()
+            && x64[bo] == 0x49
+            && x64[bo + 1] == 0x8D
+            && x64[bo + 2] == 0x8F
+            && x64[bo + 7] == 0x49
+            && x64[bo + 8] == 0x39
+            && x64[bo + 9] == 0x8F
+            && x64[bo + 20] == 0x49
+            && x64[bo + 21] == 0x83
+            && x64[bo + 22] == 0x2F
+        {
+            x64[bo + 23] = x64[bo + 23].wrapping_add(1); // wrong sb_k!
             patched = true;
             break;
         }

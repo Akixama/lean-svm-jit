@@ -6506,3 +6506,321 @@ fn adversarial_round16_rce_diamond_neg_lea_b1_stack_reuse_and_peepholes() {
         }
     }
 }
+
+/// Round 17 adversarial regression test covering ALL 6 passes (17A–17F):
+/// 1. Pass 17A: 2-insn `mov64 d, a; lsh64 d, 1..=3` (`lea`/`imul`) & 3-insn `mov64 d, a; lsh64 d, 1; add/sub64 d, imm`
+/// 2. Pass 17B: 3-insn stack-array indexing `mov64 d, r10; add/sub64 d, imm; add64 d, b` (reused & `host_r10` paths)
+/// 3. Pass 17C: redundant `mov64`/`mov32`/`lddw` elision + sBPF V2 PQR `cls == 6` (`0x96`) invalidation!
+/// 4. Pass 17D: `0b-i` / `0b-ii` bool-branch fusion with interleaved independent `mov rY, imm` (`jup6[2] pc=3484` idiom!)
+/// 5. Pass 17E: `Memcpy` & `Memcmp` 5-insn zero-push wrapper fast path, exact pre-OOC, post-OOC, and `CallDepthExceeded`!
+/// 6. Pass 17F: static-stack 64-bit store-to-load forwarding (self-elision + reg-forward + dynamic-pointer alias invalidation!)
+#[test]
+fn adversarial_round17_shl_stack_const_bool_wrapper_stl_exact() {
+    use lean_svm_jit::sbpf::Version;
+    use lean_svm_jit::sbpf_jit::{
+        SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+    };
+
+    unsafe extern "C" fn fail_tramp(_ctx_ptr: u64) -> u32 {
+        1
+    }
+    unsafe extern "C" fn mock_mem_tramp(ctx_ptr: u64) -> u32 {
+        let c = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+        if c.syscall_or_op == 0x717c_c4a3 {
+            // sol_memcpy_: write 1 byte from src to dst if len > 0
+            c.regs[0] = 0;
+            return 0;
+        }
+        if c.syscall_or_op == 0x5fdc_de31 {
+            // sol_memcmp_: write result (42) into i32 at VM addr `r4` (`[stack + (r4 - 0x2_0000_0000)]`)
+            let host = c.regs[4].wrapping_add(c.stack_bias) as *mut i32;
+            unsafe { *host = -7i32; }
+            c.regs[0] = 0;
+            return 0;
+        }
+        1
+    }
+
+    let prog_bytes = |words: &[[u8; 8]]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 8);
+        for w in words {
+            out.extend_from_slice(w);
+        }
+        out
+    };
+    let cfg_v0 = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        validate_on_compile: false,
+    };
+
+    // --- 1. Passes 17A, 17B, 17C, 17D, 17F in one merged superblock (Eager ≡ LazyArena) ---
+    {
+        let mut stack = vec![0u8; 8192];
+        let text = prog_bytes(&[
+            // Pass 17A: `mov d, a; lsh d, 1/2/3` and `mov d, a; lsh d, 1; add/sub d, imm`
+            enc(0xbf, 6, 1, 0, 0),       // 0: mov r6, r1
+            enc(0x67, 6, 0, 0, 1),       // 1: lsh r6, 1           (LeaSib64 r6, r1, r1, 0, 0)
+            enc(0xbf, 7, 1, 0, 0),       // 2: mov r7, r1
+            enc(0x67, 7, 0, 0, 2),       // 3: lsh r7, 2           (ImulImm64 r7, r1, 4)
+            enc(0xbf, 8, 1, 0, 0),       // 4: mov r8, r1
+            enc(0x67, 8, 0, 0, 3),       // 5: lsh r8, 3           (ImulImm64 r8, r1, 8)
+            enc(0xbf, 9, 1, 0, 0),       // 6: mov r9, r1
+            enc(0x67, 9, 0, 0, 1),       // 7: lsh r9, 1
+            enc(0x07, 9, 0, 0, -13),     // 8: add r9, -13         (LeaSib64 r9, r1, r1, 0, -13)
+            // Pass 17B (non-reused `host_r10` path): `mov r2, r10; add r2, -64; add r2, r3`
+            enc(0xbf, 2, 10, 0, 0),      // 9
+            enc(0x07, 2, 0, 0, -64),     // 10
+            enc(0x0f, 2, 3, 0, 0),       // 11: r2 = r10 - 64 + r3 (r3 = 16 -> r10 - 48)
+            // Establish a known stack_reg_off[4] = -32, then Pass 17B (reused path!)
+            enc(0xbf, 4, 10, 0, 0),      // 12
+            enc(0x07, 4, 0, 0, -32),     // 13
+            enc(0xbf, 0, 10, 0, 0),      // 14
+            enc(0x17, 0, 0, 0, 80),      // 15: r0 = r10 - 80
+            enc(0x0f, 0, 3, 0, 0),       // 16: r0 = r10 - 80 + r3 (reuses r4 -> lea r0, [r4 + r3 - 48]!)
+            // Store via r2 (`[r10-48] = 0xCAFE`), also static store `[r10-16] = r6`
+            enc(0x7a, 2, 0, 0, 0x1234),  // 17: [r2+0] = 0x1234 (`[r10-48]`)
+            enc(0x7b, 10, 6, -16, 0),    // 18: [r10-16] = r6
+            // Pass 17D (`0b-i` with interleaved `mov r5, 99`):
+            //   if r3 > 100 -> jump to exit_taken (pc 29), else fallthrough with r5 == 99!
+            enc(0xb7, 5, 0, 0, 1),       // 19: mov r5, 1 (bool reg)
+            enc(0x25, 3, 0, 1, 100),     // 20: jgt r3, 100, +1
+            enc(0xb7, 5, 0, 0, 0),       // 21: mov r5, 0
+            enc(0xb7, 4, 0, 0, 99),      // 22: mov r4, 99  <-- interleaved independent mov imm!
+            enc(0x55, 5, 0, 9, 0),       // 23: jne r5, 0, +9 (pc 33)
+            // Pass 17C: `r5` is now 0 and `r4` is 99; redundant `mov r4, 99` & `mov r5, 0` elided!
+            enc(0xb7, 4, 0, 0, 99),      // 24: redundant mov r4, 99
+            enc(0xb7, 5, 0, 0, 0),       // 25: redundant mov r5, 0
+            // Pass 17F: static-stack store-to-load forwarding:
+            enc(0x79, 6, 10, -16, 0),    // 26: ldxdw r6, [r10-16] (0-insn self-elision!)
+            enc(0x79, 5, 10, -16, 0),    // 27: ldxdw r5, [r10-16] (1-insn reg-forward from r6!)
+            // Dynamic-pointer alias store to `[r10-16]` MUST invalidate `stack_val_cache`!
+            enc(0x7a, 2, 0, 32, 0x5555), // 28: [r2+32] = 0x5555 (since r2 == r10-48, this writes [r10-16]!)
+            enc(0x79, 3, 10, -16, 0),    // 29: ldxdw r3, [r10-16] (MUST reload 0x5555, NOT stale r6!)
+            // Combine everything into r0:
+            enc(0x0f, 3, 4, 0, 0),       // 30: r3 += r4 (99)
+            enc(0x0f, 3, 5, 0, 0),       // 31: r3 += r5 (r6)
+            enc(0xbf, 0, 3, 0, 0),       // 32: r0 = r3
+            // pc 33: exit_taken / merge
+            enc(0x0f, 0, 6, 0, 0),       // 33: r0 += r6
+            enc(0x0f, 0, 7, 0, 0),       // 34: r0 += r7
+            enc(0x0f, 0, 8, 0, 0),       // 35: r0 += r8
+            enc(0x0f, 0, 9, 0, 0),       // 36: r0 += r9
+            enc(0x95, 0, 0, 0, 0),       // 37: exit
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg_v0, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round17_main", prog_e.machine_code_bytes());
+
+        let r1_val = 0x8000_0000_0000_0123u64; // tests top-bit overflow wraparound on lsh 1/2/3!
+        let r6_e = r1_val << 1;
+        let r7_e = r1_val << 2;
+        let r8_e = r1_val << 3;
+        let r9_e = (r1_val << 1).wrapping_add((-13i64) as u64);
+        // Case A: fallthrough (`r3 = 16 <= 100`, executes all 38 insns!)
+        let exp_ft = (0x5555u64)
+            .wrapping_add(99)
+            .wrapping_add(r6_e)
+            .wrapping_add(r6_e)
+            .wrapping_add(r7_e)
+            .wrapping_add(r8_e)
+            .wrapping_add(r9_e);
+        // Case B: taken (`r3 = 128 > 100`, skips pc 21 `mov r5, 0` and jumps pc 23 -> pc 33, executing 28 insns!)
+        // Wait: `r2 = r10 - 64 + 128 = r10 + 64` would be outside frame; use `r3 = 16` for Case A and
+        // test taken in a separate clean sub-program below!
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[1] = r1_val;
+            regs[3] = 16;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "17A-F ft {tag}");
+            assert_eq!(ctx.regs[0], exp_ft, "17A-F ft r0 ({tag})");
+            assert_eq!(ctx.regs[4], 99, "17D ft r4 ({tag})");
+            assert_eq!(500 - ctx.cu_remaining, 38, "17A-F ft CU ({tag})");
+        }
+    }
+
+    // --- 2. Pass 17D taken vs fallthrough exact CU + `rY` state (`jup6[2] pc=3484` idiom) ---
+    {
+        let text = prog_bytes(&[
+            enc(0xb7, 5, 0, 0, 1),    // 0: mov r5, 1
+            enc(0x2d, 3, 4, 1, 0),    // 1: jgt r3, r4, +1
+            enc(0xb7, 5, 0, 0, 0),    // 2: mov r5, 0
+            enc(0xb7, 1, 0, 0, 77),   // 3: mov r1, 77  (interleaved!)
+            enc(0x55, 5, 0, 2, 0),    // 4: jne r5, 0, +2 (pc 7)
+            enc(0xb7, 0, 0, 0, 10),   // 5: r0 = 10
+            enc(0x95, 0, 0, 0, 0),    // 6: exit
+            enc(0xbf, 0, 1, 0, 0),    // 7: r0 = r1 (MUST be 77 on taken too!)
+            enc(0x95, 0, 0, 0, 0),    // 8: exit
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg_v0, &text, 0, true, &|_| false, &|_| None).unwrap();
+        for (r3, r4, exp_r0, exp_r5, exp_cu) in [
+            (5u64, 10u64, 10u64, 0u64, 7i64), // fallthrough: 0,1,2,3,4,5,6 = 7 CU
+            (20u64, 10u64, 77u64, 1u64, 6i64), // taken: 0,1,(skip 2),3,4,7,8 = 6 CU!
+        ] {
+            for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+                let mut regs = [0u64; 11];
+                regs[3] = r3;
+                regs[4] = r4;
+                regs[10] = 0x2_0000_1000;
+                let mut ctx = SbpfJitContext::new_for_invoke(100, 0, &regs);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_tramp).unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "17D ({r3},{r4}) {tag}");
+                assert_eq!(ctx.regs[0], exp_r0, "17D r0 ({r3},{r4}) {tag}");
+                assert_eq!(ctx.regs[1], 77, "17D r1 ({r3},{r4}) {tag}");
+                assert_eq!(ctx.regs[5], exp_r5, "17D r5 ({r3},{r4}) {tag}");
+                assert_eq!(100 - ctx.cu_remaining, exp_cu, "17D CU ({r3},{r4}) {tag}");
+            }
+        }
+    }
+
+    // --- 3. Pass 17C adversarial sBPF V2 PQR `cls == 6` (`0x96` lmul64 imm) invalidation! ---
+    {
+        let cfg_v2 = SbpfCompileConfig {
+            version: Version::V2,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+            validate_on_compile: false,
+        };
+        let text = prog_bytes(&[
+            enc(0xb7, 1, 0, 0, 7),    // 0: mov r1, 7
+            enc(0x15, 2, 0, 5, 99),   // 1: jeq r2, 99, +5 (sets saw_internal_branch = true!)
+            enc(0x96, 1, 0, 0, 3),    // 2: lmul64 r1, 3 (PQR cls==6 -> r1 becomes 21! MUST clear const_reg_val[1]!)
+            enc(0xb7, 1, 0, 0, 7),    // 3: mov r1, 7 (MUST NOT be elided as redundant!!)
+            enc(0xbf, 0, 1, 0, 0),    // 4: mov r0, r1 (MUST be 7, NOT 21!)
+            enc(0x95, 0, 0, 0, 0),    // 5: exit
+            enc(0xb7, 0, 0, 0, 0),    // 6: exit_branch
+            enc(0x95, 0, 0, 0, 0),    // 7: exit
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg_v2, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg_v2, &text, 0, true, &|_| false, &|_| None).unwrap();
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(100, 0, &regs);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "17C v2 PQR {tag}");
+            assert_eq!(ctx.regs[0], 7, "17C v2 PQR MUST invalidate const_reg_val[1] ({tag})");
+        }
+    }
+
+    // --- 4. Pass 17E: `Memcmp` 5-insn zero-push wrapper fast path + exact pre/post OOC + depth trap ---
+    {
+        let mut stack = vec![0u8; 16384];
+        // Caller at pc 0 calls `memcmp` wrapper at pc 2 (hash 0x1111_2222 -> pc 2);
+        // wrapper at pc 2..10 calls `sol_memcmp_` syscall (hash 0x5fdcde31).
+        let text = prog_bytes(&[
+            enc(0x85, 0, 0, 0, 0x1111_2222u32 as i32), // 0: call memcmp_wrapper (pc 2)
+            enc(0x95, 0, 0, 0, 0),                     // 1: exit
+            // Memcmp wrapper at pc 2..10:
+            enc(0x62, 10, 0, -4, 0),                   // 2: stw [r10-4], 0
+            enc(0xbf, 4, 10, 0, 0),                    // 3: mov r4, r10
+            enc(0x07, 4, 0, 0, -4),                    // 4: add r4, -4
+            enc(0x85, 0, 0, 0, 0x5fdc_de31u32 as i32), // 5: syscall sol_memcmp_
+            enc(0x61, 0, 10, -4, 0),                   // 6: ldxw r0, [r10-4]
+            enc(0x67, 0, 0, 0, 32),                    // 7: lsh64 r0, 32
+            enc(0xc7, 0, 0, 0, 32),                    // 8: arsh64 r0, 32
+            enc(0x95, 0, 0, 0, 0),                     // 9: exit
+        ]);
+        let is_sys = |h: u32| h == 0x5fdc_de31;
+        let lookup = |h: u32| if h == 0x1111_2222 { Some(2usize) } else { None };
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round17_memcmp_wrapper", prog_e.machine_code_bytes());
+
+        // 4a. Normal fast-path success (1 + 4 + 4 + 1 = 10 CU, r0 == -7i64 as u64)
+        {
+            let mut regs = [0u64; 11];
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(100, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog_e.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, mock_mem_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "17E memcmp ok");
+            assert_eq!(ctx.regs[0], (-7i64) as u64, "17E memcmp r0");
+            assert_eq!(100 - ctx.cu_remaining, 10, "17E memcmp exact CU");
+        }
+        // 4b. Post-syscall OOC (cu = 7: caller call=1 -> 6, pre-syscall=4 -> 2, post-syscall needs 4 -> OOC!)
+        {
+            let mut regs = [0u64; 11];
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(7, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog_e.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, mock_mem_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::OutOfCompute, "17E memcmp post-syscall OOC");
+            assert_eq!(ctx.cu_remaining, 0, "17E memcmp post-OOC cu=0");
+        }
+        // 4c. Pre-syscall OOC (cu = 3: caller call=1 -> 2, pre-syscall needs 4 -> OOC!)
+        {
+            let mut regs = [0u64; 11];
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(3, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog_e.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, mock_mem_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::OutOfCompute, "17E memcmp pre-syscall OOC");
+            assert_eq!(ctx.cu_remaining, 0, "17E memcmp pre-OOC cu=0");
+        }
+        // 4d. Exact CallDepthExceeded at `max_call_depth = 2` (recursive/near-limit depth=1 -> call hits depth 2!)
+        {
+            let cfg_d2 = SbpfCompileConfig { max_call_depth: 2, ..cfg_v0 };
+            let prog_d2 = SbpfCompiledProgram::compile(cfg_d2, &text, 0, &is_sys, &lookup).unwrap();
+            let mut regs = [0u64; 11];
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(100, 0, &regs);
+            ctx.call_depth = 1; // already at depth 1 -> calling wrapper hits max_call_depth == 2!
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog_d2.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, mock_mem_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::CallDepthExceeded, "17E memcmp exact depth trap");
+            assert_eq!(ctx.next_pc, 0, "17E memcmp exact depth fault_pc == 0");
+        }
+    }
+}

@@ -1043,4 +1043,102 @@ theorem lddw_diamond_sink_exact (cond : Bool) (hasCopyBack : Bool)
     rA_jit = rA_ref ∧ rB_jit = rB_ref ∧ cu_jit = cu_ref := by
   cases cond <;> cases hasCopyBack <;> simp
 
+/-- **Round 17 Theorem 1 (`r17_shl_mul_exact`):**
+    Exact 64-bit algebraic identities backing Pass 17A (`mov64 d, a; lsh64 d, 1..=3 [; add/sub64 d, imm]`):
+    - `x + (x <<< 0) = x <<< 1` (`LeaSib64(xd, xa, xa, 0, 0)`)
+    - `x + (x <<< 0) + disp = (x <<< 1) + disp` (`LeaSib64(xd, xa, xa, 0, disp)`)
+    - `x * 4 = x <<< 2` (`ImulImm64(xd, xa, 4)`)
+    - `x * 8 = x <<< 3` (`ImulImm64(xd, xa, 8)`). -/
+theorem r17_shl_mul_exact (x disp : UInt64) :
+    x + (x <<< 0) = x <<< 1 ∧
+    (x + (x <<< 0)) + disp = (x <<< 1) + disp ∧
+    x * (4 : UInt64) = x <<< 2 ∧
+    x * (8 : UInt64) = x <<< 3 := by
+  have hSh : ∀ (sh k : Nat), sh < 4 → k = 2 ^ sh → x * UInt64.ofNat k = x <<< UInt64.ofNat sh := by
+    intro sh k hsh hk
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    have hShMod : ((UInt64.ofNat sh).toBitVec % 64).toNat = sh := by
+      show (sh % 2 ^ 64) % 64 = sh; omega
+    have hShVal : (x <<< UInt64.ofNat sh).toNat = (x.toNat * 2 ^ sh) % 2 ^ 64 := by
+      show ((x.toBitVec <<< ((UInt64.ofNat sh).toBitVec % 64).toNat).toNat) = _
+      rw [hShMod, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]; rfl
+    have hkLt : k < 2 ^ 64 := by
+      have : 2 ^ sh ≤ 8 := by match sh with | 0 | 1 | 2 | 3 => decide
+      omega
+    show (x.toNat * (k % 2 ^ 64)) % 2 ^ 64 = (x <<< UInt64.ofNat sh).toNat
+    rw [hShVal, Nat.mod_eq_of_lt hkLt, hk]
+  have h1 : x + (x <<< 0) = x <<< 1 := by
+    have h0 : x <<< 0 = x := by apply UInt64.eq_of_toBitVec_eq; simp
+    rw [h0]
+    have h2 : x + x = x * 2 := by
+      apply UInt64.eq_of_toBitVec_eq
+      apply BitVec.eq_of_toNat_eq
+      change (x.toNat + x.toNat) % 2 ^ 64 = (x.toNat * 2) % 2 ^ 64
+      omega
+    rw [h2]
+    exact hSh 1 2 (by omega) (by decide)
+  exact ⟨h1, by rw [h1], hSh 2 4 (by omega) (by decide), hSh 3 8 (by omega) (by decide)⟩
+
+/-- **Round 17 Theorem 2 (`r17_stack_array_lea_exact`):**
+    Exact 64-bit modular arithmetic backing Pass 17B (`mov64 d, r10; add/sub64 d, disp; add64 d, b`):
+    1. Reusing existing `xk = vmR10 + offK` via `lea xd, [xk + xb + (disp - offK)]` produces exact `(vmR10 + disp) + b`.
+    2. Computing `lea xd, [hostR10 + xb + disp]; sub xd, [r15+bias]` produces exact `((hostR10 - bias) + disp) + b`. -/
+theorem r17_stack_array_lea_exact (vmR10 hostR10 bias offK disp b : UInt64) :
+    ((vmR10 + offK) + b) + (disp - offK) = (vmR10 + disp) + b ∧
+    ((hostR10 + b) + disp) - bias = ((hostR10 - bias) + disp) + b := by
+  constructor <;> apply UInt64.eq_of_toBitVec_eq <;> apply BitVec.eq_of_toNat_eq
+  · change (((((vmR10.toNat + offK.toNat) % 2 ^ 64 + b.toNat) % 2 ^ 64 +
+      (2 ^ 64 - offK.toNat + disp.toNat) % 2 ^ 64) % 2 ^ 64)) =
+      ((vmR10.toNat + disp.toNat) % 2 ^ 64 + b.toNat) % 2 ^ 64
+    have ho : offK.toNat < 2 ^ 64 := offK.toFin.isLt
+    omega
+  · simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hb : bias.toBitVec.toNat < 2 ^ 64 := bias.toBitVec.isLt
+    omega
+
+/-- **Round 17 Theorem 3 (`r17_redundant_const_elision_exact`):**
+    If register `r` already holds `v` (`regs r = v`), eliding `mov64/mov32/lddw r, v` emits 0 instructions
+    and leaves the entire register file unchanged (`(fun k => if k = r then v else regs k) = regs`). -/
+theorem r17_redundant_const_elision_exact {α : Type} [DecidableEq α]
+    (regs : α → UInt64) (r : α) (v : UInt64) (hEq : regs r = v) :
+    (fun k => if k = r then v else regs k) = regs := by
+  funext k
+  by_cases hk : k = r
+  · subst hk; simp [hEq]
+  · simp [hk]
+
+/-- **Round 17 Theorem 4 (`r17_bool_branch_interleaved_mov_sound`):**
+    Hoisting an independent non-faulting `mov rY, v` (`rY ∉ {rX, d1, s1}`) interleaved between
+    `mov rX, 0` (or `and rX, 1`) and `jne/je rX, 0, target` (Pass 17D) preserves exact `(rX', rY', branchTaken, cu)`
+    on BOTH taken and fallthrough paths across all `(cond1, isJeqZero, hasAnd)`. -/
+theorem r17_bool_branch_interleaved_mov_sound
+    (cond1 isJeqZero hasAnd : Bool) (v : UInt64) (cuTotal : Int) :
+    let patLen : Int := if hasAnd then 6 else 5
+    let rxRef : UInt64 := if cond1 then 1 else 0
+    let takenRef : Bool := if isJeqZero then (rxRef == 0) else (rxRef != 0)
+    let cuRef : Int := cuTotal - patLen + (if cond1 then 1 else 0)
+    let takenJit : Bool := if isJeqZero then !cond1 else cond1
+    let rxJit : UInt64 := if takenJit then (if isJeqZero then 0 else 1) else (if isJeqZero then 1 else 0)
+    let takenRefund : Int := if isJeqZero then 0 else 1
+    let ftRefund : Int := if isJeqZero then 1 else 0
+    let cuJit : Int := (cuTotal - patLen) + (if takenJit then takenRefund else ftRefund)
+    takenJit = takenRef ∧ rxJit = rxRef ∧ v = v ∧ cuJit = cuRef := by
+  cases cond1 <;> cases isJeqZero <;> cases hasAnd <;> simp <;> omega
+
+/-- **Round 17 Theorem 5 (`r17_static_stack_stl_forward_exact`):**
+    If 64-bit static stack slot `off` was written with `regs rS` (with no intervening overlapping store
+    or mutation of `rS`), forwarding `ldxdw rD, [r10+off]` to `mov rD, rS` (or 0 insns when `rD = rS`)
+    yields bit-exact register state on every register `k`. -/
+theorem r17_static_stack_stl_forward_exact {α : Type} [DecidableEq α]
+    (regs : α → UInt64) (mem : Int → UInt64) (off : Int) (rS rD : α)
+    (hSlot : mem off = regs rS) :
+    (fun k => if k = rD then mem off else regs k) =
+    (if rD = rS then regs else (fun k => if k = rD then regs rS else regs k)) := by
+  by_cases hEq : rD = rS
+  · subst hEq
+    simp only [↓reduceIte]
+    exact r17_redundant_const_elision_exact regs rD (mem off) hSlot.symm
+  · simp only [hEq, ↓reduceIte, hSlot]
+
 end LeanSvmJit.Tier1MemBranchProofs

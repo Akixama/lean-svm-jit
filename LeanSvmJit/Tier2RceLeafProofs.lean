@@ -424,11 +424,11 @@ structure PureLeafHeader where
   bodyStartIdx : Nat
   deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- Decidable matcher for the 7-instruction `PureLeafSuperblock` entry sequence. -/
+/-- Decidable matcher for the 7-instruction `PureLeafSuperblock` entry sequence AND the
+    5-instruction zero-push wrapper entry sequence (`PureLeafFast` / `Memcpy` / `Memcmp`, Pass 17E). -/
 def matchPureLeafSuperblockHeader (maxCallDepth : Nat)
     (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
-  if insns.size < 7 then none
-  else
+  if insns.size ≥ 7 then
     match insns[0]!.2.1, insns[1]!.2.1, insns[2]!.2.1, insns[3]!,
           insns[4]!.2.1, insns[5]!, insns[6]!.2.1 with
     | .load64 .rdx .r15 3376,
@@ -449,7 +449,45 @@ def matchPureLeafSuperblockHeader (maxCallDepth : Nat)
           bodyStartIdx := 7
         }
       else none
-    | _, _, _, _, _, _, _ => none
+    | _, _, _, _, _, _, _ =>
+      match insns[0]!.2.1, insns[1]!.2.1, insns[2]!, insns[3]!.2.1, insns[4]! with
+      | .leaDisp64 .rcx .r15 lim,
+        .cmpMemRR64 .r15 3376 .rcx,
+        (dOff, .jccRel32 .ae dRel, dLen),
+        .subMemImm64 .r15 0 sbK,
+        (oOff, .jccRel32 .s oRel, oLen) =>
+        let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
+        let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
+        if lim == pureLeafLimitOff maxCallDepth && sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
+          some {
+            sbK := sbK,
+            limitOff := lim,
+            depthColdOff := dTgt.toNat,
+            oocColdOff := oTgt.toNat,
+            bodyStartIdx := 5
+          }
+        else none
+      | _, _, _, _, _ => none
+  else if insns.size ≥ 5 then
+    match insns[0]!.2.1, insns[1]!.2.1, insns[2]!, insns[3]!.2.1, insns[4]! with
+    | .leaDisp64 .rcx .r15 lim,
+      .cmpMemRR64 .r15 3376 .rcx,
+      (dOff, .jccRel32 .ae dRel, dLen),
+      .subMemImm64 .r15 0 sbK,
+      (oOff, .jccRel32 .s oRel, oLen) =>
+      let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
+      let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
+      if lim == pureLeafLimitOff maxCallDepth && sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
+        some {
+          sbK := sbK,
+          limitOff := lim,
+          depthColdOff := dTgt.toNat,
+          oocColdOff := oTgt.toNat,
+          bodyStartIdx := 5
+        }
+      else none
+    | _, _, _, _, _ => none
+  else none
 
 /-- Decidable validator for `PureLeafSuperblock` entry + cold OOC CU restore + expected `sbK`. -/
 def validatePureLeafSuperblock (maxCallDepth expectedSbK : Nat)

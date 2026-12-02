@@ -7,7 +7,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
     execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
+    INCINERATOR_ID, PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
+    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
     SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
@@ -24,12 +25,47 @@ pub const MAX_COMPUTE_BUDGET: u64 = 1_400_000;
 pub const DEFAULT_HEAP_SIZE: usize = 32 * 1024;
 pub const DEFAULT_FEE_PER_SIG: u64 = 5_000;
 
+/// Agave builtin `ProgramError` codes encoded in the upper 32 bits of `r0`
+/// (`code << 32`, with the lower 32 bits zero). Exact 1:1 parity with
+/// `solana_program_error::ProgramError` / `solana_instruction_error::InstructionError::from(u64)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BuiltinError {
+    InvalidArgument = 2,
+    InvalidInstructionData = 3,
+    InvalidAccountData = 4,
+    AccountDataTooSmall = 5,
+    InsufficientFunds = 6,
+    IncorrectProgramId = 7,
+    MissingRequiredSignature = 8,
+    AccountAlreadyInitialized = 9,
+    UninitializedAccount = 10,
+    NotEnoughAccountKeys = 11,
+    AccountBorrowFailed = 12,
+    MaxSeedLengthExceeded = 13,
+    InvalidSeeds = 14,
+    BorshIoError = 15,
+    AccountNotRentExempt = 16,
+    UnsupportedSysvar = 17,
+    IllegalOwner = 18,
+    MaxAccountsDataAllocationsExceeded = 19,
+    InvalidRealloc = 20,
+    MaxInstructionTraceLengthExceeded = 21,
+    BuiltinProgramsMustConsumeComputeUnits = 22,
+    InvalidAccountOwner = 23,
+    ArithmeticOverflow = 24,
+    Immutable = 25,
+    IncorrectAuthority = 26,
+}
+
 /// Instruction execution error (maps cleanly to Solana `TransactionError` / `InstructionError`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecError {
     ProgramNotFound,
     InvalidProgram(VerifyError),
     Custom(u64),
+    Builtin(BuiltinError),
+    InvalidError,
     OutOfCompute,
     DivByZeroOrOverflow,
     AccessViolation,
@@ -39,8 +75,172 @@ pub enum ExecError {
     SyscallAbort,
     RuntimeViolation(&'static str),
     InsufficientFundsForFee,
+    InsufficientFundsForRent { account_index: u8 },
     BlockhashNotFound,
     HardwareTrap(crate::x64::HardwareTrap),
+}
+
+impl ExecError {
+    /// Decode a non-zero sBPF program return value `r0` using exact Agave
+    /// `InstructionError::from(u64)` semantics:
+    /// - `r0 >> 32 == 0` -> `ExecError::Custom(r0 as u32 as u64)`
+    /// - `r0 == 1 << 32` (`CUSTOM_ZERO`) -> `ExecError::Custom(0)`
+    /// - `r0 == k << 32` for `k in 2..=26` (low 32 bits must be 0) -> `ExecError::Builtin(..)`
+    /// - any other non-zero upper 32 bits (including stray low bits) -> `ExecError::InvalidError`
+    pub fn from_program_return(r0: u64) -> Self {
+        let hi = (r0 >> 32) as u32;
+        let lo = r0 as u32;
+        if hi == 0 {
+            return Self::Custom(lo as u64);
+        }
+        if lo != 0 {
+            return Self::InvalidError;
+        }
+        match hi {
+            1 => Self::Custom(0),
+            2 => Self::Builtin(BuiltinError::InvalidArgument),
+            3 => Self::Builtin(BuiltinError::InvalidInstructionData),
+            4 => Self::Builtin(BuiltinError::InvalidAccountData),
+            5 => Self::Builtin(BuiltinError::AccountDataTooSmall),
+            6 => Self::Builtin(BuiltinError::InsufficientFunds),
+            7 => Self::Builtin(BuiltinError::IncorrectProgramId),
+            8 => Self::Builtin(BuiltinError::MissingRequiredSignature),
+            9 => Self::Builtin(BuiltinError::AccountAlreadyInitialized),
+            10 => Self::Builtin(BuiltinError::UninitializedAccount),
+            11 => Self::Builtin(BuiltinError::NotEnoughAccountKeys),
+            12 => Self::Builtin(BuiltinError::AccountBorrowFailed),
+            13 => Self::Builtin(BuiltinError::MaxSeedLengthExceeded),
+            14 => Self::Builtin(BuiltinError::InvalidSeeds),
+            15 => Self::Builtin(BuiltinError::BorshIoError),
+            16 => Self::Builtin(BuiltinError::AccountNotRentExempt),
+            17 => Self::Builtin(BuiltinError::UnsupportedSysvar),
+            18 => Self::Builtin(BuiltinError::IllegalOwner),
+            19 => Self::Builtin(BuiltinError::MaxAccountsDataAllocationsExceeded),
+            20 => Self::Builtin(BuiltinError::InvalidRealloc),
+            21 => Self::Builtin(BuiltinError::MaxInstructionTraceLengthExceeded),
+            22 => Self::Builtin(BuiltinError::BuiltinProgramsMustConsumeComputeUnits),
+            23 => Self::Builtin(BuiltinError::InvalidAccountOwner),
+            24 => Self::Builtin(BuiltinError::ArithmeticOverflow),
+            25 => Self::Builtin(BuiltinError::Immutable),
+            26 => Self::Builtin(BuiltinError::IncorrectAuthority),
+            _ => Self::InvalidError,
+        }
+    }
+}
+
+/// Solana account rent state for Agave-parity transaction rent-transition enforcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RentState {
+    /// `account.lamports == 0`
+    Uninitialized,
+    /// `0 < account.lamports < rent.minimum_balance(data_size)`
+    RentPaying { lamports: u64, data_size: usize },
+    /// `account.lamports >= rent.minimum_balance(data_size)`
+    RentExempt,
+}
+
+impl RentState {
+    pub fn from_account(rent: &RentData, lamports: u64, data_size: usize) -> Self {
+        if lamports == 0 {
+            Self::Uninitialized
+        } else if rent.is_exempt(lamports, data_size) {
+            Self::RentExempt
+        } else {
+            Self::RentPaying {
+                lamports,
+                data_size,
+            }
+        }
+    }
+
+    pub fn transition_allowed(pre: &Self, post: &Self) -> bool {
+        match post {
+            Self::Uninitialized | Self::RentExempt => true,
+            Self::RentPaying {
+                lamports: post_lamports,
+                data_size: post_data_size,
+            } => match pre {
+                Self::Uninitialized | Self::RentExempt => false,
+                Self::RentPaying {
+                    lamports: pre_lamports,
+                    data_size: pre_data_size,
+                } => post_data_size == pre_data_size && post_lamports <= pre_lamports,
+            },
+        }
+    }
+}
+
+/// Pre-execution rent snapshot for a writable transaction account, implementing
+/// Agave rent-state enforcement including SIMD-0392 (`relax_post_exec_min_balance_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RentStateInfo {
+    rent_state: RentState,
+    balance: u64,
+    data_size: usize,
+    owner: [u8; 32],
+    relax_post_exec_min_balance_check: bool,
+}
+
+impl RentStateInfo {
+    pub fn new_pre_exec(
+        rent: &RentData,
+        balance: u64,
+        data_size: usize,
+        owner: [u8; 32],
+        relax_post_exec_min_balance_check: bool,
+    ) -> Self {
+        let rent_state = match RentState::from_account(rent, balance, data_size) {
+            RentState::RentPaying { .. } if relax_post_exec_min_balance_check => {
+                RentState::RentExempt
+            }
+            s => s,
+        };
+        Self {
+            rent_state,
+            balance,
+            data_size,
+            owner,
+            relax_post_exec_min_balance_check,
+        }
+    }
+
+    pub fn post_exec_rent_state(
+        &self,
+        rent: &RentData,
+        balance: u64,
+        data_size: usize,
+        owner: [u8; 32],
+    ) -> RentState {
+        // SIMD-0392: an existing same-owner account that did not grow may remain
+        // below the current rent-exempt minimum as long as its balance did not decrease.
+        let grandfathered = self.relax_post_exec_min_balance_check
+            && self.rent_state == RentState::RentExempt
+            && self.owner == owner
+            && self.data_size >= data_size
+            && balance >= self.balance;
+        match RentState::from_account(rent, balance, data_size) {
+            RentState::RentPaying { .. } if grandfathered => RentState::RentExempt,
+            s => s,
+        }
+    }
+
+    pub fn rent_state(&self) -> &RentState {
+        &self.rent_state
+    }
+}
+
+/// Verify an account's rent-state transition, exempting the Solana incinerator account.
+pub fn check_rent_state_with_account(
+    pre_rent_state: &RentState,
+    post_rent_state: &RentState,
+    pubkey: &[u8; 32],
+    account_index: u8,
+) -> Result<(), ExecError> {
+    if *pubkey != INCINERATOR_ID && !RentState::transition_allowed(pre_rent_state, post_rent_state) {
+        Err(ExecError::InsufficientFundsForRent { account_index })
+    } else {
+        Ok(())
+    }
 }
 
 /// Cached compiled real mainnet SPL Token (`pinocchio_token_program.so`) instances keyed by
@@ -64,6 +264,27 @@ fn bundled_ptoken_program(mode: JitMode) -> Arc<JitProgram> {
     .clone()
 }
 
+/// Cached compiled real mainnet SPL Token-2022 (`spl_token_2022.so`) instances keyed by
+/// `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary with minimal startup cost.
+fn bundled_token_2022_program(mode: JitMode) -> Arc<JitProgram> {
+    static TOKEN2022_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static TOKEN2022_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &TOKEN2022_ONTHEFLY,
+        JitMode::Eager => &TOKEN2022_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(SPL_TOKEN_2022_PROGRAM_ELF)
+            .expect("bundled spl_token_2022.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled spl_token_2022.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled spl_token_2022.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -77,7 +298,10 @@ pub struct SvmEngine {
     pub compute_budget: u64,
     pub heap_size: usize,
     pub check_sigverify: bool,
+    /// SIMD-0392 (`relax_post_exec_min_balance_check`), active by default on mainnet / Agave 4.x.
+    pub relax_post_exec_min_balance_check: bool,
     custom_spl_token: bool,
+    custom_spl_token_2022: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -102,7 +326,9 @@ impl SvmEngine {
             compute_budget: DEFAULT_COMPUTE_BUDGET,
             heap_size: DEFAULT_HEAP_SIZE,
             check_sigverify: false,
+            relax_post_exec_min_balance_check: true,
             custom_spl_token: false,
+            custom_spl_token_2022: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
@@ -110,6 +336,7 @@ impl SvmEngine {
         engine.blockhash = Sha256::hash_slices(&[b"lean-svm-jit-genesis-blockhash"]);
         engine.sync_sysvar_accounts();
         engine.install_bundled_spl_token(engine.jit_mode);
+        engine.install_bundled_spl_token_2022(engine.jit_mode);
         engine
     }
 
@@ -125,6 +352,10 @@ impl SvmEngine {
                 self.programs
                     .insert(SPL_TOKEN_PROGRAM_ID, bundled_ptoken_program(mode));
             }
+            if !self.custom_spl_token_2022 {
+                self.programs
+                    .insert(SPL_TOKEN_2022_PROGRAM_ID, bundled_token_2022_program(mode));
+            }
         }
     }
 
@@ -137,6 +368,25 @@ impl SvmEngine {
         prog_acc_data[4..36].copy_from_slice(&pd_hash);
         self.accounts.insert(
             SPL_TOKEN_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    fn install_bundled_spl_token_2022(&mut self, mode: JitMode) {
+        self.programs
+            .insert(SPL_TOKEN_2022_PROGRAM_ID, bundled_token_2022_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &SPL_TOKEN_2022_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            SPL_TOKEN_2022_PROGRAM_ID,
             RuntimeAccount {
                 lamports: self.rent.minimum_balance(36).max(1),
                 data: prog_acc_data.to_vec(),
@@ -203,6 +453,8 @@ impl SvmEngine {
             .map_err(ExecError::RuntimeViolation)?;
         if program_id == SPL_TOKEN_PROGRAM_ID {
             self.custom_spl_token = true;
+        } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
+            self.custom_spl_token_2022 = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
@@ -241,6 +493,8 @@ impl SvmEngine {
             .map_err(ExecError::RuntimeViolation)?;
         if program_id == SPL_TOKEN_PROGRAM_ID {
             self.custom_spl_token = true;
+        } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
+            self.custom_spl_token_2022 = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
@@ -296,7 +550,8 @@ impl SvmEngine {
             } else {
                 None
             };
-            let cost = execute_builtin(program_id, accounts, ix_data).map_err(ExecError::Custom)?;
+            let cost = execute_builtin(program_id, accounts, ix_data)
+                .map_err(ExecError::from_program_return)?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -540,7 +795,6 @@ impl SvmEngine {
                     }
                     Ok(())
                 }
-                Err(ExecError::Custom(c)) => Err(c),
                 Err(other) => {
                     cpi_exec_err = Some(other);
                     Err(1)
@@ -581,7 +835,7 @@ impl SvmEngine {
         let out = match exit_code {
             ExitCode::Ok => {
                 if ctx.regs[0] != 0 {
-                    Err(ExecError::Custom(ctx.regs[0]))
+                    Err(ExecError::from_program_return(ctx.regs[0]))
                 } else {
                     deserialize_parameters(program_id, &ser, accounts)
                         .map_err(ExecError::RuntimeViolation)
@@ -615,7 +869,7 @@ impl SvmEngine {
                 if let Some(e) = cpi_exec_err {
                     Err(e)
                 } else if let Some(c) = custom_err {
-                    Err(ExecError::Custom(c))
+                    Err(ExecError::from_program_return(c))
                 } else {
                     Err(ExecError::SyscallAbort)
                 }
@@ -904,7 +1158,48 @@ pub mod compat {
                     meta: TransactionMetadata::default(),
                 });
             }
+            let rent = self.engine.rent;
+            let relax_rent = self.engine.relax_post_exec_min_balance_check;
+            let payer_pre_fee_rent = RentStateInfo::new_pre_exec(
+                &rent,
+                working[0].1.lamports,
+                working[0].1.data.len(),
+                working[0].1.owner,
+                relax_rent,
+            );
             working[0].1.lamports -= fee;
+            let payer_post_fee_rent = payer_pre_fee_rent.post_exec_rent_state(
+                &rent,
+                working[0].1.lamports,
+                working[0].1.data.len(),
+                working[0].1.owner,
+            );
+            if let Err(err) = check_rent_state_with_account(
+                payer_pre_fee_rent.rent_state(),
+                &payer_post_fee_rent,
+                &payer_key,
+                0,
+            ) {
+                return Err(FailedTransactionMetadata {
+                    err,
+                    meta: TransactionMetadata::default(),
+                });
+            }
+
+            // Snapshot pre-exec rent state for every account (fee payer post-fee, all others pre-tx),
+            // matching Agave / LiteSVM `pre_rent_state_infos`.
+            let pre_rent_states: Vec<RentStateInfo> = working
+                .iter()
+                .map(|(_, acc)| {
+                    RentStateInfo::new_pre_exec(
+                        &rent,
+                        acc.lamports,
+                        acc.data.len(),
+                        acc.owner,
+                        relax_rent,
+                    )
+                })
+                .collect();
 
             let compiled_ixs = msg.instructions();
             let ix_slices: Vec<([u8; 32], &[u8])> = compiled_ixs
@@ -998,6 +1293,50 @@ pub mod compat {
 
             self.engine.heap_size = old_heap;
             let consumed = (cu_budget as i64 - cu_remaining).max(0) as u64;
+
+            // Agave post-execution rent-state check over every writable account in tx account-index order
+            // (exempting the Solana incinerator). On violation, roll back account mutations while
+            // preserving fee withdrawal (when `commit`), logs, and compute units consumed.
+            for (idx, (key, acc)) in working.iter().enumerate() {
+                let is_writable = msg.is_maybe_writable_with_reserved_addresses(
+                    idx,
+                    None::<&std::collections::HashSet<Address>>,
+                );
+                if !is_writable {
+                    continue;
+                }
+                let post_rent = pre_rent_states[idx].post_exec_rent_state(
+                    &rent,
+                    acc.lamports,
+                    acc.data.len(),
+                    acc.owner,
+                );
+                if let Err(err) = check_rent_state_with_account(
+                    pre_rent_states[idx].rent_state(),
+                    &post_rent,
+                    &key.to_bytes(),
+                    idx as u8,
+                ) {
+                    if commit {
+                        if let Some(payer) = self.engine.accounts.get_mut(&payer_key) {
+                            payer.lamports = payer.lamports.saturating_sub(fee);
+                        }
+                    }
+                    return Err(FailedTransactionMetadata {
+                        err,
+                        meta: TransactionMetadata {
+                            logs,
+                            compute_units_consumed: consumed,
+                            return_data: ReturnData {
+                                program_id: Address::new_from_array(return_data.0),
+                                data: return_data.1,
+                            },
+                            fee,
+                        },
+                    });
+                }
+            }
+
             let post_accounts: Vec<(Address, Account)> = working
                 .iter()
                 .map(|(k, a)| (*k, from_runtime_account(a)))

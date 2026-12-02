@@ -38,7 +38,7 @@ pub use opt_jit::{
     BatchJitStats, FixedBatchConfig, FixedBatchError, FixedBatchJitCache, FixedBatchStats,
     FixedCacheSlot, ReplayBatchCache, ReplayBatchConfig, MAX_TRACE_INSNS,
 };
-pub use runtime::{ExecError, SvmEngine};
+pub use runtime::{BuiltinError, ExecError, RentState, RentStateInfo, SvmEngine};
 
 #[cfg(feature = "litesvm-compat")]
 pub use runtime::compat::{

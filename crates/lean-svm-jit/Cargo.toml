@@ -59,3 +59,15 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "spl_token_mainnet_diff"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "spl_token_2022_diff"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "program_error_diff"
+required-features = ["litesvm-compat"]
+
+[[test]]
+name = "rent_state_diff"
+required-features = ["litesvm-compat"]

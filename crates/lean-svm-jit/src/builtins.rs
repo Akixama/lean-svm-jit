@@ -1,9 +1,11 @@
 //! Succinct, zero-dependency Solana native & SPL built-in programs:
 //! - System Program (`11111111111111111111111111111111`)
 //! - Compute Budget Program (`ComputeBudget111111111111111111111111111111`)
-//! - SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`)
-//! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`)
 //! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)
+//!
+//! Bundled real mainnet sBPF ELFs automatically deployed by `SvmEngine::new()`:
+//! - SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`): `pinocchio_token_program.so`
+//! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
 
 use crate::crypto::find_program_address;
 use crate::memory::InvokeAccount;
@@ -33,6 +35,11 @@ pub const SPL_TOKEN_2022_PROGRAM_ID: [u8; 32] = [
     131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
 ];
 
+/// Real Solana mainnet SPL Token-2022 (`spl_token_2022.so`) sBPF ELF binary,
+/// automatically deployed at `SPL_TOKEN_2022_PROGRAM_ID` by `SvmEngine::new()`.
+pub const SPL_TOKEN_2022_PROGRAM_ELF: &[u8] =
+    include_bytes!("../programs/spl_token_2022.so");
+
 /// `ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`
 pub const ATA_PROGRAM_ID: [u8; 32] = [
     140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
@@ -57,10 +64,15 @@ pub const SYSVAR_RENT_ID: [u8; 32] = [
     253, 68, 227, 219, 217, 138, 0, 0, 0, 0,
 ];
 
+/// `1nc1nerator11111111111111111111111111111111` (exempt from post-tx rent-exemption checks)
+pub const INCINERATOR_ID: [u8; 32] = [
+    0, 51, 144, 114, 141, 52, 17, 96, 121, 189, 201, 17, 191, 255, 0, 219, 212, 77, 46, 205, 204,
+    247, 156, 166, 225, 0, 56, 225, 0, 0, 0, 0,
+];
+
 pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
         || *program_id == COMPUTE_BUDGET_PROGRAM_ID
-        || *program_id == SPL_TOKEN_2022_PROGRAM_ID
         || *program_id == ATA_PROGRAM_ID
 }
 
@@ -74,8 +86,6 @@ pub fn execute_builtin(
         exec_system_program(accounts, data).map(|()| 150)
     } else if *program_id == COMPUTE_BUDGET_PROGRAM_ID {
         Ok(150)
-    } else if *program_id == SPL_TOKEN_2022_PROGRAM_ID {
-        exec_spl_token(program_id, accounts, data).map(|()| 2_500)
     } else if *program_id == ATA_PROGRAM_ID {
         exec_ata_program(accounts, data).map(|()| 5_000)
     } else {
@@ -176,239 +186,6 @@ fn exec_system_program(accounts: &mut [InvokeAccount], data: &[u8]) -> Result<()
                 return Err(1);
             }
             accounts[0].account.data = vec![0u8; space];
-            Ok(())
-        }
-        _ => Err(2),
-    }
-}
-
-/// SPL Token / Token-2022 core instructions (InitializeMint, InitializeAccount/2/3,
-/// Transfer, TransferChecked, MintTo, Burn, CloseAccount, Approve, Revoke, SyncNative).
-fn exec_spl_token(
-    token_prog: &[u8; 32],
-    accounts: &mut [InvokeAccount],
-    data: &[u8],
-) -> Result<(), u64> {
-    if data.is_empty() {
-        return Err(2);
-    }
-    let tag = data[0];
-    match tag {
-        // 0: InitializeMint { decimals: u8, mint_authority: [u8; 32], freeze_authority: COption<[u8; 32]> }
-        // 20: InitializeMint2 (same layout, no Rent sysvar account)
-        0 | 20 => {
-            if data.len() < 35 || accounts.is_empty() {
-                return Err(2);
-            }
-            let mint = &mut accounts[0];
-            if !mint.is_writable || mint.account.owner != *token_prog || mint.account.data.len() < 82 {
-                return Err(3);
-            }
-            if mint.account.data[45] != 0 {
-                return Err(6); // AlreadyInUse
-            }
-            // mint_authority = Some(data[2..34])
-            mint.account.data[0..4].copy_from_slice(&1u32.to_le_bytes());
-            mint.account.data[4..36].copy_from_slice(&data[2..34]);
-            // supply = 0
-            mint.account.data[36..44].copy_from_slice(&0u64.to_le_bytes());
-            // decimals
-            mint.account.data[44] = data[1];
-            // is_initialized = 1
-            mint.account.data[45] = 1;
-            // freeze_authority
-            if data[34] == 1 && data.len() >= 67 {
-                mint.account.data[46..50].copy_from_slice(&1u32.to_le_bytes());
-                mint.account.data[50..82].copy_from_slice(&data[35..67]);
-            } else {
-                mint.account.data[46..82].fill(0);
-            }
-            Ok(())
-        }
-        // 1: InitializeAccount [account, mint, owner, rent]
-        // 16: InitializeAccount2 [account, mint, rent] + owner in data[1..33]
-        // 18: InitializeAccount3 [account, mint] + owner in data[1..33]
-        1 | 16 | 18 => {
-            if accounts.len() < 2 {
-                return Err(2);
-            }
-            let mint_key = accounts[1].key;
-            let owner_key = if tag == 1 {
-                if accounts.len() < 3 {
-                    return Err(2);
-                }
-                accounts[2].key
-            } else {
-                if data.len() < 33 {
-                    return Err(2);
-                }
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&data[1..33]);
-                k
-            };
-            let acc = &mut accounts[0];
-            if !acc.is_writable || acc.account.owner != *token_prog || acc.account.data.len() < 165 {
-                return Err(3);
-            }
-            if acc.account.data[108] != 0 {
-                return Err(6); // AlreadyInUse
-            }
-            acc.account.data[0..32].copy_from_slice(&mint_key);
-            acc.account.data[32..64].copy_from_slice(&owner_key);
-            acc.account.data[64..72].copy_from_slice(&0u64.to_le_bytes());
-            acc.account.data[72..108].fill(0); // delegate = None
-            acc.account.data[108] = 1; // AccountState::Initialized
-            acc.account.data[109..165].fill(0);
-            Ok(())
-        }
-        // 3: Transfer { amount: u64 } [source, dest, authority]
-        // 12: TransferChecked { amount: u64, decimals: u8 } [source, mint, dest, authority]
-        3 | 12 => {
-            if data.len() < 9 {
-                return Err(2);
-            }
-            let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
-            let (src_i, dst_i, auth_i) = if tag == 3 {
-                if accounts.len() < 3 {
-                    return Err(2);
-                }
-                (0usize, 1usize, 2usize)
-            } else {
-                if accounts.len() < 4 || data.len() < 10 {
-                    return Err(2);
-                }
-                if accounts[1].account.data.len() < 82 || accounts[1].account.data[44] != data[9] {
-                    return Err(18); // MintDecimalsMismatch
-                }
-                (0usize, 2usize, 3usize)
-            };
-            if !accounts[auth_i].is_signer {
-                return Err(8);
-            }
-            if !accounts[src_i].is_writable || !accounts[dst_i].is_writable {
-                return Err(5);
-            }
-            let src = &accounts[src_i];
-            let dst = &accounts[dst_i];
-            if src.account.owner != *token_prog
-                || dst.account.owner != *token_prog
-                || src.account.data.len() < 165
-                || dst.account.data.len() < 165
-                || src.account.data[108] != 1
-                || dst.account.data[108] != 1
-            {
-                return Err(3);
-            }
-            // Mint match
-            if src.account.data[0..32] != dst.account.data[0..32] {
-                return Err(3);
-            }
-            // Authority check (owner or delegate)
-            let auth_key = accounts[auth_i].key;
-            let owner_matches = src.account.data[32..64] == auth_key;
-            let has_delegate = u32::from_le_bytes(src.account.data[72..76].try_into().unwrap()) == 1;
-            let delegate_matches = has_delegate && src.account.data[76..108] == auth_key;
-            if !owner_matches && !delegate_matches {
-                return Err(4); // OwnerMismatch
-            }
-            let src_bal = u64::from_le_bytes(src.account.data[64..72].try_into().unwrap());
-            if src_bal < amount {
-                return Err(1); // InsufficientFunds
-            }
-            // Self-transfer aliasing safety!
-            if accounts[src_i].key == accounts[dst_i].key {
-                return Ok(());
-            }
-            let dst_bal = u64::from_le_bytes(dst.account.data[64..72].try_into().unwrap());
-            let new_dst = dst_bal.checked_add(amount).ok_or(1u64)?;
-            accounts[src_i].account.data[64..72].copy_from_slice(&(src_bal - amount).to_le_bytes());
-            accounts[dst_i].account.data[64..72].copy_from_slice(&new_dst.to_le_bytes());
-            if !owner_matches && delegate_matches {
-                let del_amt = u64::from_le_bytes(
-                    accounts[src_i].account.data[121..129].try_into().unwrap(),
-                );
-                if del_amt < amount {
-                    return Err(1);
-                }
-                accounts[src_i].account.data[121..129]
-                    .copy_from_slice(&(del_amt - amount).to_le_bytes());
-            }
-            Ok(())
-        }
-        // 7: MintTo { amount: u64 } [mint, dest, authority]
-        7 | 14 => {
-            if data.len() < 9 || accounts.len() < 3 {
-                return Err(2);
-            }
-            let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
-            if !accounts[2].is_signer || !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(8);
-            }
-            if accounts[0].account.owner != *token_prog
-                || accounts[1].account.owner != *token_prog
-                || accounts[0].account.data.len() < 82
-                || accounts[1].account.data.len() < 165
-            {
-                return Err(3);
-            }
-            if accounts[0].account.data[0..4] != 1u32.to_le_bytes()
-                || accounts[0].account.data[4..36] != accounts[2].key
-            {
-                return Err(4);
-            }
-            let supply = u64::from_le_bytes(accounts[0].account.data[36..44].try_into().unwrap());
-            let bal = u64::from_le_bytes(accounts[1].account.data[64..72].try_into().unwrap());
-            accounts[0].account.data[36..44]
-                .copy_from_slice(&supply.checked_add(amount).ok_or(1u64)?.to_le_bytes());
-            accounts[1].account.data[64..72]
-                .copy_from_slice(&bal.checked_add(amount).ok_or(1u64)?.to_le_bytes());
-            Ok(())
-        }
-        // 8: Burn { amount: u64 } [account, mint, authority]
-        8 | 15 => {
-            if data.len() < 9 || accounts.len() < 3 {
-                return Err(2);
-            }
-            let amount = u64::from_le_bytes(data[1..9].try_into().unwrap());
-            if !accounts[2].is_signer || !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(8);
-            }
-            if accounts[0].account.data.len() < 165 || accounts[1].account.data.len() < 82 {
-                return Err(3);
-            }
-            if accounts[0].account.data[32..64] != accounts[2].key {
-                return Err(4);
-            }
-            let bal = u64::from_le_bytes(accounts[0].account.data[64..72].try_into().unwrap());
-            let supply = u64::from_le_bytes(accounts[1].account.data[36..44].try_into().unwrap());
-            if bal < amount || supply < amount {
-                return Err(1);
-            }
-            accounts[0].account.data[64..72].copy_from_slice(&(bal - amount).to_le_bytes());
-            accounts[1].account.data[36..44].copy_from_slice(&(supply - amount).to_le_bytes());
-            Ok(())
-        }
-        // 9: CloseAccount [account, dest, authority]
-        9 => {
-            if accounts.len() < 3 || !accounts[2].is_signer || !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(8);
-            }
-            if accounts[0].account.data.len() < 165 || accounts[0].account.data[32..64] != accounts[2].key {
-                return Err(4);
-            }
-            let bal = u64::from_le_bytes(accounts[0].account.data[64..72].try_into().unwrap());
-            if bal != 0 {
-                return Err(11); // NonNativeHasBalance
-            }
-            let lamports = accounts[0].account.lamports;
-            accounts[0].account.lamports = 0;
-            accounts[0].account.data.clear();
-            accounts[0].account.owner = SYSTEM_PROGRAM_ID;
-            accounts[1].account.lamports = accounts[1]
-                .account
-                .lamports
-                .checked_add(lamports)
-                .ok_or(1u64)?;
             Ok(())
         }
         _ => Err(2),

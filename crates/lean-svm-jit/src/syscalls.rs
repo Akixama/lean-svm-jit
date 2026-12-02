@@ -88,6 +88,10 @@ impl RentData {
         let bytes = (data_len as u64).saturating_add(128);
         ((bytes * self.lamports_per_byte_year) as f64 * self.exemption_threshold) as u64
     }
+
+    pub fn is_exempt(&self, lamports: u64, data_len: usize) -> bool {
+        lamports >= self.minimum_balance(data_len)
+    }
 }
 
 /// Callback invoked for `sol_invoke_signed_c` / `sol_invoke_signed_rust`.

@@ -246,13 +246,16 @@ theorem rce_slow_fallback_preserves_guest_regs {xi : ProdInsn} {st st' : Machine
   | _ => cases hScratch
 
 /-- Decidable check for a decoded RCE check preamble inside real Rust-emitted x86-64 bytes:
-    recognizes `mov rax, base; [add/sub rax, |minOff|; jb slow]; mov edx, span; call helper; je slow`
-    and returns `(minOff, span, isWriteHelper, slowTarget)`! -/
+    recognizes BOTH:
+    - Generic `mov rax, base; [add/sub rax, |minOff|; jb slow]; mov edx, span_m1; call LBL_RCE_RESOLVE_{R,W}; je slow` (`bias = 0`), AND
+    - Pass 20A specialized `Rcx`-preserving `mov/lea rax, base[+minOff]; call LBL_RCE_{R,W}_K; je slow` (`span = K + 1`, `bias = -K`)!
+    Returns `(baseXReg, minOff, span, bias, isWriteHelper, slowTargetOff, nextIdx)`! -/
 def matchRceCheckPreamble (rceROff rceWOff : Nat)
-    (insns : Array (Nat × ProdInsn × Nat)) (startIdx : Nat) :
-    Option (X64.Reg × Int × Nat × Bool × Nat × Nat) :=
-  -- returns `(baseXReg, minOff, span, isWrite, slowTargetOff, nextIdx)`
-  if startIdx + 3 ≥ insns.size then none
+    (insns : Array (Nat × ProdInsn × Nat)) (startIdx : Nat)
+    (specHelpers : Array (Nat × Nat × Bool) := #[]) :
+    Option (X64.Reg × Int × Nat × Int × Bool × Nat × Nat) :=
+  -- returns `(baseXReg, minOff, span, bias, isWrite, slowTargetOff, nextIdx)`
+  if startIdx + 2 ≥ insns.size then none
   else
     let baseAndIdx? : Option (X64.Reg × Int × Nat) :=
       match insns[startIdx]!.2.1 with
@@ -269,24 +272,43 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
     match baseAndIdx? with
     | none => none
     | some (baseXr, minOff, idx1) =>
-      if idx1 + 2 ≥ insns.size then none
-      else
-        match insns[idx1]!.2.1, insns[idx1 + 1]!, insns[idx1 + 2]! with
-        | .movImm32 .rdx spanU32, (callOff, .callRel32 callRel, callLen), (jeOff, .jccRel32 .e jeRel, jeLen) =>
-          let callTgt : Int := (callOff + callLen : Int) + callRel.toInt
-          let jeTgt : Int := (jeOff + jeLen : Int) + jeRel.toInt
-          let isW? : Option Bool :=
-            if rceWOff > 0 && callTgt == (rceWOff : Int) then some true
-            else if rceROff > 0 && callTgt == (rceROff : Int) then some false
-            else none
-          match isW? with
-          | some isW =>
-            -- Round 11A: `LBL_RCE_RESOLVE_{R,W}` takes `edx = span - 1` (`0..=0x3FFF_FFFE`).
-            if jeTgt ≥ 0 && spanU32.toNat < 0x3FFF_FFFF then
-              some (baseXr, minOff, spanU32.toNat + 1, isW, jeTgt.toNat, idx1 + 3)
-            else none
-          | none => none
-        | _, _, _ => none
+      -- 1. Try generic `mov edx, span_m1; call LBL_RCE_RESOLVE_{R,W}; je slow` (bias = 0)
+      let generic? : Option (X64.Reg × Int × Nat × Int × Bool × Nat × Nat) :=
+        if idx1 + 2 ≥ insns.size then none
+        else
+          match insns[idx1]!.2.1, insns[idx1 + 1]!, insns[idx1 + 2]! with
+          | .movImm32 .rdx spanU32, (callOff, .callRel32 callRel, callLen), (jeOff, .jccRel32 .e jeRel, jeLen) =>
+            let callTgt : Int := (callOff + callLen : Int) + callRel.toInt
+            let jeTgt : Int := (jeOff + jeLen : Int) + jeRel.toInt
+            let isW? : Option Bool :=
+              if rceWOff > 0 && callTgt == (rceWOff : Int) then some true
+              else if rceROff > 0 && callTgt == (rceROff : Int) then some false
+              else none
+            match isW? with
+            | some isW =>
+              if jeTgt ≥ 0 && spanU32.toNat < 0x3FFF_FFFF then
+                some (baseXr, minOff, spanU32.toNat + 1, 0, isW, jeTgt.toNat, idx1 + 3)
+              else none
+            | none => none
+          | _, _, _ => none
+      match generic? with
+      | some res => some res
+      | none =>
+        -- 2. Try Pass 20A specialized `call LBL_RCE_{R,W}_K; je slow` (span = K + 1, bias = -K)
+        if idx1 + 1 ≥ insns.size || specHelpers.isEmpty then none
+        else
+          match insns[idx1]!, insns[idx1 + 1]! with
+          | (callOff, .callRel32 callRel, callLen), (jeOff, .jccRel32 .e jeRel, jeLen) =>
+            let callTgt : Int := (callOff + callLen : Int) + callRel.toInt
+            let jeTgt : Int := (jeOff + jeLen : Int) + jeRel.toInt
+            if jeTgt < 0 then none
+            else
+              let found? := specHelpers.find? (fun (hOff, _, _) => hOff > 0 && callTgt == (hOff : Int))
+              match found? with
+              | some (_, spanM1, isW) =>
+                some (baseXr, minOff, spanM1 + 1, -(spanM1 : Int), isW, jeTgt.toNat, idx1 + 2)
+              | none => none
+          | _, _ => none
 
 /-- **Round 10 Theorem 1 (`rce_lea_pos_wrap_slot0`):**
     For any `0 < m < 2^32`, if `base + m` wraps `2^64` in 1-insn `lea rax, [base + m]`,
@@ -790,5 +812,52 @@ theorem r19_dead_rce_addr_multi_step_elision_exact {α : Type} [DecidableEq α]
   · subst hk; simp
   · simp only [hk, ↓reduceIte]
     exact hIndep _ _ (fun j hj => by simp [hj]) k hk
+
+/-- **Round 20 Theorem 1 (`r20_rce_specialized_span_shifted_ptr_exact`):**
+    Soundness of Pass 20A specialized `Rcx`-preserving constant-span RCE resolvers
+    (`LBL_RCE_{R,W}_{7,15,23,31,39}`):
+    For any constant `K ≤ 127` (`span = K + 1`), guest region `[vaddr, vaddr + len)`,
+    host pointer `host`, and window start `lo ≥ vaddr`:
+    1. When `off = lo - vaddr` satisfies `off + K < 2^64` (guaranteed for Fixed `lo < 2^34` AND
+       L1/L2 valid accounts `vaddr ≥ 0x4_0000_0000`), the 1-branch in-place bounds check
+       `len > off + K` (`add rax, K; cmp [len], rax; jbe miss`) holds iff
+       `len > 0 ∧ off + (K + 1) ≤ len` (empty/RO `len = 0` is ALWAYS rejected!).
+    2. Returning `retPtr = (off + K) + host` in `Rax` (using `Rdx` as bucket index so `Rcx = host_r10`
+       is 100% preserved!) satisfies exact shifted-displacement addressing:
+       for every relative access offset `rel ≤ K`,
+       `retPtr + (rel - K) = (off + host) + rel` in 64-bit modular arithmetic! -/
+theorem r20_rce_specialized_span_shifted_ptr_exact
+    (lo vaddr len host : UInt64) (K rel : Nat)
+    (hK : K ≤ 127) (hRel : rel ≤ K) :
+    let off := lo - vaddr
+    let kU := UInt64.ofNat K
+    let relU := UInt64.ofNat rel
+    let retPtr := (off + kU) + host
+    (len = 0 → ¬ ((off + kU).toNat < len.toNat)) ∧
+    (off.toNat + K < 2 ^ 64 →
+      ((off + kU).toNat < len.toNat ↔ (0 < len.toNat ∧ off.toNat + (K + 1) ≤ len.toNat))) ∧
+    (retPtr + (relU - kU) = (off + host) + relU) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hZero
+    subst hZero
+    change ¬ ((lo - vaddr + UInt64.ofNat K).toNat < 0)
+    omega
+  · intro hNoWrap
+    have hKMod : (UInt64.ofNat K).toNat = K := by
+      change K % 2 ^ 64 = K; omega
+    have hAdd : ((lo - vaddr) + UInt64.ofNat K).toNat = (lo - vaddr).toNat + K := by
+      change ((lo - vaddr).toNat + (UInt64.ofNat K).toNat) % 2 ^ 64 = _
+      rw [hKMod]; omega
+    rw [hAdd]; omega
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have h1 : (lo - vaddr).toBitVec.toNat < 2 ^ 64 := (lo - vaddr).toBitVec.isLt
+    have h2 : host.toBitVec.toNat < 2 ^ 64 := host.toBitVec.isLt
+    have hKbv : (UInt64.ofNat K).toBitVec.toNat = K := by
+      change K % 2 ^ 64 = K; omega
+    have hRbv : (UInt64.ofNat rel).toBitVec.toNat = rel := by
+      change rel % 2 ^ 64 = rel; omega
+    rw [hKbv, hRbv]
+    omega
 
 end LeanSvmJit.Tier2RceLeafProofs

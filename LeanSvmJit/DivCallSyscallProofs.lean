@@ -811,11 +811,14 @@ structure ExtHelperOffsets where
   pushR6R7R8      : Nat := 0
   trapUnsupported : Nat := 0
   trapCallOutside : Nat := 0
+  /-- Pass 20A specialized `Rcx`-preserving RCE helper offsets: `(helperOff, spanM1, isWrite)`. -/
+  rceSpecHelpers  : Array (Nat × Nat × Bool) := #[]
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Parse `ExtHelperOffsets` from `art.helpers : Array (String × Nat)`. -/
 def parseExtHelpers (helpers : Array (String × Nat)) : ExtHelperOffsets := Id.run do
   let mut h : ExtHelperOffsets := {}
+  let mut specs : Array (Nat × Nat × Bool) := #[]
   for (name, off) in helpers do
     if name == "div_zero" then h := { h with divZero := off }
     else if name == "div_overflow" then h := { h with divOverflow := off }
@@ -832,7 +835,17 @@ def parseExtHelpers (helpers : Array (String × Nat)) : ExtHelperOffsets := Id.r
     else if name == "push_r6r7r8" then h := { h with pushR6R7R8 := off }
     else if name == "trap_unsupported" then h := { h with trapUnsupported := off }
     else if name == "trap_call_outside" then h := { h with trapCallOutside := off }
-  return h
+    else if name == "rce_r_7" then specs := specs.push (off, 7, false)
+    else if name == "rce_r_15" then specs := specs.push (off, 15, false)
+    else if name == "rce_r_23" then specs := specs.push (off, 23, false)
+    else if name == "rce_r_31" then specs := specs.push (off, 31, false)
+    else if name == "rce_r_39" then specs := specs.push (off, 39, false)
+    else if name == "rce_w_7" then specs := specs.push (off, 7, true)
+    else if name == "rce_w_15" then specs := specs.push (off, 15, true)
+    else if name == "rce_w_23" then specs := specs.push (off, 23, true)
+    else if name == "rce_w_31" then specs := specs.push (off, 31, true)
+    else if name == "rce_w_39" then specs := specs.push (off, 39, true)
+  return { h with rceSpecHelpers := specs }
 
 /-- Check whether a decoded `callRel32` target matches an expected helper offset
     (when the helper offset is recorded `> 0`; if `0`, accept any non-zero target). -/
@@ -1377,17 +1390,36 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
         if cuCost == 1 || cuCost == 3 then
           return some (tEnd - 5)
       | _, _, _, _, _ => pure ()
-  -- Pattern C: `mov eax, (lastPc+1); call LBL_PUSH_*; call targetPc` (3 insns)
+  -- Pattern C: `mov eax, (lastPc+1)` OR `movabs rax, (lastPc+1) | FRAME_TAG`; `call LBL_PUSH_*; call targetPc` (3 insns)
   if tEnd ≥ 3 then
     let (mOff, mi, _) := decArr[tEnd - 3]!
     let (pOff, pi, pLen) := decArr[tEnd - 2]!
     let (cOff, ci, cLen) := decArr[tEnd - 1]!
     if mOff ≥ bodyStart then
-      match mi, pi, ci with
-      | .movImm32 .rax retPc, .callRel32 pushRel, .callRel32 tgtRel =>
+      let pushSetup? : Option (Nat × UInt64 × Int32 × Int32) :=
+        match mi, pi, ci with
+        | .movImm32 .rax retPc, .callRel32 pushRel, .callRel32 tgtRel =>
+          some (retPc.toNat, 0, pushRel, tgtRel)
+        | .movImm64 .rax taggedRet, .callRel32 pushRel, .callRel32 tgtRel =>
+          some ((taggedRet &&& 0xFFFFFFFF).toNat, taggedRet &&& 0xFFFFFFFF00000000, pushRel, tgtRel)
+        | _, _, _ => none
+      if let some (retPcNat, tagBits, pushRel, tgtRel) := pushSetup? then
         if callTargetsAnyPushHelper pOff pLen pushRel eh then
-          if retPc.toNat != lastPc + 1 then
-            throw s!"ERR_CALL_RETPC: block[{blkIdx}] bo={bo} sp={sp} off={mOff} internal call pushed return_pc={retPc.toNat} != expected {lastPc + 1}"
+          if retPcNat != lastPc + 1 then
+            throw s!"ERR_CALL_RETPC: block[{blkIdx}] bo={bo} sp={sp} off={mOff} internal call pushed return_pc={retPcNat} != expected {lastPc + 1}"
+          -- Pass 20B: if `movabs rax, retPc | tag` is used, verify the high-bit tag matches the shrink-wrapped push helper!
+          if tagBits != 0 then
+            let pushTgt : Int := (pOff + pLen : Int) + pushRel.toInt
+            let expTag : UInt64 :=
+              if eh.pushLeaf != 0 && pushTgt == (eh.pushLeaf : Int) then (0x8000000000000000 : UInt64)
+              else if eh.pushNoR69 != 0 && pushTgt == (eh.pushNoR69 : Int) then (0x4000000000000000 : UInt64)
+              else if eh.pushR6Only != 0 && pushTgt == (eh.pushR6Only : Int) then (0x2000000000000000 : UInt64)
+              else if eh.pushR6Stack != 0 && pushTgt == (eh.pushR6Stack : Int) then (0x1000000000000000 : UInt64)
+              else if eh.pushR6R7 != 0 && pushTgt == (eh.pushR6R7 : Int) then (0x0800000000000000 : UInt64)
+              else if eh.pushR6R7R8 != 0 && pushTgt == (eh.pushR6R7R8 : Int) then (0x0400000000000000 : UInt64)
+              else 0
+            if expTag != 0 && tagBits != expTag then
+              throw s!"ERR_CALL_RETPC: block[{blkIdx}] bo={bo} sp={sp} off={mOff} internal call tag 0x{Nat.toDigits 16 tagBits.toNat |> String.ofList} != expected 0x{Nat.toDigits 16 expTag.toNat |> String.ofList}"
           let tgtByte : Int := (cOff + cLen : Int) + tgtRel.toInt
           if tgtByte < 0 then
             throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} negative call target {tgtByte}"
@@ -1396,7 +1428,6 @@ private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Op
               if actualPc != expTgt then
                 throw s!"ERR_CALL_TARGET: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call targets pc={actualPc} != expected pc={expTgt}"
           return some (tEnd - 3)
-      | _, _, _ => pure ()
   -- Pattern B: wrapper fast call `mov eax, (lastPc+1); call targetPc` (2 insns)
   -- or max_call_depth==1 `mov eax, (lastPc+1); call LBL_PUSH_*` (2 insns)
   if tEnd ≥ 2 then
@@ -1613,5 +1644,77 @@ def validateCallSyscallExitTerm (blkIdx bo sp lastPc expectedFtPc stackFrameSize
     | some pEnd => return some (pEnd, .callReg)
     | none => return none
   | _ => return none
+
+/-- **Round 20 Theorem 2 (`r20_tagged_retpc_store64_and_trap_strip_exact`):**
+    Soundness of Pass 20B single-store tagged `return_pc` in all 6 shrink-wrapped push helpers:
+    For any 32-bit return PC `retPc = faultPc + 1` (`faultPc + 1 < 2^32`) and high-bit shrink-wrap
+    tag bit `tagBit ∈ {58, 59, 60, 61, 62, 63}`, packing `tagged = retPc ||| (1 <<< tagBit)` into
+    a single `Store64(Rdx, Rax, 40)` preserves BOTH:
+    1. Low 32-bit zero-extension (`MovRR32(Rax, Rax)` in `depth_trap`) recovers exact `retPc`, so
+       `retPc - 1 = faultPc`!
+    2. Upper-bit tag extraction (`tagged &&& 0xFC00000000000000`) recovers exact `1 <<< tagBit`! -/
+theorem r20_tagged_retpc_store64_and_trap_strip_exact
+    (faultPc : Nat) (hPc : faultPc + 1 < 2 ^ 32)
+    (tagBit : Nat) (hTag : tagBit = 58 ∨ tagBit = 59 ∨ tagBit = 60 ∨ tagBit = 61 ∨ tagBit = 62 ∨ tagBit = 63) :
+    let retPc : UInt64 := UInt64.ofNat (faultPc + 1)
+    let tag : UInt64 := (1 : UInt64) <<< UInt64.ofNat tagBit
+    let tagged : UInt64 := retPc ||| tag
+    let stripped : UInt64 := UInt64.ofNat (tagged.toUInt32.toNat)
+    stripped = retPc ∧
+    (stripped - 1).toNat = faultPc ∧
+    (tagged &&& 0xFC00000000000000) = tag := by
+  have hRetLt : (UInt64.ofNat (faultPc + 1)).toNat = faultPc + 1 := by
+    change (faultPc + 1) % 2 ^ 64 = faultPc + 1; omega
+  have hAux : ∀ (tag : UInt64),
+      tag.toNat % 2 ^ 32 = 0 →
+      (tag &&& 0xFC00000000000000) = tag →
+      let retPc : UInt64 := UInt64.ofNat (faultPc + 1)
+      let tagged : UInt64 := retPc ||| tag
+      let stripped : UInt64 := UInt64.ofNat (tagged.toUInt32.toNat)
+      stripped = retPc ∧
+      (stripped - 1).toNat = faultPc ∧
+      (tagged &&& 0xFC00000000000000) = tag := by
+    intro tag hTagLo hTagMask
+    dsimp only
+    have hStripNat : ((UInt64.ofNat (faultPc + 1) ||| tag).toUInt32).toNat = faultPc + 1 := by
+      change ((UInt64.ofNat (faultPc + 1)).toNat ||| tag.toNat) % 2 ^ 32 = faultPc + 1
+      rw [hRetLt, Nat.or_mod_two_pow, hTagLo, Nat.or_zero, Nat.mod_eq_of_lt hPc]
+    have hStrip : UInt64.ofNat (((UInt64.ofNat (faultPc + 1) ||| tag).toUInt32).toNat) =
+        UInt64.ofNat (faultPc + 1) := by
+      rw [hStripNat]
+    refine ⟨hStrip, ?_, ?_⟩
+    · rw [hStrip]
+      have h1 : (1 : UInt64).toNat = 1 := rfl
+      rw [UInt64.toNat_sub, hRetLt, h1]
+      omega
+    · have hMVal : (0xFC00000000000000 : UInt64).toNat = 0xFC00000000000000 := rfl
+      have hRetBitZero : ∀ i, ((faultPc + 1).testBit i && (0xFC00000000000000 : Nat).testBit i) = false := by
+        intro i
+        by_cases hi : i < 32
+        · have hM0 : (0xFC00000000000000 : Nat) % 2 ^ 32 = 0 := by decide
+          have hBit : (0xFC00000000000000 : Nat).testBit i = false := by
+            have h0 : ((0xFC00000000000000 : Nat) % 2 ^ 32).testBit i = false := by
+              rw [hM0]; simp
+            rw [Nat.testBit_mod_two_pow] at h0
+            simpa [hi] using h0
+          simp [hBit]
+        · have hR0 : (faultPc + 1).testBit i = false :=
+            Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hPc (Nat.pow_le_pow_right (by omega) (by omega)))
+          simp [hR0]
+      apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+      apply Nat.eq_of_testBit_eq
+      intro i
+      change (((UInt64.ofNat (faultPc + 1)).toNat ||| tag.toNat) &&& (0xFC00000000000000 : UInt64).toNat).testBit i = tag.toNat.testBit i
+      have hTagBit : (tag.toNat &&& (0xFC00000000000000 : UInt64).toNat).testBit i = tag.toNat.testBit i := by
+        exact congrArg (fun x : UInt64 => x.toNat.testBit i) hTagMask
+      rw [Nat.testBit_and, Nat.testBit_or, hRetLt, hMVal]
+      rw [Nat.testBit_and, hMVal] at hTagBit
+      have hRb := hRetBitZero i
+      cases hM : (0xFC00000000000000 : Nat).testBit i <;>
+        cases hT : tag.toNat.testBit i <;>
+        cases hR : (faultPc + 1).testBit i <;>
+        simp_all
+  rcases hTag with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    exact hAux _ (by decide) (by decide)
 
 end LeanSvmJit.DivCallSyscallProofs

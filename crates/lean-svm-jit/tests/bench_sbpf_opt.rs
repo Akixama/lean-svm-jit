@@ -7494,3 +7494,196 @@ fn adversarial_round19_loop_cu_rcx_mem_rce_jcc_sink_exact() {
         }
     }
 }
+
+/// Round 20 adversarial regression test covering ALL 3 passes (20A, 20B, 20C):
+/// - Pass 20A: Specialized `Rcx`-preserving `LBL_RCE_{R,W}_{7,15,23,31,39}` (1-base & 2-base,
+///   Fixed + L1 + RO/OOB slow fallback, and `Rcx = host_r10` preserved before/inside/after RCE!).
+/// - Pass 20B: Single-store tagged `return_pc` (`MovImm64(Rax, ret_pc | FRAME_TAG)`) across
+///   shrink-wrapped callees (`PureLeaf`, `R6Only`, `R6Stack`, `R6R7`, `R6R7R8`), including
+///   `CallDepthExceeded` exact `fault_pc` tag-stripping (`MovRR32(Rax, Rax)`) & mid-callee OOC!
+/// - Pass 20C: Single-predecessor fallthrough `Rcx = host_r10` propagation across block boundaries!
+/// Verified bit-exact across BOTH Eager and `LazyArena`!
+#[test]
+fn adversarial_round20_spec_rce_tagged_push_and_ft_rcx_exact() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V3,
+        max_call_depth: 4,
+        stack_frame_size: 4096,
+        ..SbpfCompileConfig::default()
+    };
+    let mut stack = vec![0u8; 64 * 4096];
+    let prog_bytes = |xs: &[[u8; 8]]| -> Vec<u8> { xs.iter().flatten().copied().collect() };
+    let is_sys = |_: u32| false;
+    let lookup = |_: u32| None;
+
+    // ---- 1. Pass 20A: 2-base specialized RCE (`LBL_RCE_W_15` + `LBL_RCE_R_39`) + `Rcx` preservation ----
+    {
+        let text = prog_bytes(&[
+            // Pre-RCE stack store loads `Rcx = [rbp - 48]`
+            enc(0x7b, 10, 3, -16, 0),    // pc 0: [r10-16] = r3 (777)
+            // 2-base RCE: base0 = r1 (W, span=16 -> LBL_RCE_W_15), base1 = r2 (R, span=40 -> LBL_RCE_R_39)
+            enc(0x79, 4, 2, 0, 0),       // pc 1: r4 = [r2+0]
+            enc(0x79, 5, 2, 32, 0),      // pc 2: r5 = [r2+32]
+            enc(0x7b, 1, 4, 0, 0),       // pc 3: [r1+0] = r4
+            enc(0x7b, 1, 5, 8, 0),       // pc 4: [r1+8] = r5
+            // Inside/after RCE stack load reuses preserved `Rcx = host_r10`!
+            enc(0x79, 6, 10, -16, 0),    // pc 5: r6 = [r10-16] (must be 777!)
+            enc(0x0f, 4, 5, 0, 0),       // pc 6: r4 += r5
+            enc(0x0f, 4, 6, 0, 0),       // pc 7: r4 += r6
+            enc(0xbf, 0, 4, 0, 0),       // pc 8: r0 = r4
+            enc(0x95, 0, 0, 0, 0),       // pc 9: exit
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round20_spec_rce_2base", prog_e.machine_code_bytes());
+
+        const DST_VA: u64 = 0x4_0010_0000;
+        const SRC_VA: u64 = 0x4_0020_0000;
+        let mut src = vec![0u8; 40];
+        src[0..8].copy_from_slice(&1000u64.to_le_bytes());
+        src[32..40].copy_from_slice(&2000u64.to_le_bytes());
+
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            // 1a. Fast hit: DST RW (16B) + SRC RO (40B)
+            let mut dst = vec![0u8; 16];
+            let mut regs = [0u64; 11];
+            regs[1] = DST_VA;
+            regs[2] = SRC_VA;
+            regs[3] = 777;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            ctx.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                vaddr: DST_VA,
+                read_len: 16,
+                write_len: 16,
+                host_ptr: dst.as_mut_ptr() as u64,
+            };
+            ctx.tlb[tlb_bucket(SRC_VA)] = TlbEntry {
+                vaddr: SRC_VA,
+                read_len: 40,
+                write_len: 0,
+                host_ptr: src.as_mut_ptr() as u64,
+            };
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "20A-hit {tag}");
+            assert_eq!(ctx.regs[0], 3777, "20A-hit r0 {tag}");
+            assert_eq!(u64::from_le_bytes(dst[0..8].try_into().unwrap()), 1000);
+            assert_eq!(u64::from_le_bytes(dst[8..16].try_into().unwrap()), 2000);
+            assert_eq!(500 - ctx.cu_remaining, 10, "20A-hit CU {tag}");
+
+            // 1b. RO store rejection: DST write_len=0 -> LBL_RCE_W_15 MUST miss and trap AccessViolation!
+            let mut dst_ro = vec![0u8; 16];
+            let mut ctx_ro = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx_ro.fixed_regions[2] = ctx.fixed_regions[2];
+            ctx_ro.stack_bias = ctx.stack_bias;
+            ctx_ro.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                vaddr: DST_VA,
+                read_len: 16,
+                write_len: 0,
+                host_ptr: dst_ro.as_mut_ptr() as u64,
+            };
+            ctx_ro.tlb[tlb_bucket(SRC_VA)] = ctx.tlb[tlb_bucket(SRC_VA)];
+            let rc_ro = unsafe {
+                prog.run_with_text(&mut ctx_ro, 0, &text, &is_sys, &lookup, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_ro, SbpfExitCode::AccessViolation, "20A-RO {tag} MUST reject!");
+            assert_eq!(dst_ro, vec![0u8; 16], "20A-RO {tag} MUST NOT write!");
+        }
+    }
+
+    // ---- 2. Pass 20B (tagged return_pc + depth_trap tag strip + mid-callee OOC) & Pass 20C (fallthrough Rcx) ----
+    {
+        // Program with recursive `R6R7` callee (uses `r6, r7, r10` + internal call, triggers Pass 20B tagged push!),
+        // plus a straight-line non-branch-target fallthrough block exercising Pass 20C!
+        let text = prog_bytes(&[
+            // pc 0..5: entry sets up stack & calls `rec_r6r7` at pc 6 with depth count in r1
+            enc(0x7b, 10, 1, -16, 0),     // pc 0: [r10-16] = r1
+            enc(0xb7, 6, 0, 0, 111),      // pc 1: r6 = 111 (caller callee-saved!)
+            enc(0xb7, 7, 0, 0, 222),      // pc 2: r7 = 222 (caller callee-saved!)
+            enc(0x85, 0, 1, 0, 2),        // pc 3: call pc 6 (`rec_r6r7`, ret_pc = 4)
+            enc(0x0f, 0, 6, 0, 0),        // pc 4: r0 += r6 (must still be 111!)
+            enc(0x0f, 0, 7, 0, 0),        // pc 5: r0 += r7 (must still be 222!)
+            // Wait: put `exit` at pc 6? Let's shift `rec_r6r7` to pc 7!
+            enc(0x9d, 0, 0, 0, 0),        // pc 6: v3 return!
+            // pc 7..16: `rec_r6r7(r1 = depth_left)` — writes r6, r7, uses r10, calls itself!
+            enc(0xbf, 6, 1, 0, 0),        // pc 7: r6 = r1
+            enc(0xbf, 7, 1, 0, 0),        // pc 8: r7 = r1
+            enc(0x7b, 10, 6, -8, 0),      // pc 9: [r10-8] = r6 (loads Rcx = host_r10)
+            enc(0x15, 1, 0, 4, 0),        // pc 10: if r1 == 0 goto pc 15
+            enc(0x07, 1, 0, 0, -1),       // pc 11: r1 -= 1 (Pass 20C fallthrough inherits Rcx!)
+            enc(0x79, 2, 10, -8, 0),      // pc 12: r2 = [r10-8] (reuses propagated Rcx!)
+            enc(0x85, 0, 1, 0, -7),       // pc 13: call pc 7 (`rec_r6r7`, fault_pc = 13, ret_pc = 14)
+            enc(0x0f, 0, 6, 0, 0),        // pc 14: r0 += r6
+            enc(0x79, 7, 10, -8, 0),      // pc 15: r7 = [r10-8]
+            enc(0x0f, 0, 7, 0, 0),        // pc 16: r0 += r7
+            enc(0x9d, 0, 0, 0, 0),        // pc 17: v3 return
+        ]);
+        // Fix pc 3 relative imm: pc 3 + 1 + imm = 7 => imm = 3!
+        let mut text = text;
+        text[3 * 8..4 * 8].copy_from_slice(&enc(0x85, 0, 1, 0, 3));
+
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round20_tagged_push_and_ft_rcx", prog_e.machine_code_bytes());
+
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            // 2a. Normal execution within max_call_depth=4 (`r1 = 2`: call depth 0->1->2->3 OK!)
+            let mut regs = [0u64; 11];
+            regs[1] = 2;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "20B-ok {tag}");
+            // rec(0)=0, rec(1)=1+1=2, rec(2)=2+2+2=6, + 111 + 222 = 339!
+            assert_eq!(ctx.regs[0], 339, "20B-ok r0 {tag}");
+            assert_eq!(ctx.regs[6], 111, "20B-ok caller r6 {tag}");
+            assert_eq!(ctx.regs[7], 222, "20B-ok caller r7 {tag}");
+
+            // 2b. CallDepthExceeded (`r1 = 3`: depth 3 tries call at pc 13 -> MUST strip high tag & report exact fault_pc = 13!)
+            let mut regs_d = [0u64; 11];
+            regs_d[1] = 3;
+            regs_d[10] = 0x2_0000_1000;
+            let mut ctx_d = SbpfJitContext::new_for_invoke(500, 0, &regs_d);
+            ctx_d.fixed_regions[2] = ctx.fixed_regions[2];
+            ctx_d.stack_bias = ctx.stack_bias;
+            let rc_d = unsafe {
+                prog.run_with_text(&mut ctx_d, 0, &text, &is_sys, &lookup, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_d, SbpfExitCode::CallDepthExceeded, "20B-depth {tag}");
+            assert_eq!(ctx_d.next_pc, 13, "20B-depth {tag} MUST strip frame tag to report exact fault_pc=13!");
+
+            // 2c. Mid-callee OOC (`cu = 18` with `r1 = 2` -> OOC inside tagged R6R7 frame -> exact materialization!)
+            let mut ctx_ooc = SbpfJitContext::new_for_invoke(18, 0, &regs);
+            ctx_ooc.fixed_regions[2] = ctx.fixed_regions[2];
+            ctx_ooc.stack_bias = ctx.stack_bias;
+            let rc_ooc = unsafe {
+                prog.run_with_text(&mut ctx_ooc, 0, &text, &is_sys, &lookup, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute, "20B-ooc {tag}");
+            assert_eq!(ctx_ooc.cu_remaining, 0, "20B-ooc {tag} exact 0 CU");
+        }
+    }
+}

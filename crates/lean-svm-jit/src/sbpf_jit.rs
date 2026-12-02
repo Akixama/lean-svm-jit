@@ -337,7 +337,37 @@ const LBL_MATERIALIZE_R6R7: u32 = 40;
 const LBL_PUSH_LEAF_FROM_SLOT: u32 = 41;
 const LBL_PUSH_R6R7R8_HELPER: u32 = 42;
 const LBL_MATERIALIZE_R6R7R8: u32 = 43;
-const NUM_GLOBAL_LBLS: usize = 44;
+const LBL_RCE_MISS_RET: u32 = 44;
+const LBL_RCE_R_7: u32 = 45;
+const LBL_RCE_R_15: u32 = 46;
+const LBL_RCE_R_23: u32 = 47;
+const LBL_RCE_R_31: u32 = 48;
+const LBL_RCE_R_39: u32 = 49;
+const LBL_RCE_W_7: u32 = 50;
+const LBL_RCE_W_15: u32 = 51;
+const LBL_RCE_W_23: u32 = 52;
+const LBL_RCE_W_31: u32 = 53;
+const LBL_RCE_W_39: u32 = 54;
+const NUM_GLOBAL_LBLS: usize = 55;
+
+/// Return the specialized `Rcx`-preserving RCE helper label for common Rust ABI object spans
+/// (`span ∈ {8, 16, 24, 32, 40}`, i.e. `span_m1 ∈ {7, 15, 23, 31, 39}`), or `None` for generic RCE.
+#[inline(always)]
+fn specialized_rce_helper(span_m1: u32, is_store: bool) -> Option<u32> {
+    match (is_store, span_m1) {
+        (false, 7) => Some(LBL_RCE_R_7),
+        (false, 15) => Some(LBL_RCE_R_15),
+        (false, 23) => Some(LBL_RCE_R_23),
+        (false, 31) => Some(LBL_RCE_R_31),
+        (false, 39) => Some(LBL_RCE_R_39),
+        (true, 7) => Some(LBL_RCE_W_7),
+        (true, 15) => Some(LBL_RCE_W_15),
+        (true, 23) => Some(LBL_RCE_W_23),
+        (true, 31) => Some(LBL_RCE_W_31),
+        (true, 39) => Some(LBL_RCE_W_39),
+        _ => None,
+    }
+}
 
 /// High-bit tags stored in `JitCallFrame.return_pc` by shrink-wrapped push helpers (`Chow '88`)
 /// so specialized callees skip unnecessary `r6..r10` spills/reloads on the hot path and materialize
@@ -4691,6 +4721,106 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     ]);
 }
 
+/// Pass 20A: Specialized `Rcx`-preserving constant-span RCE resolver (`LBL_RCE_{R,W}_{7,15,23,31,39}`).
+///
+/// Uses ONLY scratch `Rax` & `Rdx` (never clobbers `Rcx = cached host_r10`, guest `r0..r9`, or `R15`!),
+/// eliminates `MovImm32(Rdx, span_m1)` at every matching call site, and executes the exact same 12-insn
+/// Fixed / 16-insn L1 fast paths as generic `LBL_RCE_RESOLVE_{R,W}`!
+///
+/// - Input: `Rax = lo_vm`, `R15 = ctx`.
+/// - Hit: `Rax = host_ptr(lo_vm) + span_m1` (non-zero, `ZF = 0`). Call site uses `[rax + (off - min_off - span_m1)]`.
+/// - Miss: jumps to shared `LBL_RCE_MISS_RET` (`Rax = 0`, `ZF = 1`).
+/// Formally proved in `Tier2RceLeafProofs.r20_rce_specialized_span_shifted_ptr_exact`.
+fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: i32, lbl: u32) {
+    debug_assert!(span_m1 >= 0 && span_m1 <= 127);
+    e.define_hot(lbl);
+    let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
+    let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
+    let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
+
+    let fixed_miss_undo = e.fresh_local();
+    let fixed_miss = e.fresh_local();
+    let try_l1 = e.fresh_local();
+    let l1_miss_undo = e.fresh_local();
+    let l1_miss = e.fresh_local();
+
+    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 Rcx clobber!
+    e.emit_hot_all(&[
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 27),
+        X64Insn::CmpImm64(Reg::Rdx, 128),
+    ]);
+    e.jcc_hot(Cond::Ae, try_l1);
+    e.emit_hot_all(&[
+        X64Insn::AndImm64(Reg::Rdx, 0x60),
+        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
+    ]);
+    e.jcc_hot(Cond::B, fixed_miss);
+    e.emit_hot_all(&[
+        X64Insn::AddImm64(Reg::Rax, span_m1),
+        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax),
+    ]);
+    e.jcc_hot(Cond::Be, fixed_miss_undo);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF + 24),
+        X64Insn::Ret,
+    ]);
+
+    e.define_hot(fixed_miss_undo);
+    e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
+    e.define_hot(fixed_miss);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 27),
+    ]);
+
+    // 2. L1 account TLB (`Rdx = lo_vm >> 27`): 16 insns, 0 Rcx clobber!
+    e.define_hot(try_l1);
+    e.emit_hot_all(&[
+        X64Insn::ShlImm64(Reg::Rdx, 4),
+        X64Insn::Ror64Imm(Reg::Rax, 15),
+        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::Rol64Imm(Reg::Rax, 15),
+        X64Insn::AndImm64(Reg::Rdx, 0x7E0),
+        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
+    ]);
+    e.jcc_hot(Cond::B, l1_miss);
+    e.emit_hot_all(&[
+        X64Insn::AddImm64(Reg::Rax, span_m1),
+        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l1_len_off, Reg::Rax),
+    ]);
+    e.jcc_hot(Cond::Be, l1_miss_undo);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF + 24),
+        X64Insn::Ret,
+    ]);
+
+    e.define_hot(l1_miss_undo);
+    e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
+    e.define_hot(l1_miss);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 2),
+        X64Insn::Ror64Imm(Reg::Rax, 8),
+        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::Rol64Imm(Reg::Rax, 8),
+        X64Insn::AndImm64(Reg::Rdx, 0x7E0),
+        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
+    ]);
+    e.jcc_hot(Cond::B, LBL_RCE_MISS_RET);
+    e.emit_hot_all(&[
+        X64Insn::AddImm64(Reg::Rax, span_m1),
+        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l2_len_off, Reg::Rax),
+    ]);
+    e.jcc_hot(Cond::Be, LBL_RCE_MISS_RET);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF + 24),
+        X64Insn::Ret,
+    ]);
+}
+
 /// Emit all shared helpers (~2.1 KiB) once at offset 0 so every block call/jump resolves backward
 /// immediately with **zero fixups** and **zero per-block/per-mem cold stubs**.
 fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_dispatch: bool) {
@@ -4847,6 +4977,25 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     emit_loop_resolve_region_helper_hot(e);
     emit_rce_resolve_fast_hot(e, false);
     emit_rce_resolve_fast_hot(e, true);
+    e.define_hot(LBL_RCE_MISS_RET);
+    e.emit_hot_all(&[
+        X64Insn::XorRR32(Reg::Rax, Reg::Rax),
+        X64Insn::Ret,
+    ]);
+    for &(is_store, span_m1, lbl) in &[
+        (false, 7, LBL_RCE_R_7),
+        (false, 15, LBL_RCE_R_15),
+        (false, 23, LBL_RCE_R_23),
+        (false, 31, LBL_RCE_R_31),
+        (false, 39, LBL_RCE_R_39),
+        (true, 7, LBL_RCE_W_7),
+        (true, 15, LBL_RCE_W_15),
+        (true, 23, LBL_RCE_W_23),
+        (true, 31, LBL_RCE_W_31),
+        (true, 39, LBL_RCE_W_39),
+    ] {
+        emit_rce_resolve_span_fast_hot(e, is_store, span_m1, lbl);
+    }
 
     // Syscall helper (dynamically 16-byte aligns `rsp` before calling host trampoline).
     // System V AMD64 preserves callee-saved `rbx, r12, r13, r14, [rbp-48]` (`r6..r10`), `ctx.cb_kind`
@@ -4950,11 +5099,13 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(depth_trap);
             e.emit_hot_all(&[
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::MovRR32(Reg::Rax, Reg::Rax), // strip any high-bit shrink-wrap frame tag
                 X64Insn::SubImm64(Reg::Rax, 1),
             ]);
             e.jmp_hot(LBL_TRAP_DEPTH);
 
-            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 8 insns!
+            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 7 insns!
+            // Pass 20B: caller passes `Rax = ret_pc | LEAF_FRAME_TAG` (1-insn `Store64` vs 2 stores!).
             e.define_hot(LBL_PUSH_LEAF_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
@@ -4963,8 +5114,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             ]);
             e.jcc_hot(Cond::Ae, depth_trap);
             e.emit_hot_all(&[
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (LEAF_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5016,8 +5166,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.jcc_hot(Cond::Ae, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (R6ONLY_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5070,8 +5219,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (NOR69_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5112,8 +5260,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (R6STACK_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5156,8 +5303,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (R6R7_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5200,8 +5346,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                X64Insn::StoreMemImm32(Reg::Rdx, 44, (R6R7R8_FRAME_TAG >> 32) as i32),
+                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -6426,9 +6571,11 @@ fn emit_jcc(
                         e.emit_cold_all(&[
                             X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
                             X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                            X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                            X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                         ]);
                         e.call_cold(LBL_PUSH_NOR69_HELPER);
-                        e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                        e.emit_cold_all(&[X64Insn::MovImm64(Reg::Rax, (thunk_exit_pc as u64) | LEAF_FRAME_TAG)]);
                         e.call_cold(LBL_PUSH_LEAF_HELPER);
                     } else {
                         e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
@@ -7914,26 +8061,30 @@ fn emit_sbpf_insn(
                     emit_native_call(e, target_pc, pc + 1, fallthrough_pc);
                     return (1, true);
                 }
-                unsafe {
-                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
-                }
-                let push_lbl = if e.eager
+                let (push_lbl, frame_tag) = if e.eager
                     && cfg.max_call_depth > 1
                     && cfg.max_call_depth <= 64
                     && target_pc < e.num_slots
                 {
                     match e.callee_entry_kind(target_pc) {
-                        CalleeFrameKind::PureLeaf => LBL_PUSH_LEAF_HELPER,
-                        CalleeFrameKind::R6Only => LBL_PUSH_R6ONLY_HELPER,
-                        CalleeFrameKind::NoR69 => LBL_PUSH_NOR69_HELPER,
-                        CalleeFrameKind::R6Stack => LBL_PUSH_R6STACK_HELPER,
-                        CalleeFrameKind::R6R7 => LBL_PUSH_R6R7_HELPER,
-                        CalleeFrameKind::R6R7R8 => LBL_PUSH_R6R7R8_HELPER,
-                        CalleeFrameKind::Full => LBL_PUSH_FRAME_HELPER,
+                        CalleeFrameKind::PureLeaf => (LBL_PUSH_LEAF_HELPER, LEAF_FRAME_TAG),
+                        CalleeFrameKind::R6Only => (LBL_PUSH_R6ONLY_HELPER, R6ONLY_FRAME_TAG),
+                        CalleeFrameKind::NoR69 => (LBL_PUSH_NOR69_HELPER, NOR69_FRAME_TAG),
+                        CalleeFrameKind::R6Stack => (LBL_PUSH_R6STACK_HELPER, R6STACK_FRAME_TAG),
+                        CalleeFrameKind::R6R7 => (LBL_PUSH_R6R7_HELPER, R6R7_FRAME_TAG),
+                        CalleeFrameKind::R6R7R8 => (LBL_PUSH_R6R7R8_HELPER, R6R7R8_FRAME_TAG),
+                        CalleeFrameKind::Full => (LBL_PUSH_FRAME_HELPER, 0),
                     }
                 } else {
-                    LBL_PUSH_FRAME_HELPER
+                    (LBL_PUSH_FRAME_HELPER, 0)
                 };
+                if frame_tag != 0 {
+                    e.emit_hot(X64Insn::MovImm64(Reg::Rax, ((pc + 1) as u64) | frame_tag));
+                } else {
+                    unsafe {
+                        e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                    }
+                }
                 e.call_hot(push_lbl);
                 if cfg.max_call_depth > 1 {
                     if target_pc < e.num_slots {
@@ -10093,9 +10244,11 @@ fn emit_block_body(
                                 e.emit_cold_all(&[
                                     X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
                                     X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                    X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                                    X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                 ]);
                                 e.call_cold(LBL_PUSH_NOR69_HELPER);
-                                e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                                e.emit_cold_all(&[X64Insn::MovImm64(Reg::Rax, (thunk_exit_pc as u64) | LEAF_FRAME_TAG)]);
                                 e.call_cold(LBL_PUSH_LEAF_HELPER);
                             } else {
                                 e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
@@ -10423,9 +10576,11 @@ fn emit_block_body(
                                     e.emit_cold_all(&[
                                         X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
                                         X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                        X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                                        X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                     ]);
                                     e.call_cold(LBL_PUSH_NOR69_HELPER);
-                                    e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                                    e.emit_cold_all(&[X64Insn::MovImm64(Reg::Rax, (thunk_exit_pc as u64) | LEAF_FRAME_TAG)]);
                                     e.call_cold(LBL_PUSH_LEAF_HELPER);
                                 } else {
                                     e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
@@ -10956,9 +11111,11 @@ fn emit_block_body(
                                             e.emit_cold_all(&[
                                                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
                                                 X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                                X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                                                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                             ]);
                                             e.call_cold(LBL_PUSH_NOR69_HELPER);
-                                            e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                                            e.emit_cold_all(&[X64Insn::MovImm64(Reg::Rax, (thunk_exit_pc as u64) | LEAF_FRAME_TAG)]);
                                             e.call_cold(LBL_PUSH_LEAF_HELPER);
                                         } else {
                                             e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
@@ -11123,7 +11280,7 @@ fn emit_block_body(
                                       span: u32,
                                       needs_write: bool,
                                       patches: &mut [u32],
-                                      cnt: &mut usize| {
+                                      cnt: &mut usize| -> (i32, bool) {
                     e.reserve_hot(64);
                     unsafe {
                         if min_off != 0 && min_off >= i32::MIN as i64 && min_off <= i32::MAX as i64 {
@@ -11144,15 +11301,24 @@ fn emit_block_body(
                                 *cnt += 1;
                             }
                         }
-                        e.fast_mov_imm32(Reg::Rdx, span - 1);
                     }
-                    e.call_hot(if needs_write {
-                        LBL_RCE_RESOLVE_W
+                    let span_m1 = span - 1;
+                    let (bias, preserves_rcx) = if let Some(spec_lbl) = specialized_rce_helper(span_m1, needs_write) {
+                        e.call_hot(spec_lbl);
+                        (span_m1 as i32, true)
                     } else {
-                        LBL_RCE_RESOLVE_R
-                    });
-                    // `LBL_RCE_RESOLVE_{R,W}` ALWAYS sets `ZF = (Rax == 0)` via `AddRegMem64` (hit)
-                    // or `XorRR32` (miss), and `Ret` preserves EFLAGS -> 0 `test rax, rax` needed!
+                        unsafe {
+                            e.fast_mov_imm32(Reg::Rdx, span_m1);
+                        }
+                        e.call_hot(if needs_write {
+                            LBL_RCE_RESOLVE_W
+                        } else {
+                            LBL_RCE_RESOLVE_R
+                        });
+                        (0, false)
+                    };
+                    // `LBL_RCE_RESOLVE_{R,W}` and `LBL_RCE_{R,W}_*` ALWAYS set `ZF = (Rax == 0)` via
+                    // `AddRegMemSib64` (hit) or `XorRR32` (miss), and `Ret` preserves EFLAGS -> 0 `test rax, rax`!
                     e.reserve_hot(8);
                     unsafe {
                         let po = (e.hot.len() + 2) as u32;
@@ -11160,12 +11326,14 @@ fn emit_block_body(
                         patches[*cnt] = po;
                         *cnt += 1;
                     }
+                    (bias, preserves_rcx)
                 };
 
                 let has_stack_alias = win.stack_alias_min < win.stack_alias_max;
-                if win.base_r2 != 0xFF {
+                let (rax_bias, rdx_bias, rcx_preserved) = if win.base_r2 != 0xFF {
                     // 2-base RCE: resolve `base_r2` -> `Push(Rax)`, resolve `base_r` -> `Rax`, `Pop(Rdx)`!
                     let const_span2 = (win.max_end2 - win.min_off2) as u32;
+                    let mut rcx_ok = true;
                     if has_stack_alias && win.needs_write2 {
                         emit_rce_stack_disjoint(
                             e,
@@ -11177,8 +11345,9 @@ fn emit_block_body(
                             &mut slow0_patches,
                             &mut slow0_cnt,
                         );
+                        rcx_ok = false;
                     }
-                    emit_rce_check(
+                    let (b2, p2) = emit_rce_check(
                         e,
                         win.base_r2,
                         win.min_off2,
@@ -11199,8 +11368,9 @@ fn emit_block_body(
                             &mut slow1_patches,
                             &mut slow1_cnt,
                         );
+                        rcx_ok = false;
                     }
-                    emit_rce_check(
+                    let (b1, p1) = emit_rce_check(
                         e,
                         win.base_r,
                         win.min_off,
@@ -11210,7 +11380,9 @@ fn emit_block_body(
                         &mut slow1_cnt,
                     );
                     e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+                    (b1, b2, rcx_ok && p1 && p2)
                 } else {
+                    let mut rcx_ok = true;
                     if has_stack_alias && win.needs_write {
                         emit_rce_stack_disjoint(
                             e,
@@ -11222,8 +11394,9 @@ fn emit_block_body(
                             &mut slow0_patches,
                             &mut slow0_cnt,
                         );
+                        rcx_ok = false;
                     }
-                    emit_rce_check(
+                    let (b1, p1) = emit_rce_check(
                         e,
                         win.base_r,
                         win.min_off,
@@ -11232,16 +11405,20 @@ fn emit_block_body(
                         &mut slow0_patches,
                         &mut slow0_cnt,
                     );
-                }
+                    (b1, 0, rcx_ok && p1)
+                };
 
-                // Fast RCE body: `[base_r+off]` -> `[rax+(off-min_off)]`, `[base_r2+off]` -> `[rdx+(off-min_off2)]`!
+                // Fast RCE body: `[base_r+off]` -> `[rax+(off-min_off-rax_bias)]`,
+                // `[base_r2+off]` -> `[rdx+(off-min_off2-rdx_bias)]`!
                 e.last_mem_rax = None;
-                e.rcx_is_host_r10 = false;
+                if !rcx_preserved {
+                    e.rcx_is_host_r10 = false;
+                }
                 e.zf_reg = None;
                 e.rce_base_reg = win.base_r;
-                e.rce_min_off = win.min_off as i32;
+                e.rce_min_off = (win.min_off as i32).wrapping_add(rax_bias);
                 e.rce_base_reg2 = win.base_r2;
-                e.rce_min_off2 = win.min_off2 as i32;
+                e.rce_min_off2 = (win.min_off2 as i32).wrapping_add(rdx_bias);
                 e.rce_end_pc = win.end_pc_excl;
                 e.rce_block_limit = limit;
                 e.rce_has_bypass = win.has_bypass;
@@ -12230,7 +12407,7 @@ fn emit_block_body(
                             if zero_push {
                                 e.call_hot(LBL_PUSH_LEAF_FROM_SLOT);
                                 if let Some(te) = thunk_exit {
-                                    e.emit_hot(X64Insn::MovImm32(Reg::Rax, te as u32));
+                                    e.emit_hot(X64Insn::MovImm64(Reg::Rax, (te as u64) | LEAF_FRAME_TAG));
                                     e.call_hot(LBL_PUSH_LEAF_HELPER);
                                 }
                             }
@@ -12276,6 +12453,12 @@ fn emit_block_body(
                                     CTX_FRAMES_PTR_OFF,
                                     if thunk_exit.is_some() { 96 } else { 48 },
                                 ));
+                            }
+                            if saved_rcx && !e.rcx_is_host_r10 {
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                                }
                             }
                             e.reserve_hot(8);
                             let ret_patch = (e.hot.len() + 1) as u32;
@@ -17489,10 +17672,13 @@ impl SbpfCompiledProgram {
         let mut hi = 0usize;
         let mut prev_ft_end: Option<usize> = None;
         let mut prev_zero_mask: u16 = 0;
+        let mut prev_ft_rcx_r10: bool = false;
         while hi < sc.hot_blocks.len() {
-            let (cur_prev_ft_end, cur_prev_zero_mask) = (prev_ft_end, prev_zero_mask);
+            let (cur_prev_ft_end, cur_prev_zero_mask, cur_prev_rcx_r10) =
+                (prev_ft_end, prev_zero_mask, prev_ft_rcx_r10);
             prev_ft_end = None;
             prev_zero_mask = 0;
+            prev_ft_rcx_r10 = false;
             let (start_pc, blk_end, blk_insns) = sc.hot_blocks[hi];
             // Wrapper-side fast path for detected `memcpy`/`memmove`/`memset`/`memcmp` wrappers:
             // emits ONE 0-push/pop entry in `e.hot` + cold OOC/depth slow body in `e.cold`
@@ -17556,6 +17742,10 @@ impl SbpfCompiledProgram {
                                     e.put4(0x49, 0x83, 0x07, pre_cu); // restore pre_cu
                                 }
                                 let depth_cold_off = e.hot.len() as u32;
+                                e.emit_hot_all(&[
+                                    X64Insn::MovImm64(Reg::Rcx, R6ONLY_FRAME_TAG),
+                                    X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                                ]);
                                 e.call_hot(LBL_PUSH_R6ONLY_HELPER);
                                 e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                                 e.stack_reg_off[10] = 0;
@@ -17596,7 +17786,7 @@ impl SbpfCompiledProgram {
                                 unsafe {
                                     e.put4(0x49, 0x83, 0x07, 2); // restore 2 CU
                                 }
-                                e.emit_hot(X64Insn::XorRR32(Reg::Rax, Reg::Rax));
+                                e.emit_hot(X64Insn::MovImm64(Reg::Rax, R6ONLY_FRAME_TAG));
                                 e.call_hot(LBL_PUSH_R6ONLY_HELPER);
                                 e.emit_hot_all(&[
                                     X64Insn::MovRR64(Reg::Rbx, Reg::R8),
@@ -17695,6 +17885,10 @@ impl SbpfCompiledProgram {
                                     e.put4(0x49, 0x83, 0x07, 4); // restore pre_cu
                                 }
                                 let depth_cold_off = e.hot.len() as u32;
+                                e.emit_hot_all(&[
+                                    X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                                    X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                                ]);
                                 e.call_hot(LBL_PUSH_NOR69_HELPER);
                                 e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                                 e.stack_reg_off[10] = 0;
@@ -17735,7 +17929,7 @@ impl SbpfCompiledProgram {
                                 unsafe {
                                     e.put4(0x49, 0x83, 0x07, 4); // restore 4 CU
                                 }
-                                e.emit_hot(X64Insn::XorRR32(Reg::Rax, Reg::Rax));
+                                e.emit_hot(X64Insn::MovImm64(Reg::Rax, NOR69_FRAME_TAG));
                                 e.call_hot(LBL_PUSH_NOR69_HELPER);
 
                                 // Slow block 2 (`post_pc..wrap_end`, canonical `NoR69` block ending in `ret`):
@@ -17819,6 +18013,10 @@ impl SbpfCompiledProgram {
                                 e.put4(0x49, 0x83, 0x07, k); // restore k CU
                             }
                             let depth_cold_off = e.hot.len() as u32;
+                            e.emit_hot_all(&[
+                                X64Insn::MovImm64(Reg::Rcx, LEAF_FRAME_TAG),
+                                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                            ]);
                             e.call_hot(LBL_PUSH_LEAF_HELPER);
                             e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                             e.stack_reg_off[10] = 0;
@@ -17942,6 +18140,10 @@ impl SbpfCompiledProgram {
                                 e.put4(0x49, 0x83, 0x07, sb_k); // restore sb_k CU
                             }
                             let depth_cold_off = e.hot.len() as u32;
+                            e.emit_hot_all(&[
+                                X64Insn::MovImm64(Reg::Rcx, LEAF_FRAME_TAG),
+                                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                            ]);
                             e.call_hot(LBL_PUSH_LEAF_HELPER);
                             e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                             e.stack_reg_off[10] = 0;
@@ -18082,6 +18284,10 @@ impl SbpfCompiledProgram {
                                 e.put4(0x49, 0x83, 0x07, total_k); // restore total_k CU
                             }
                             let depth_cold_off = e.hot.len() as u32;
+                            e.emit_hot_all(&[
+                                X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                                X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                            ]);
                             e.call_hot(LBL_PUSH_NOR69_HELPER);
                             e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                             e.stack_reg_off[10] = 0;
@@ -18429,6 +18635,19 @@ impl SbpfCompiledProgram {
             let use_imm8 = total_sb_insns <= 127;
             let (block_hot_off, k_patch_pos, blk_imm8) =
                 begin_streaming_block_ex(&mut e, start_pc, true, use_imm8);
+            // Pass 20C: Single-predecessor fallthrough `Rcx = host_r10` propagation.
+            // When `start_pc` is strictly unreachable via any branch, call, `callx`, or entry
+            // and immediately follows a non-terminated block that left `Rcx == host_r10`,
+            // `begin_streaming_block_ex` (`sub [r15], k; js`) preserves `Rcx`, so skip `[rbp-48]`!
+            if !has_callx
+                && !get_bit(&sc.branch_targets, start_pc)
+                && !get_bit(&sc.call_targets, start_pc)
+                && start_pc != entry_pc
+                && cur_prev_ft_end == Some(start_pc)
+                && cur_prev_rcx_r10
+            {
+                e.rcx_is_host_r10 = true;
+            }
             let ft = sc.hot_blocks.get(sb_hi_end + 1).map(|&(s, _, _)| s);
             if sb_hi_end > hi {
                 e.superblock_total_k = total_sb_insns;
@@ -18491,10 +18710,12 @@ impl SbpfCompiledProgram {
                     None,
                 )
             };
+            let mut did_materialize = false;
             if !terminated {
                 if e.callee_body_kind != CalleeFrameKind::Full
                     && (cur >= num_slots || e.callee_body_kind_at(cur) != e.callee_body_kind)
                 {
+                    did_materialize = true;
                     let mlbl = match e.callee_body_kind {
                         CalleeFrameKind::PureLeaf => LBL_MATERIALIZE_LEAF,
                         CalleeFrameKind::R6Only => LBL_MATERIALIZE_R6ONLY,
@@ -18534,7 +18755,7 @@ impl SbpfCompiledProgram {
                     e.flush_pending_side_exits();
                 }
             }
-            if !terminated && folded_exit.is_none() && ft == Some(cur) {
+            if !terminated && !did_materialize && folded_exit.is_none() && ft == Some(cur) {
                 let mut zm = 0u16;
                 for r in 0..10u8 {
                     if e.const_reg_val[r as usize] == Some(0) {
@@ -18543,6 +18764,7 @@ impl SbpfCompiledProgram {
                 }
                 prev_ft_end = Some(cur);
                 prev_zero_mask = zm;
+                prev_ft_rcx_r10 = e.rcx_is_host_r10;
             }
             hi = sb_hi_end + 1;
         }
@@ -18768,6 +18990,17 @@ impl SbpfCompiledProgram {
             (LBL_LOOP_RESOLVE_REGION, "LOOP_RESOLVE"),
             (LBL_RCE_RESOLVE_R, "RCE_RESOLVE_R"),
             (LBL_RCE_RESOLVE_W, "RCE_RESOLVE_W"),
+            (LBL_RCE_MISS_RET, "RCE_MISS_RET"),
+            (LBL_RCE_R_7, "RCE_R_7"),
+            (LBL_RCE_R_15, "RCE_R_15"),
+            (LBL_RCE_R_23, "RCE_R_23"),
+            (LBL_RCE_R_31, "RCE_R_31"),
+            (LBL_RCE_R_39, "RCE_R_39"),
+            (LBL_RCE_W_7, "RCE_W_7"),
+            (LBL_RCE_W_15, "RCE_W_15"),
+            (LBL_RCE_W_23, "RCE_W_23"),
+            (LBL_RCE_W_31, "RCE_W_31"),
+            (LBL_RCE_W_39, "RCE_W_39"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -19774,6 +20007,16 @@ impl SbpfCompiledProgram {
                 ("push_r6r7r8", LBL_PUSH_R6R7R8_HELPER),
                 ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
                 ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+                ("rce_r_7", LBL_RCE_R_7),
+                ("rce_r_15", LBL_RCE_R_15),
+                ("rce_r_23", LBL_RCE_R_23),
+                ("rce_r_31", LBL_RCE_R_31),
+                ("rce_r_39", LBL_RCE_R_39),
+                ("rce_w_7", LBL_RCE_W_7),
+                ("rce_w_15", LBL_RCE_W_15),
+                ("rce_w_23", LBL_RCE_W_23),
+                ("rce_w_31", LBL_RCE_W_31),
+                ("rce_w_39", LBL_RCE_W_39),
             ] {
                 let _ = writeln!(out, "helper={name},{}", h[lbl as usize]);
             }
@@ -19841,6 +20084,16 @@ impl SbpfCompiledProgram {
             ("push_r6r7r8", LBL_PUSH_R6R7R8_HELPER),
             ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
             ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+            ("rce_r_7", LBL_RCE_R_7),
+            ("rce_r_15", LBL_RCE_R_15),
+            ("rce_r_23", LBL_RCE_R_23),
+            ("rce_r_31", LBL_RCE_R_31),
+            ("rce_r_39", LBL_RCE_R_39),
+            ("rce_w_7", LBL_RCE_W_7),
+            ("rce_w_15", LBL_RCE_W_15),
+            ("rce_w_23", LBL_RCE_W_23),
+            ("rce_w_31", LBL_RCE_W_31),
+            ("rce_w_39", LBL_RCE_W_39),
         ] {
             let _ = writeln!(out, "helper={name},{}", rel_h(lbl));
         }

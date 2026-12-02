@@ -840,46 +840,114 @@ fn negative_mutation_7_tier1_branch_weakened_and_signed_cond() {
 
 #[test]
 fn negative_mutation_8_tier2_rce_oob_span_and_missing_write_check() {
-    // RCE window over `r1` offsets `[0, 16)` with BOTH a load (`[r1+0]`) and a store (`[r1+8]`):
-    let text = assemble(&[
+    let parse_named_helper = |art: &str, name: &str| -> i64 {
+        let pat = format!("helper={name},");
+        art.lines()
+            .find_map(|l| l.strip_prefix(&pat))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+
+    // Part A: Pass 20A specialized `LBL_RCE_W_15` (`[r1+0]` load + `[r1+8]` store, span = 16):
+    let text_spec = assemble(&[
         insn(0x79, 0, 1, 0, 0),     // pc 0: ldxdw r0, [r1+0]
         insn(0x7b, 1, 2, 8, 0),     // pc 1: stxdw [r1+8], r2
         insn(0x0f, 0, 2, 0, 0),     // pc 2: add64 r0, r2
         insn(0x95, 0, 0, 0, 0),     // pc 3: exit
     ]);
     let cfg = cfg_for(Version::V0);
+    let prog_spec = SbpfCompiledProgram::compile_with_mode(cfg, &text_spec, 0, false, &|_| false, &|_| None)
+        .expect("compile tier2 spec rce");
+    let art_spec = prog_spec.export_validation_artifact(&text_spec).expect("export spec");
+    let (ok0, stdout0, err0) = run_lean_validator(&art_spec);
+    assert!(ok0, "baseline spec RCE must pass: {err0}");
+    assert!(stdout0.contains("t2_rce=1/1"), "expected spec RCE verified, got: {stdout0}");
+
+    let blocks_s = parse_artifact_blocks(&art_spec);
+    let &(b0_off_s, _, _) = blocks_s.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
+    let orig_x64_s = hex_to_bytes(parse_artifact_field(&art_spec, "x64_hex"));
+    let old_hex_s = format!("x64_hex={}", parse_artifact_field(&art_spec, "x64_hex"));
+    let rce_w_15 = parse_named_helper(&art_spec, "rce_w_15");
+    let rce_w_7 = parse_named_helper(&art_spec, "rce_w_7");
+    let rce_r_15 = parse_named_helper(&art_spec, "rce_r_15");
+    assert!(rce_w_15 > 0 && rce_w_7 > 0 && rce_r_15 > 0);
+
+    // 8a-spec: redirect `call LBL_RCE_W_15` -> `call LBL_RCE_W_7` (too-small span 8 < 16!)
+    let mut x64_small = orig_x64_s.clone();
+    let mut patched_small = false;
+    for pos in (b0_off_s + 10)..x64_small.len().saturating_sub(5) {
+        if x64_small[pos] == 0xE8 {
+            let rel = i32::from_le_bytes(x64_small[pos + 1..pos + 5].try_into().unwrap()) as i64;
+            if (pos as i64) + 5 + rel == rce_w_15 {
+                let bad_rel = (rce_w_7 - ((pos as i64) + 5)) as i32;
+                x64_small[pos + 1..pos + 5].copy_from_slice(&bad_rel.to_le_bytes());
+                patched_small = true;
+                break;
+            }
+        }
+    }
+    assert!(patched_small, "failed to locate `call LBL_RCE_W_15`");
+    let mut_small = art_spec.replacen(&old_hex_s, &format!("x64_hex={}", bytes_to_hex(&x64_small)), 1);
+    let (ok_sm, _, err_sm) = run_lean_validator(&mut_small);
+    assert!(!ok_sm && err_sm.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for spec span 16->8, got ok={ok_sm} err='{err_sm}'");
+    println!("[Mutation 8a-spec / Tier 2 Spec RCE Span Too Small CAUGHT] {err_sm}");
+
+    // 8b-spec: redirect `call LBL_RCE_W_15` -> `call LBL_RCE_R_15` (missing CoW write check!)
+    let mut x64_scow = orig_x64_s;
+    let mut patched_scow = false;
+    for pos in (b0_off_s + 10)..x64_scow.len().saturating_sub(5) {
+        if x64_scow[pos] == 0xE8 {
+            let rel = i32::from_le_bytes(x64_scow[pos + 1..pos + 5].try_into().unwrap()) as i64;
+            if (pos as i64) + 5 + rel == rce_w_15 {
+                let bad_rel = (rce_r_15 - ((pos as i64) + 5)) as i32;
+                x64_scow[pos + 1..pos + 5].copy_from_slice(&bad_rel.to_le_bytes());
+                patched_scow = true;
+                break;
+            }
+        }
+    }
+    assert!(patched_scow, "failed to locate `call LBL_RCE_W_15` for CoW mutation");
+    let mut_scow = art_spec.replacen(&old_hex_s, &format!("x64_hex={}", bytes_to_hex(&x64_scow)), 1);
+    let (ok_sc, _, err_sc) = run_lean_validator(&mut_scow);
+    assert!(!ok_sc && err_sc.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for spec RCE missing write check, got ok={ok_sc} err='{err_sc}'");
+    println!("[Mutation 8b-spec / Tier 2 Spec RCE Missing Write/CoW Check CAUGHT] {err_sc}");
+
+    // Part B: Generic `LBL_RCE_RESOLVE_W` (`[r1+0]` load + `[r1+12]` store, span = 20, span-1 = 19):
+    let text = assemble(&[
+        insn(0x79, 0, 1, 0, 0),     // pc 0: ldxdw r0, [r1+0]
+        insn(0x7b, 1, 2, 12, 0),    // pc 1: stxdw [r1+12], r2
+        insn(0x0f, 0, 2, 0, 0),     // pc 2: add64 r0, r2
+        insn(0x95, 0, 0, 0, 0),     // pc 3: exit
+    ]);
     let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
-        .expect("compile tier2 rce");
+        .expect("compile tier2 generic rce");
     let art = prog.export_validation_artifact(&text).expect("export");
-    let (ok0, stdout0, err0) = run_lean_validator(&art);
-    assert!(ok0, "baseline RCE must pass: {err0}");
-    assert!(
-        stdout0.contains("t2_rce=1/1"),
-        "expected baseline RCE window verified, got: {stdout0}"
-    );
+    let (ok1, stdout1, err1) = run_lean_validator(&art);
+    assert!(ok1, "baseline generic RCE must pass: {err1}");
+    assert!(stdout1.contains("t2_rce=1/1"), "expected generic RCE window verified, got: {stdout1}");
 
     let blocks = parse_artifact_blocks(&art);
     let &(b0_off, _, _) = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
     let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
 
-    // 8a. Off-by-one RCE span mutation: locate `mov edx, 15` (`span - 1 = 15`: `BA 0F 00 00 00`) -> `mov edx, 14` (`BA 0E 00 00 00`)!
+    // 8a-gen: Off-by-one RCE span mutation: `mov edx, 19` -> `mov edx, 18`!
     let mut x64_span = orig_x64.clone();
     let mut patched_span = false;
     for pos in (b0_off + 10)..x64_span.len().saturating_sub(5) {
-        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &15u32.to_le_bytes() {
-            x64_span[pos + 1..pos + 5].copy_from_slice(&14u32.to_le_bytes());
+        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &19u32.to_le_bytes() {
+            x64_span[pos + 1..pos + 5].copy_from_slice(&18u32.to_le_bytes());
             patched_span = true;
             break;
         }
     }
-    assert!(patched_span, "failed to locate `mov edx, 15` (span-1) RCE immediate");
+    assert!(patched_span, "failed to locate `mov edx, 19` (span-1) RCE immediate");
     let mut_span = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_span)), 1);
     let (ok_s, _, err_s) = run_lean_validator(&mut_span);
     assert!(!ok_s && err_s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for off-by-one span, got ok={ok_s} err='{err_s}'");
     println!("[Mutation 8a / Tier 2 RCE Off-By-One Span CAUGHT] {err_s}");
 
-    // 8b. Missing CoW write check mutation: redirect `call LBL_RCE_RESOLVE_W` -> `call LBL_RCE_RESOLVE_R`!
+    // 8b-gen: Missing CoW write check mutation: redirect `call LBL_RCE_RESOLVE_W` -> `call LBL_RCE_RESOLVE_R`!
     let helpers_str = parse_artifact_field(&art, "helpers");
     let h_nums: Vec<i64> = helpers_str.split(',').map(|s| s.parse().unwrap()).collect();
     let rce_r = h_nums[8];

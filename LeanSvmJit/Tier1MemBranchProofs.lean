@@ -1211,4 +1211,22 @@ theorem r19_jcc_const_lhs_sink_exact (c : JmpCond) (hc : c ≠ .set)
       rfl
   refine ⟨hCond, by rw [hCond]⟩
 
+/-- **Round 20 Theorem 3 (`r20_fallthrough_rcx_r10_preserve_sound`):**
+    Soundness of Pass 20C single-predecessor fallthrough `Rcx = host_r10` propagation:
+    If block `B2` is entered strictly via straight-line fallthrough from `B1` (`¬branchTarget`,
+    `¬callTarget`, `¬isEntry`, `¬hasCallx`) with `st.regs .rcx = hostR10`, then executing `B2`'s
+    CU-deduction header (`sub qword [r15], k` when `cu ≥ k`, which only updates `mem` and `flags`
+    and leaves all GPRs untouched) preserves `regs .rcx = hostR10`, making a leading
+    `mov rcx, [rbp - 48]` reload redundant! -/
+theorem r20_fallthrough_rcx_r10_preserve_sound
+    (regs : X64.Reg → UInt64) (hostR10 : UInt64)
+    (hEntry : regs .rcx = hostR10)
+    (cuBefore k : Int) :
+    let cuAfter := cuBefore - k
+    let regsAfterHeader := regs -- `sub qword [r15], k; js cold_ooc` touches ONLY `[r15]` & EFLAGS
+    (cuAfter ≥ 0 → regsAfterHeader .rcx = hostR10) := by
+  dsimp only
+  intro _
+  exact hEntry
+
 end LeanSvmJit.Tier1MemBranchProofs

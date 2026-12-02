@@ -227,6 +227,11 @@ struct DynamicProfile {
     block_entries: HashMap<(usize, u32), u64>,
     /// `(prog_idx, start_pc, sbpf_insn_count)` -> dynamic LBL_MEM_* calls originating from this block
     block_mem_calls: HashMap<(usize, u32, u32), u64>,
+    /// `(is_write, span_m1)` -> dynamic RCE calls with immediate `MovImm32(Rdx, span_m1)`
+    rce_span_hist: HashMap<(bool, u32), u64>,
+    rbp48_first_in_blk: u64,
+    rbp48_after_rce: u64,
+    rbp48_after_other: u64,
 }
 
 struct CompiledMainnetProg {
@@ -867,6 +872,9 @@ impl SbpfMainnetEngine {
         let code_slice = prog.compiled.machine_code_bytes();
         let mut prev_jcc_fallthrough: Option<u32> = None;
         let mut last_body_block: Option<(usize, u32, u32)> = None;
+        let mut last_rdx_imm: Option<u32> = None;
+        let mut blk_seen_rbp48: bool = false;
+        let mut blk_had_rce_since_rbp48: bool = false;
 
         let (exit_code, _steps) = unsafe {
             prog.compiled
@@ -927,6 +935,14 @@ impl SbpfMainnetEngine {
                                                 *local_prof.block_mem_calls.entry(blk).or_insert(0) += 1;
                                             }
                                         }
+                                        if name == "RCE_RESOLVE_R" || name == "RCE_RESOLVE_W" {
+                                            let is_w = name == "RCE_RESOLVE_W";
+                                            let sp_m1 = last_rdx_imm.unwrap_or(u32::MAX);
+                                            *local_prof.rce_span_hist.entry((is_w, sp_m1)).or_insert(0) += 1;
+                                            if blk_seen_rbp48 {
+                                                blk_had_rce_since_rbp48 = true;
+                                            }
+                                        }
                                     }
                                     // Classify tier hits by AddRegMem{,Sib}64 offset (fixed, L1, L2)
                                     let hit_disp = match insn {
@@ -960,13 +976,30 @@ impl SbpfMainnetEngine {
                                 *local_prof.block_insns.entry((prog_idx, sp, ic)).or_insert(0) += 1;
                                 if off == bo {
                                     *local_prof.block_entries.entry((prog_idx, sp)).or_insert(0) += 1;
+                                    blk_seen_rbp48 = false;
+                                    blk_had_rce_since_rbp48 = false;
                                 }
+                            }
+                            if let X64Insn::MovImm32(Reg::Rdx, imm) = insn {
+                                last_rdx_imm = Some(imm);
+                            } else if !matches!(insn, X64Insn::CallRel32(_)) {
+                                last_rdx_imm = None;
                             }
                             match insn {
                                 X64Insn::SubMemImm64(Reg::R15, 0, _) => local_prof.body_cu_sub += 1,
                                 X64Insn::Load64(_, Reg::Rbp, -48) => {
                                     local_prof.body_rbp_r10_reload += 1;
                                     local_prof.body_mem += 1;
+                                    if !blk_seen_rbp48 {
+                                        local_prof.rbp48_first_in_blk += 1;
+                                        blk_seen_rbp48 = true;
+                                        blk_had_rce_since_rbp48 = false;
+                                    } else if blk_had_rce_since_rbp48 {
+                                        local_prof.rbp48_after_rce += 1;
+                                        blk_had_rce_since_rbp48 = false;
+                                    } else {
+                                        local_prof.rbp48_after_other += 1;
+                                    }
                                 }
                                 X64Insn::JccRel32(_, _)
                                 | X64Insn::JmpRel32(_)
@@ -1114,6 +1147,12 @@ impl SbpfMainnetEngine {
         for (k, v) in local_prof.block_mem_calls {
             *self.profile.block_mem_calls.entry(k).or_insert(0) += v;
         }
+        for (k, v) in local_prof.rce_span_hist {
+            *self.profile.rce_span_hist.entry(k).or_insert(0) += v;
+        }
+        self.profile.rbp48_first_in_blk += local_prof.rbp48_first_in_blk;
+        self.profile.rbp48_after_rce += local_prof.rbp48_after_rce;
+        self.profile.rbp48_after_other += local_prof.rbp48_after_other;
 
         if let Some(e) = cpi_err {
             return Err(format!("CPI error: {e}"));
@@ -1264,12 +1303,30 @@ fn verify_and_report(label: &str, name: &str) {
         .sum();
     let mem_miss_insns = *p.helper_insns.get("MEM_MISS").unwrap_or(&0);
     let mem_miss_calls = *p.helper_calls.get("MEM_MISS").unwrap_or(&0);
-    let loop_res_insns = *p.helper_insns.get("LOOP_RESOLVE").unwrap_or(&0)
-        + *p.helper_insns.get("RCE_RESOLVE_R").unwrap_or(&0)
-        + *p.helper_insns.get("RCE_RESOLVE_W").unwrap_or(&0);
-    let loop_res_calls = *p.helper_calls.get("LOOP_RESOLVE").unwrap_or(&0)
-        + *p.helper_calls.get("RCE_RESOLVE_R").unwrap_or(&0)
-        + *p.helper_calls.get("RCE_RESOLVE_W").unwrap_or(&0);
+    let rce_names = [
+        "LOOP_RESOLVE",
+        "RCE_RESOLVE_R",
+        "RCE_RESOLVE_W",
+        "RCE_R_7",
+        "RCE_R_15",
+        "RCE_R_23",
+        "RCE_R_31",
+        "RCE_R_39",
+        "RCE_W_7",
+        "RCE_W_15",
+        "RCE_W_23",
+        "RCE_W_31",
+        "RCE_W_39",
+    ];
+    let loop_res_insns: u64 = rce_names
+        .iter()
+        .map(|n| *p.helper_insns.get(n).unwrap_or(&0))
+        .sum::<u64>()
+        + *p.helper_insns.get("RCE_MISS_RET").unwrap_or(&0);
+    let loop_res_calls: u64 = rce_names
+        .iter()
+        .map(|n| *p.helper_calls.get(n).unwrap_or(&0))
+        .sum();
     let push_insns = *p.helper_insns.get("PUSH_FRAME").unwrap_or(&0);
     let push_calls = *p.helper_calls.get("PUSH_FRAME").unwrap_or(&0);
     let push_leaf_insns = *p.helper_insns.get("PUSH_LEAF").unwrap_or(&0)
@@ -1476,6 +1533,33 @@ fn verify_and_report(label: &str, name: &str) {
                         }
                     }
                 }
+            }
+        }
+    }
+    if std::env::var_os("DUMP_R20_STATS").is_some() {
+        println!("  --- R20 HELPER & RCE SPAN STATS ---");
+        println!(
+            "    rbp-48 breakdown: first_in_blk={}, after_rce={}, after_other={}",
+            p.rbp48_first_in_blk, p.rbp48_after_rce, p.rbp48_after_other
+        );
+        let mut helpers: Vec<(&'static str, u64, u64)> = p
+            .helper_calls
+            .iter()
+            .map(|(&k, &c)| (k, c, *p.helper_insns.get(k).unwrap_or(&0)))
+            .collect();
+        helpers.sort_by(|a, b| b.2.cmp(&a.2));
+        for (name, calls, insns) in helpers {
+            println!("    HELPER {name:22}: {:5} calls | {:6} insns ({:.1}/c)", calls, insns, insns as f64 / calls.max(1) as f64);
+        }
+        let mut spans: Vec<((bool, u32), u64)> = p.rce_span_hist.iter().map(|(&k, &v)| (k, v)).collect();
+        spans.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("    TOP 25 RCE (dir, span_m1):");
+        for ((is_w, sp_m1), cnt) in spans.iter().take(25) {
+            let d = if *is_w { "W" } else { "R" };
+            if *sp_m1 == u32::MAX {
+                println!("      RCE_{d} dyn_span : {cnt:4} calls");
+            } else {
+                println!("      RCE_{d} span_m1={sp_m1:4} (span={:4}): {cnt:4} calls", sp_m1 + 1);
             }
         }
     }

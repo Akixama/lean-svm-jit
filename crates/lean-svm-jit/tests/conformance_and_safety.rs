@@ -722,4 +722,63 @@ fn prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance() {
             assert_eq!(rc_bw, SbpfExitCode::AccessViolation, "RCE OOB store {tier} {bad_addr:#x} MUST reject!");
         }
     }
+
+    // 3. Test generic `emit_rce_resolve_fast_hot` (20B non-specialized span: `[r1+0]` + `[r1+12]`)
+    //    AND specialized 32B/40B `emit_rce_resolve_span_fast_hot` across Fixed/L1/L2 + RO + OOB!
+    for &(span_len, off2) in &[(20u64, 12i16), (32u64, 24i16)] {
+        let g_ld_text: Vec<u8> = [
+            enc(0x79, 0, 1, 0, 0),
+            enc(0x79, 3, 1, off2, 0),
+            enc(0x0f, 0, 3, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let g_st_text: Vec<u8> = [
+            enc(0x7b, 1, 2, 0, 0),
+            enc(0x7b, 1, 2, off2, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let g_ld = SbpfCompiledProgram::compile(cfg, &g_ld_text, 0, &|_| false, &|_| None).unwrap();
+        let g_st = SbpfCompiledProgram::compile(cfg, &g_st_text, 0, &|_| false, &|_| None).unwrap();
+
+        for &(tier, base, len, writable) in &[
+            ("fixed_ro", V_RO_FIXED, 64u64, false),
+            ("fixed_rw", V_RW_FIXED, 64u64, true),
+            ("l1_rw", V_RW_L1, 64u64, true),
+            ("l1_ro", V_RO_L1, 64u64, false),
+            ("l2_rw", V_RW_L2, 32u64, true),
+            ("l2_ro", V_RO_L2, 32u64, false),
+        ] {
+            let ok_addr = base + len - span_len;
+            let mut ctx = make_ctx(ok_addr, 0xBEEF, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+            let (rc, _) = unsafe {
+                g_ld.run_with_text_counted(&mut ctx, 0, &g_ld_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "RCE span={span_len} load {tier} exact boundary must hit");
+            assert_eq!(ctx.slow_mem_calls, 0);
+
+            let mut ctx_w = make_ctx(ok_addr, 0xBEEF, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+            let (rc_w, _) = unsafe {
+                g_st.run_with_text_counted(&mut ctx_w, 0, &g_st_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+            };
+            if writable {
+                assert_eq!(rc_w, SbpfExitCode::Ok, "RCE span={span_len} store {tier} exact boundary must hit");
+                assert_eq!(ctx_w.slow_mem_calls, 0);
+            } else {
+                assert_eq!(rc_w, SbpfExitCode::AccessViolation, "RCE span={span_len} RO store {tier} MUST reject!");
+            }
+
+            let bad_addr = base + len - span_len + 1;
+            let mut ctx_b = make_ctx(bad_addr, 0xBEEF, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
+            let (rc_b, _) = unsafe {
+                g_ld.run_with_text_counted(&mut ctx_b, 0, &g_ld_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()
+            };
+            assert_eq!(rc_b, SbpfExitCode::AccessViolation, "RCE span={span_len} OOB load {tier} MUST reject!");
+        }
+    }
 }

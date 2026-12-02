@@ -2305,7 +2305,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         eligible := false
   if !eligible || !hasMemOrExt then return (false, false, false)
   for k in [:decArr.size] do
-    if (matchRceCheckPreamble h.rceR h.rceW decArr k).isSome then
+    if (matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers).isSome then
       return (false, false, false)
 
   let mut endIdx := decArr.size
@@ -2859,23 +2859,25 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
     `disp < 0` OR `disp + width > span` (off-by-one `max_off` too small!) OR any store
     inside a read-only `LBL_RCE_RESOLVE_R` window (missing CoW write check!). -/
 private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffsets)
-    (decArr : Array DecItem) : Except String Bool := do
-  if h.rceR == 0 && h.rceW == 0 then return false
+    (eh : ExtHelperOffsets) (decArr : Array DecItem) : Except String Bool := do
+  if h.rceR == 0 && h.rceW == 0 && eh.rceSpecHelpers.isEmpty then return false
   let mut foundRce := false
   let mut k : Nat := 0
-  let mut activeRax : Option (Nat × Bool) := none
-  let mut activeRdx : Option (Nat × Bool) := none
-  let mut pushedRax : Option (Nat × Bool) := none
+  -- `(span, bias, isWrite)`: `bias = 0` for generic `LBL_RCE_RESOLVE_{R,W}`, `bias = -K` for `LBL_RCE_{R,W}_K`!
+  let mut activeRax : Option (Nat × Int × Bool) := none
+  let mut activeRdx : Option (Nat × Int × Bool) := none
+  let mut pushedRax : Option (Nat × Int × Bool) := none
   let mut bypassDepth : Nat := 0
   while k < decArr.size do
     let (ioff, xi, _) := decArr[k]!
-    if let some (_, _, span, isW, slowTgt, nextK) := matchRceCheckPreamble h.rceR h.rceW decArr k then
+    if let some (_, _, span, bias, isW, slowTgt, nextK) :=
+        matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers then
       if span == 0 then
         throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} RCE check has span=0"
       if slowTgt ≥ usedBytes then
         throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} RCE slow target {slowTgt} >= used_bytes={usedBytes}"
       foundRce := true
-      activeRax := some (span, isW)
+      activeRax := some (span, bias, isW)
       k := nextK
       continue
     match xi with
@@ -2900,15 +2902,17 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
     | _ =>
       if let some (base, disp, w, isStore) := memAccessMeta xi then
         if base == .rax then
-          if let some (span, isW) := activeRax then
-            if disp.toInt < 0 || disp.toInt + (w.bytes.toNat : Int) > (span : Int) then
-              throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} unguarded [rax+{disp.toInt}] width={w.bytes.toNat} exceeds RCE span={span} ({repr xi})"
+          if let some (span, bias, isW) := activeRax then
+            let effDisp : Int := disp.toInt - bias
+            if effDisp < 0 || effDisp + (w.bytes.toNat : Int) > (span : Int) then
+              throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} unguarded [rax+{disp.toInt}] (eff={effDisp}) width={w.bytes.toNat} exceeds RCE span={span} ({repr xi})"
             if isStore && !isW then
               throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} store to [rax+{disp.toInt}] inside read-only RCE_RESOLVE_R window ({repr xi})"
         else if base == .rdx then
-          if let some (span2, isW2) := activeRdx then
-            if disp.toInt < 0 || disp.toInt + (w.bytes.toNat : Int) > (span2 : Int) then
-              throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} unguarded [rdx+{disp.toInt}] width={w.bytes.toNat} exceeds RCE2 span={span2} ({repr xi})"
+          if let some (span2, bias2, isW2) := activeRdx then
+            let effDisp2 : Int := disp.toInt - bias2
+            if effDisp2 < 0 || effDisp2 + (w.bytes.toNat : Int) > (span2 : Int) then
+              throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} unguarded [rdx+{disp.toInt}] (eff={effDisp2}) width={w.bytes.toNat} exceeds RCE2 span={span2} ({repr xi})"
             if isStore && !isW2 then
               throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} store to [rdx+{disp.toInt}] inside read-only RCE_RESOLVE_R window ({repr xi})"
       if let some wr := prodWrittenReg? xi then
@@ -3064,7 +3068,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
     let _ ← checkMemHelperCallSites i bo sp art.helperOffs decArr
 
     -- Tier 2: RCE hoisted range-check window bounds & CoW write check across ALL blocks (hot & cold-split)!
-    let hadRce ← checkBlockRceWindows i bo sp art.usedBytes art.helperOffs decArr
+    let hadRce ← checkBlockRceWindows i bo sp art.usedBytes art.helperOffs eh decArr
     if hadRce then
       tier2RceBlocks := tier2RceBlocks + 1
       tier2RceVerified := tier2RceVerified + 1

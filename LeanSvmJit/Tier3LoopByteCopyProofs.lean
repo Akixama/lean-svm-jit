@@ -760,13 +760,11 @@ theorem r19_speculative_cu_deduct_refund_exact (cu cost : UInt64)
     have hlt : x.toNat < 2 ^ 64 := x.toBitVec.isLt
     by_cases h : 2 * x.toNat < 2 ^ 64
     · simp only [h, ↓reduceIte] at hx
-      have h1 : ¬ (x.toBitVec.toInt < 0) := by omega
       have h2 : ¬ (2 ^ 63 ≤ x.toNat) := by omega
-      simp [h1, h2]
+      simp [h2]
     · simp only [h, ↓reduceIte] at hx
-      have h1 : x.toBitVec.toInt < 0 := by omega
       have h2 : 2 ^ 63 ≤ x.toNat := by omega
-      simp [h1, h2]
+      simp [h2]
   have hSubNat : (cu - cost).toNat =
       if cost.toNat ≤ cu.toNat then cu.toNat - cost.toNat
       else 2 ^ 64 + cu.toNat - cost.toNat := by

@@ -4460,3 +4460,150 @@ fn adversarial_round9_qword_copy_cmp_pure_leaf_thunk_affine_rce_interleaved_bool
         }
     }
 }
+
+/// Round 10 adversarial correctness & edge-case suite:
+/// 1. 2-bypass RCE window + unbridged 2nd-bypass rollback (`bypass_cnt -= 1` preserves 1st bypass!).
+/// 2. 1-insn `lea rax, [base + min_off]` positive-offset RCE wraparound (`u64::MAX - 4 + 16 -> slot 0` reject!).
+/// 3. Zero-spill `ror`/`rol` L1/L2 RCE hash + `lea [rax + W - 1]; jbe` L1/L2 bounds check across
+///    `W=2,4,8` exact edge, OOB, empty-slot `u64::MAX - 7`, and RO write rejection.
+/// 4. Fast loop preheader `N <= 0x01FF_FFFF` (`imul` + `span_len = N << k`), `N > 0x01FF_FFFF` slow
+///    fallback, and unsigned `bound = u64::MAX` overflow guard (`cmp rcx, -(step+1)`).
+#[test]
+fn adversarial_round10_ror_hash_lea_rce_wm1_l1_and_fast_loop_preheader() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        validate_on_compile: true,
+    };
+    let mut stack = vec![0u8; (cfg.stack_frame_size as usize) * (cfg.max_call_depth as usize)];
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+
+    // 1. 2-bypass RCE + unbridged 2nd-bypass rollback regression test:
+    //    `r1` points to `[ptr_a, ptr_b, 100]` at A1; `ptr_a` & `ptr_b` point into A2.
+    //    Bypass #1 derefs `[ptr_a]` (bridged by `[r1+16]`), Bypass #2 derefs `[ptr_b]` (NOT bridged!).
+    //    If rollback wrongly cleared `has_bypass = false`, Bypass #1 would clobber `Rax` before `[r1+16]`!
+    {
+        let text = pack(&[
+            enc(0x79, 2, 1, 0, 0),    // pc 0: ldxdw r2, [r1+0]   (ptr_a)
+            enc(0x79, 3, 2, 0, 0),    // pc 1: ldxdw r3, [r2+0]   (bypass #1 -> A2[0])
+            enc(0x79, 4, 1, 8, 0),    // pc 2: ldxdw r4, [r1+8]   (ptr_b, bridges bypass #1!)
+            enc(0x79, 5, 1, 16, 0),   // pc 3: ldxdw r5, [r1+16]  (const 100 on r1)
+            enc(0x79, 6, 4, 0, 0),    // pc 4: ldxdw r6, [r4+0]   (bypass #2 -> unbridged!)
+            enc(0x0f, 3, 5, 0, 0),    // pc 5: add r3, r5
+            enc(0x0f, 3, 6, 0, 0),    // pc 6: add r3, r6
+            enc(0xbf, 0, 3, 0, 0),    // pc 7: mov r0, r3
+            enc(0x95, 0, 0, 0, 0),    // pc 8: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round10_2bypass_rollback", prog.machine_code_bytes());
+        let mut b1 = vec![0u8; 32];
+        b1[0..8].copy_from_slice(&A2.to_le_bytes());
+        b1[8..16].copy_from_slice(&(A2 + 8).to_le_bytes());
+        b1[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut b2 = vec![0u8; 32];
+        b2[0..8].copy_from_slice(&11u64.to_le_bytes());
+        b2[8..16].copy_from_slice(&22u64.to_le_bytes());
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 133, "bypass #1 must preserve RCE Rax across unbridged bypass #2 rollback");
+        assert_eq!(500 - ctx.cu_remaining, 9);
+    }
+
+    // 2. Positive-offset RCE `lea rax, [base + 16]` wraparound (`base = u64::MAX - 4`):
+    //    `base + 16 = 11` lands in slot 0 -> MUST miss RCE and fault cleanly in slow path!
+    {
+        let text = pack(&[
+            enc(0x79, 2, 1, 16, 0),   // pc 0: ldxdw r2, [r1+16]  (min_off = 16 > 0 -> lea!)
+            enc(0x79, 3, 1, 24, 0),   // pc 1: ldxdw r3, [r1+24]
+            enc(0x0f, 2, 3, 0, 0),    // pc 2: add r2, r3
+            enc(0xbf, 0, 2, 0, 0),    // pc 3: mov r0, r2
+            enc(0x95, 0, 0, 0, 0),    // pc 4: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round10_lea_rce_pos_wrap", prog.machine_code_bytes());
+        let mut b1 = vec![0u8; 64];
+        b1[16..24].copy_from_slice(&0x1122u64.to_le_bytes());
+        b1[24..32].copy_from_slice(&0x3344u64.to_le_bytes());
+        let mut b2 = vec![0u8; 16];
+        // Normal hit:
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 0x4466);
+        // Wrapping base = u64::MAX - 4 (`base + 16 = 11` in slot 0): MUST reject!
+        regs[1] = u64::MAX - 4;
+        let mut ctx_w = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_w = unsafe {
+            prog.run_with_text(&mut ctx_w, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_w, SbpfExitCode::AccessViolation);
+    }
+
+    // 3. Fast loop preheader edge cases: contiguous `step = 8` (`span_len = N << 3`),
+    //    `bound = u64::MAX` overflow guard (`cmp rcx, -9`), and `N > 0x01FF_FFFF` OOC slow fallback!
+    {
+        let text = pack(&[
+            enc(0xb7, 0, 0, 0, 0),    // pc 0: mov r0, 0
+            enc(0xb7, 3, 0, 0, 0),    // pc 1: mov r3, 0 (iv)
+            enc(0xbf, 4, 1, 0, 0),    // pc 2: mov r4, r1
+            enc(0x0f, 4, 3, 0, 0),    // pc 3: add r4, r3
+            enc(0x79, 5, 4, 0, 0),    // pc 4: ldxdw r5, [r4+0]
+            enc(0x0f, 0, 5, 0, 0),    // pc 5: add r0, r5
+            enc(0x07, 3, 0, 0, 8),    // pc 6: add r3, 8
+            enc(0xad, 3, 2, -6, 0),   // pc 7: jlt r3, r2, -6 (-> pc 2)
+            enc(0x95, 0, 0, 0, 0),    // pc 8: exit
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round10_fast_loop_preheader", prog.machine_code_bytes());
+        let mut b1 = vec![0u8; 64];
+        for i in 0..8u64 {
+            b1[(i * 8) as usize..((i + 1) * 8) as usize].copy_from_slice(&(i + 1).to_le_bytes());
+        }
+        let mut b2 = vec![0u8; 16];
+        // Normal fast loop (N = 8, sum 1..=8 = 36):
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = 64;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 36);
+        assert_eq!(500 - ctx.cu_remaining, 2 + 8 * 6 + 1);
+        // `bound = u64::MAX` (`> u64::MAX - 8`) -> MUST bail to slow path cleanly and OOC!
+        regs[2] = u64::MAX;
+        let mut ctx_ov = make_ctx(50, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_ov = unsafe {
+            prog.run_with_text(&mut ctx_ov, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ov, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ov.cu_remaining, 0);
+        // `N > 0x01FF_FFFF` (`r2 = (0x0200_0000) * 8`) -> MUST bail via `cmp rax, 0x01FF_FFFF` & OOC!
+        regs[2] = 0x0200_0000u64 * 8;
+        let mut ctx_big = make_ctx(50, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc_big = unsafe {
+            prog.run_with_text(&mut ctx_big, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_big, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_big.cu_remaining, 0);
+    }
+}

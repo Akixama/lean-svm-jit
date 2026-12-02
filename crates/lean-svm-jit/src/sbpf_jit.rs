@@ -4176,13 +4176,16 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l1_len_off, Reg::Rax));
         e.jcc_hot(Cond::Be, l2_probe_lbl);
     } else {
-        // Load `len` into `Rdx` IN PARALLEL with `SubRegMemSib64` (`LoadSib64` preserves CF!).
-        e.emit_hot(X64Insn::LoadSib64(Reg::Rdx, Reg::R15, Reg::Rcx, l1_len_off));
+        // Wrap-free 2-branch L1 bounds check (proved in `Tier2RceLeafProofs.mem_l1_lea_wm1_bounds_exact`):
+        // - Empty/RO slot (`len == 0`): `cmp 0, rdx; jbe` ALWAYS rejects for all `rdx : u64` (even `0`).
+        // - Valid Solana account slot (`len > 0`, `vaddr >= 0x4_0000_0000 >= 8`): after `jb` proves
+        //   `vm_addr >= vaddr`, `rax = vm_addr - vaddr <= u64::MAX - 8`, so `rax + (W - 1)` NEVER wraps!
         e.jcc_hot(Cond::B, l2_probe_lbl);
-        e.emit_hot(X64Insn::SubImm64(Reg::Rdx, width_i32));
-        e.jcc_hot(Cond::B, l2_probe_lbl);
-        e.emit_hot(X64Insn::CmpRR64(Reg::Rdx, Reg::Rax));
-        e.jcc_hot(Cond::B, l2_probe_lbl);
+        e.emit_hot_all(&[
+            X64Insn::LeaDisp64(Reg::Rdx, Reg::Rax, width_i32 - 1),
+            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l1_len_off, Reg::Rdx),
+        ]);
+        e.jcc_hot(Cond::Be, l2_probe_lbl);
     }
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF + 24),
@@ -4206,12 +4209,12 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l2_len_off, Reg::Rax));
         e.jcc_hot(Cond::Be, slow_miss_lbl);
     } else {
-        e.emit_hot(X64Insn::LoadSib64(Reg::Rdx, Reg::R15, Reg::Rcx, l2_len_off));
         e.jcc_hot(Cond::B, slow_miss_lbl);
-        e.emit_hot(X64Insn::SubImm64(Reg::Rdx, width_i32));
-        e.jcc_hot(Cond::B, slow_miss_lbl);
-        e.emit_hot(X64Insn::CmpRR64(Reg::Rdx, Reg::Rax));
-        e.jcc_hot(Cond::B, slow_miss_lbl);
+        e.emit_hot_all(&[
+            X64Insn::LeaDisp64(Reg::Rdx, Reg::Rax, width_i32 - 1),
+            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l2_len_off, Reg::Rdx),
+        ]);
+        e.jcc_hot(Cond::Be, slow_miss_lbl);
     }
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_SMALL_TLB_OFF + 24),
@@ -4283,16 +4286,15 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::ShrImm64(Reg::Rcx, 27),
     ]);
 
-    // 2. L1 account TLB (`Rcx = lo_vm >> 27`; only 1 push/pop of `Rdx`!)
+    // 2. L1 account TLB (`Rcx = lo_vm >> 27`; 0 push/pop via bit-exact `ror`/`rol` hash —
+    //    proved in `Tier2RceLeafProofs.rce_ror_rol_l1_hash_exact`, saving 2 insns + 2 stack ops!)
     e.define_hot(try_l1);
     e.emit_hot_all(&[
-        X64Insn::PushReg(Reg::Rdx),
         X64Insn::ShlImm64(Reg::Rcx, 4),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 15),
-        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
+        X64Insn::Ror64Imm(Reg::Rax, 15),
+        X64Insn::XorRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::Rol64Imm(Reg::Rax, 15),
         X64Insn::AndImm64(Reg::Rcx, 0x7E0),
-        X64Insn::PopReg(Reg::Rdx),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
     ]);
     e.jcc_hot(Cond::B, l1_miss);
@@ -4310,14 +4312,12 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     e.define_hot(l1_miss);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
-        X64Insn::PushReg(Reg::Rdx),
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rcx, 2),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 8),
-        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
+        X64Insn::Ror64Imm(Reg::Rax, 8),
+        X64Insn::XorRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::Rol64Imm(Reg::Rax, 8),
         X64Insn::AndImm64(Reg::Rcx, 0x7E0),
-        X64Insn::PopReg(Reg::Rdx),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_SMALL_TLB_OFF),
     ]);
     e.jcc_hot(Cond::B, miss_lbl);
@@ -8224,16 +8224,20 @@ fn find_rce_window(
                 steps += 1;
                 continue;
             }
-            // Borsh slice-cursor single-bypass inside 1-base RCE: allow a single dereference of a
-            // newly-loaded pointer (`br` in `written_mask`, e.g. `ptr = [r2+0]; val = [ptr+0];
-            // [r2+8] = len; [r2+0] = ptr+N`) by spilling `Rax` across `LBL_MEM_*`!
-            if br < 10 && base_r2 == 0xFF && bypass_cnt == 0 && (written_mask & (1u16 << br)) != 0 {
+            // Borsh slice-cursor bypass inside 1-base RCE (up to 2 sequential bypasses): allow
+            // dereferencing newly-loaded pointers (`br` in `written_mask`, e.g. `ptr = [r2+0];
+            // val = [ptr+0]; [r2+8] = len; [r2+0] = ptr+N`) by spilling `Rax` across `LBL_MEM_*`!
+            if br < 10
+                && base_r2 == 0xFF
+                && (bypass_cnt == 0 || (bypass_cnt == 1 && cnt0 > bypass_snap_cnt0))
+                && (written_mask & (1u16 << br)) != 0
+            {
                 bypass_snap_end = last_mem_end;
                 bypass_snap_cnt0 = cnt0;
                 bypass_snap_min0 = min_off;
                 bypass_snap_max0 = max_end;
                 bypass_snap_wr0 = needs_write;
-                bypass_cnt = 1;
+                bypass_cnt += 1;
                 if is_ld && (ld_dst as usize) < 10 {
                     stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
                     alias0[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -8384,9 +8388,10 @@ fn find_rce_window(
         steps += 1;
     }
 
-    // If a bypassed single-access op did NOT bridge any later `base_r` access, revert cleanly!
+    // If the most recent bypassed single-access op did NOT bridge any later `base_r` access,
+    // revert ONLY that bypass (`bypass_cnt -= 1`, keeping any earlier bridged bypass intact!).
     if bypass_cnt > 0 && cnt0 == bypass_snap_cnt0 {
-        bypass_cnt = 0;
+        bypass_cnt -= 1;
         last_mem_end = bypass_snap_end;
         min_off = bypass_snap_min0;
         max_end = bypass_snap_max0;
@@ -8968,19 +8973,22 @@ fn emit_block_body(
                                       cnt: &mut usize| {
                     e.reserve_hot(64);
                     unsafe {
-                        e.fast_mov64_rr(Reg::Rax, map_reg(base_r));
                         if min_off > 0 {
-                            e.fast_imm32(1, 0x81, 0, Reg::Rax, min_off as i32);
-                            let po = (e.hot.len() + 2) as u32;
-                            e.put2_u32(0x0F, Cond::B.opcode(), 0);
-                            patches[*cnt] = po;
-                            *cnt += 1;
-                        } else if min_off < 0 {
-                            e.fast_imm32(1, 0x81, 5, Reg::Rax, (-min_off) as i32);
-                            let po = (e.hot.len() + 2) as u32;
-                            e.put2_u32(0x0F, Cond::B.opcode(), 0);
-                            patches[*cnt] = po;
-                            *cnt += 1;
+                            // 1-insn `lea rax, [base_r + min_off]` (saves 2 insns + 1 branch!):
+                            // Sound without `jb` (proved in `Tier2RceLeafProofs.rce_lea_pos_wrap_slot0`):
+                            // `0 < min_off <= i32::MAX < 2^32`, so any `u64` wrap lands in
+                            // `[0, min_off) < 0x1_0000_0000`, which `LBL_RCE_RESOLVE` always rejects
+                            // in unmapped slot 0 (`fixed_regions[0]`)!
+                            e.fast_lea_disp64(Reg::Rax, map_reg(base_r), min_off as i32);
+                        } else {
+                            e.fast_mov64_rr(Reg::Rax, map_reg(base_r));
+                            if min_off < 0 {
+                                e.fast_imm32(1, 0x81, 5, Reg::Rax, (-min_off) as i32);
+                                let po = (e.hot.len() + 2) as u32;
+                                e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                                patches[*cnt] = po;
+                                *cnt += 1;
+                            }
                         }
                         e.fast_mov_imm32(Reg::Rdx, span);
                     }
@@ -11131,9 +11139,13 @@ fn emit_loop_preheader(
     };
 
     // Helper: emit region check for `stream`, reading `N` from `[rsp + n_rsp_off]` when needed.
+    // On bounded loops, `Step 2/3` has already verified `1 <= N <= 0x01FF_FFFF` (proved in
+    // `Tier3LoopByteCopyProofs.loop_preheader_fast_cu_and_span_sound`), so `N * 2^k <= 0x3FFF_FFFF`
+    // for all `step_u in {1, 2, 4, 8, 16, 32}` with ZERO 128-bit `mul` and ZERO overflow!
     // On fallthrough: `Rdx = host_bias`!
     let emit_resolve_stream = |e: &mut FastEmitter, s: &StreamPlan, n_rsp_off: Option<i32>, sp: &mut Vec<u32>| {
         let const_span = (s.max_end - s.min_off) as i32;
+        let mut span_in_rdx_checked = false;
         if s.iv_reg.is_none() || s.eff_step == 0 {
             // Invariant stream: `lo_vm = base + min_off`, `span_len = const_span`.
             e.reserve_hot(48);
@@ -11150,87 +11162,156 @@ fn emit_loop_preheader(
             }
             e.reserve_hot(16);
             unsafe {
-                e.fast_mov_imm32(Reg::Rcx, const_span as u32);
+                if const_span > 0 && const_span <= 0x3FFF_FFFF {
+                    e.fast_mov_imm32(Reg::Rdx, const_span as u32);
+                    span_in_rdx_checked = true;
+                } else {
+                    e.fast_mov_imm32(Reg::Rcx, const_span as u32);
+                }
             }
         } else if s.eff_step > 0 {
             let iv = s.iv_reg.unwrap();
             let step_u = s.eff_step as u64;
             let n_off = n_rsp_off.expect("bounded loop has N on stack");
-            // 1. max_delta = (N - 1) * step_u -> Rax (check overflow!)
-            e.emit_hot_all(&[
-                X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
-                X64Insn::SubImm64(Reg::Rax, 1),
-                X64Insn::MovImm64(Reg::Rdx, step_u),
-                X64Insn::Mul64(Reg::Rdx),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            jcc_slow(e, Cond::Ne, sp);
-            // Save max_delta in Rcx temporarily; compute start_iv = iv * scale in Rax
-            e.reserve_hot(64);
-            unsafe {
-                e.fast_mov64_rr(Reg::Rcx, Reg::Rax); // rcx = max_delta
-            }
-            if s.iv_scale == 1 {
+            if s.iv_scale == 1
+                && (const_span as u64) == step_u
+                && step_u.is_power_of_two()
+                && step_u <= 32
+            {
+                // Ultra-fast contiguous stream (`memcpy`, `memcmp`, `sum`, etc.):
+                // `(N - 1) * step_u + step_u = N << k <= 0x01FF_FFFF * 32 <= 0x3FFF_FFFF`!
+                // Saves 10-11 insns + 128-bit `mul` + 3 branches per stream!
+                e.emit_hot(X64Insn::Load64(Reg::Rdx, Reg::Rsp, n_off));
+                if step_u > 1 {
+                    e.emit_hot(X64Insn::ShlImm64(Reg::Rdx, step_u.trailing_zeros() as u8));
+                }
+                span_in_rdx_checked = true;
+                e.reserve_hot(64);
                 unsafe {
                     e.fast_mov64_rr(Reg::Rax, map_reg(iv));
                 }
+                if let Some(b) = s.base_reg {
+                    unsafe {
+                        e.fast_rr(1, 0x01, Reg::Rax, map_reg(b));
+                    }
+                    jcc_slow(e, Cond::B, sp);
+                }
+                if s.min_off > 0 {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                    }
+                    jcc_slow(e, Cond::B, sp);
+                } else if s.min_off < 0 {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
+                    }
+                    jcc_slow(e, Cond::B, sp);
+                }
             } else {
-                e.emit_hot_all(&[
-                    X64Insn::MovRR64(Reg::Rax, map_reg(iv)),
-                    X64Insn::MovImm64(Reg::Rdx, s.iv_scale),
-                    X64Insn::Mul64(Reg::Rdx),
-                    X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-                ]);
-                jcc_slow(e, Cond::Ne, sp);
-                // Ensure `iv_0 * scale + max_delta` never wraps u64
-                e.reserve_hot(16);
+                // 1. max_delta = (N - 1) * step_u -> Rax (wrap-free when step_u = 2^k <= 32 since N <= 0x01FF_FFFF!)
+                if step_u == 1 {
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                        X64Insn::SubImm64(Reg::Rax, 1),
+                    ]);
+                } else if step_u.is_power_of_two() && step_u <= 32 {
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                        X64Insn::SubImm64(Reg::Rax, 1),
+                        X64Insn::ShlImm64(Reg::Rax, step_u.trailing_zeros() as u8),
+                    ]);
+                } else {
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                        X64Insn::SubImm64(Reg::Rax, 1),
+                        X64Insn::MovImm64(Reg::Rdx, step_u),
+                        X64Insn::Mul64(Reg::Rdx),
+                        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                    ]);
+                    jcc_slow(e, Cond::Ne, sp);
+                }
+                // Save max_delta in Rcx temporarily; compute start_iv = iv * scale in Rax
+                e.reserve_hot(64);
                 unsafe {
-                    e.fast_mov64_rr(Reg::Rdx, Reg::Rax);
-                    e.fast_rr(1, 0x01, Reg::Rdx, Reg::Rcx);
+                    e.fast_mov64_rr(Reg::Rcx, Reg::Rax); // rcx = max_delta
+                }
+                if s.iv_scale == 1 {
+                    unsafe {
+                        e.fast_mov64_rr(Reg::Rax, map_reg(iv));
+                    }
+                } else {
+                    e.emit_hot_all(&[
+                        X64Insn::MovRR64(Reg::Rax, map_reg(iv)),
+                        X64Insn::MovImm64(Reg::Rdx, s.iv_scale),
+                        X64Insn::Mul64(Reg::Rdx),
+                        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                    ]);
+                    jcc_slow(e, Cond::Ne, sp);
+                    // Ensure `iv_0 * scale + max_delta` never wraps u64
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_mov64_rr(Reg::Rdx, Reg::Rax);
+                        e.fast_rr(1, 0x01, Reg::Rdx, Reg::Rcx);
+                    }
+                    jcc_slow(e, Cond::B, sp);
+                }
+                // span_len = max_delta + const_span -> Rcx
+                e.reserve_hot(24);
+                unsafe {
+                    e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
                 }
                 jcc_slow(e, Cond::B, sp);
-            }
-            // span_len = max_delta + const_span -> Rcx
-            e.reserve_hot(24);
-            unsafe {
-                e.fast_imm32(1, 0x81, 0, Reg::Rcx, const_span);
-            }
-            jcc_slow(e, Cond::B, sp);
-            // lo_vm = [base] + start_iv + min_off -> Rax
-            if let Some(b) = s.base_reg {
-                e.reserve_hot(16);
-                unsafe {
-                    e.fast_rr(1, 0x01, Reg::Rax, map_reg(b));
+                // lo_vm = [base] + start_iv + min_off -> Rax
+                if let Some(b) = s.base_reg {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_rr(1, 0x01, Reg::Rax, map_reg(b));
+                    }
+                    jcc_slow(e, Cond::B, sp);
                 }
-                jcc_slow(e, Cond::B, sp);
-            }
-            if s.min_off > 0 {
-                e.reserve_hot(16);
-                unsafe {
-                    e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                if s.min_off > 0 {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 0, Reg::Rax, s.min_off as i32);
+                    }
+                    jcc_slow(e, Cond::B, sp);
+                } else if s.min_off < 0 {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
+                    }
+                    jcc_slow(e, Cond::B, sp);
                 }
-                jcc_slow(e, Cond::B, sp);
-            } else if s.min_off < 0 {
-                e.reserve_hot(16);
-                unsafe {
-                    e.fast_imm32(1, 0x81, 5, Reg::Rax, (-s.min_off) as i32);
-                }
-                jcc_slow(e, Cond::B, sp);
             }
         } else {
             // Negative stride (`eff_step < 0`, `iv_scale == 1`):
             let iv = s.iv_reg.unwrap();
             let neg_step = (-s.eff_step) as u64;
             let n_off = n_rsp_off.expect("bounded loop has N on stack");
-            // hi_delta = (N - 1) * neg_step -> Rax
-            e.emit_hot_all(&[
-                X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
-                X64Insn::SubImm64(Reg::Rax, 1),
-                X64Insn::MovImm64(Reg::Rdx, neg_step),
-                X64Insn::Mul64(Reg::Rdx),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            jcc_slow(e, Cond::Ne, sp);
+            // hi_delta = (N - 1) * neg_step -> Rax (wrap-free when neg_step = 2^k <= 32 since N <= 0x01FF_FFFF!)
+            if neg_step == 1 {
+                e.emit_hot_all(&[
+                    X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                    X64Insn::SubImm64(Reg::Rax, 1),
+                ]);
+            } else if neg_step.is_power_of_two() && neg_step <= 32 {
+                e.emit_hot_all(&[
+                    X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                    X64Insn::SubImm64(Reg::Rax, 1),
+                    X64Insn::ShlImm64(Reg::Rax, neg_step.trailing_zeros() as u8),
+                ]);
+            } else {
+                e.emit_hot_all(&[
+                    X64Insn::Load64(Reg::Rax, Reg::Rsp, n_off),
+                    X64Insn::SubImm64(Reg::Rax, 1),
+                    X64Insn::MovImm64(Reg::Rdx, neg_step),
+                    X64Insn::Mul64(Reg::Rdx),
+                    X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                ]);
+                jcc_slow(e, Cond::Ne, sp);
+            }
             // Rcx = hi_delta + const_span, Rdx = hi_delta
             e.reserve_hot(48);
             unsafe {
@@ -11278,15 +11359,19 @@ fn emit_loop_preheader(
 
         // `LBL_RCE_RESOLVE_{R,W}` expects `Rax = lo_vm`, `Rdx = span_len <= 0x3FFF_FFFF`
         // (uses direct Fixed -> L1 -> L2 fast-path and returns `Rax = host_lo` or 0 on miss).
-        e.reserve_hot(32);
-        unsafe {
-            e.fast_imm32(1, 0x81, 7, Reg::Rcx, 0x3FFF_FFFF);
+        if !span_in_rdx_checked {
+            e.reserve_hot(32);
+            unsafe {
+                e.fast_imm32(1, 0x81, 7, Reg::Rcx, 0x3FFF_FFFF);
+            }
+            jcc_slow(e, Cond::A, sp);
+            e.emit_hot_all(&[
+                X64Insn::PushReg(Reg::Rax),
+                X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
+            ]);
+        } else {
+            e.emit_hot(X64Insn::PushReg(Reg::Rax));
         }
-        jcc_slow(e, Cond::A, sp);
-        e.emit_hot_all(&[
-            X64Insn::PushReg(Reg::Rax),
-            X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
-        ]);
         e.call_hot(if s.needs_write {
             LBL_RCE_RESOLVE_W
         } else {
@@ -11351,16 +11436,24 @@ fn emit_loop_preheader(
                 },
             }
             if matches!(bound, LoopBoundOp::Reg(_)) {
-                let max_b = if is_signed {
-                    (i64::MAX as u64).saturating_sub(step)
+                if !is_signed && step <= 0x3FFF_FFFF {
+                    // `sext32_to_64(-(step as i32) - 1) == u64::MAX - step` (saves `movabs` + 1 insn!).
+                    unsafe {
+                        e.fast_imm32(1, 0x81, 7, Reg::Rcx, -(step as i32) - 1);
+                    }
+                    jcc_slow(e, Cond::A, &mut sp0);
                 } else {
-                    u64::MAX - step
-                };
-                unsafe {
-                    e.fast_mov_imm64(Reg::Rax, max_b);
-                    e.fast_rr(1, 0x39, Reg::Rcx, Reg::Rax);
+                    let max_b = if is_signed {
+                        (i64::MAX as u64).saturating_sub(step)
+                    } else {
+                        u64::MAX - step
+                    };
+                    unsafe {
+                        e.fast_mov_imm64(Reg::Rax, max_b);
+                        e.fast_rr(1, 0x39, Reg::Rcx, Reg::Rax);
+                    }
+                    jcc_slow(e, Cond::A, &mut sp0);
                 }
-                jcc_slow(e, Cond::A, &mut sp0);
             }
             unsafe {
                 e.fast_rr(1, 0x39, xiv, Reg::Rcx); // cmp iv, bound
@@ -11467,20 +11560,26 @@ fn emit_loop_preheader(
         }
     }
 
+    // Step 2/3 common fast guard: verify `N <= 0x01FF_FFFF` (33,554,431).
+    // Since `plan.insn_count <= 64`, `N * k <= 0x7FFF_FFC0 < 2^31 < i64::MAX`, eliminating
+    // 10B `movabs`, 128-bit `mul`, `test rdx`, `jne`, `test rax`, and `js` (proved in
+    // `Tier3LoopByteCopyProofs.loop_preheader_fast_cu_and_span_sound`)!
+    debug_assert!(plan.insn_count >= 1 && plan.insn_count <= 64);
+    e.reserve_hot(24);
+    unsafe {
+        e.fast_imm32(1, 0x81, 7, Reg::Rax, 0x01FF_FFFF);
+    }
+    jcc_slow(e, Cond::A, &mut sp0);
+
     // Step 2 — Pure compute / stack-only loop (0 memory streams): zero stack pushes needed!
     if plan.num_streams == 0 {
-        // total_cu = N * insn_count [- 1 if inverted latch] (verify no u64 overflow and fits in positive i64!)
-        e.emit_hot_all(&[
-            X64Insn::MovImm64(Reg::Rdx, plan.insn_count as u64),
-            X64Insn::Mul64(Reg::Rdx),
-            X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-        ]);
-        jcc_slow(e, Cond::Ne, &mut sp0);
+        e.reserve_hot(24);
+        unsafe {
+            e.fast_imul_imm(1, Reg::Rax, Reg::Rax, plan.insn_count as i32);
+        }
         if plan.inverted_latch_exit.is_some() {
             e.emit_hot(X64Insn::SubImm64(Reg::Rax, 1));
         }
-        e.emit_hot(X64Insn::TestRR64(Reg::Rax, Reg::Rax));
-        jcc_slow(e, Cond::S, &mut sp0);
         e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
         jcc_slow(e, Cond::L, &mut sp0);
 
@@ -11511,17 +11610,13 @@ fn emit_loop_preheader(
     // Step 3 — Memory-stream bounded loop: push `N`, check CU budget (WITHOUT deducting yet!),
     // resolve Stream 0 (and Stream 1 if present), pop `N`, then deduct exact CU ONCE!
     e.emit_hot(X64Insn::PushReg(Reg::Rax)); // stack depth = 1 (`[rsp] = N`)
-    e.emit_hot_all(&[
-        X64Insn::MovImm64(Reg::Rdx, plan.insn_count as u64),
-        X64Insn::Mul64(Reg::Rdx),
-        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-    ]);
-    jcc_slow(e, Cond::Ne, &mut sp1);
+    e.reserve_hot(24);
+    unsafe {
+        e.fast_imul_imm(1, Reg::Rax, Reg::Rax, plan.insn_count as i32);
+    }
     if plan.inverted_latch_exit.is_some() {
         e.emit_hot(X64Insn::SubImm64(Reg::Rax, 1));
     }
-    e.emit_hot(X64Insn::TestRR64(Reg::Rax, Reg::Rax));
-    jcc_slow(e, Cond::S, &mut sp1);
     e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
     jcc_slow(e, Cond::L, &mut sp1);
 

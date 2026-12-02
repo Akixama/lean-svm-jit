@@ -254,15 +254,21 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
   -- returns `(baseXReg, minOff, span, isWrite, slowTargetOff, nextIdx)`
   if startIdx + 3 ≥ insns.size then none
   else
-    match insns[startIdx]!.2.1 with
-    | .movRR64 .rax baseXr =>
-      let (minOff, idx1) : Int × Nat :=
+    let baseAndIdx? : Option (X64.Reg × Int × Nat) :=
+      match insns[startIdx]!.2.1 with
+      | .movRR64 .rax baseXr =>
         if startIdx + 2 < insns.size then
           match insns[startIdx + 1]!.2.1, insns[startIdx + 2]!.2.1 with
-          | .addImm64 .rax m, .jccRel32 .b _ => (m.toInt, startIdx + 3)
-          | .subImm64 .rax m, .jccRel32 .b _ => (-m.toInt, startIdx + 3)
-          | _, _ => (0, startIdx + 1)
-        else (0, startIdx + 1)
+          | .addImm64 .rax m, .jccRel32 .b _ => some (baseXr, m.toInt, startIdx + 3)
+          | .subImm64 .rax m, .jccRel32 .b _ => some (baseXr, -m.toInt, startIdx + 3)
+          | _, _ => some (baseXr, 0, startIdx + 1)
+        else some (baseXr, 0, startIdx + 1)
+      | .leaDisp64 .rax baseXr m =>
+        if m.toInt > 0 then some (baseXr, m.toInt, startIdx + 1) else none
+      | _ => none
+    match baseAndIdx? with
+    | none => none
+    | some (baseXr, minOff, idx1) =>
       if idx1 + 2 ≥ insns.size then none
       else
         match insns[idx1]!.2.1, insns[idx1 + 1]!, insns[idx1 + 2]! with
@@ -280,7 +286,116 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
             else none
           | none => none
         | _, _, _ => none
-    | _ => none
+
+/-- **Round 10 Theorem 1 (`rce_lea_pos_wrap_slot0`):**
+    For any `0 < m < 2^32`, if `base + m` wraps `2^64` in 1-insn `lea rax, [base + m]`,
+    then the wrapped 64-bit address lies strictly in `[0, m) ⊂ [0, 2^32)`, so
+    `((base + m) >>> 32) = 0`, which `LBL_RCE_RESOLVE_{R,W}` ALWAYS rejects in unmapped
+    `fixed_regions[0]` (eliminating `add + jb` on all positive-offset RCE checks!). -/
+theorem rce_lea_pos_wrap_slot0 (base m : UInt64)
+    (_hmPos : 0 < m.toNat) (hmLt : m.toNat < 2 ^ 32)
+    (hWrap : 2 ^ 64 ≤ base.toNat + m.toNat) :
+    (base + m).toNat < 2 ^ 32 ∧ ((base + m).toNat / 2 ^ 32) = 0 := by
+  have hb : base.toNat < 2 ^ 64 := base.toBitVec.isLt
+  have hMod : (base + m).toNat = (base.toNat + m.toNat) % 2 ^ 64 := rfl
+  rw [hMod]
+  omega
+
+/-- **Round 10 Theorem 2 (`rce_ror_rol_hash_exact`):**
+    Replacing `push rdx; mov rdx, rax; shr rdx, k; xor rcx, rdx; and rcx, 0x7E0; pop rdx`
+    with zero-spill `ror rax, k; xor rcx, rax; rol rax, k; and rcx, 0x7E0` (for `k = 15` L1
+    and `k = 8` L2) produces the EXACT same TLB bucket offset AND restores `rax` bit-for-bit! -/
+theorem rce_ror_rol_hash_exact (rax rcx : UInt64) (k : Nat) (hk : 1 ≤ k) (hkHi : k ≤ 48) :
+    let rorVal : UInt64 := (rax >>> UInt64.ofNat k) ||| (rax <<< UInt64.ofNat (64 - k))
+    let rolBack : UInt64 := (rorVal <<< UInt64.ofNat k) ||| (rorVal >>> UInt64.ofNat (64 - k))
+    ((rcx ^^^ rorVal) &&& 0x7E0) = ((rcx ^^^ (rax >>> UInt64.ofNat k)) &&& 0x7E0) ∧
+    rolBack = rax := by
+  have hkBv1 : ((UInt64.ofNat k).toBitVec % 64).toNat = k := by
+    have : ((UInt64.ofNat k).toBitVec % 64).toNat = (k % 2 ^ 64) % 64 := rfl
+    rw [this]; omega
+  have hkBv2 : ((UInt64.ofNat (64 - k)).toBitVec % 64).toNat = 64 - k := by
+    have : ((UInt64.ofNat (64 - k)).toBitVec % 64).toNat = ((64 - k) % 2 ^ 64) % 64 := rfl
+    rw [this]; omega
+  have hGeFalse : ∀ (x : BitVec 64) (j : Nat), 64 ≤ j → x.getLsbD j = false := by
+    intro x j hj
+    have hx : x.toNat < 2 ^ 64 := x.isLt
+    have hPow : 2 ^ 64 ≤ 2 ^ j := Nat.pow_le_pow_right (by omega) hj
+    have hDiv : x.toNat / 2 ^ j = 0 := Nat.div_eq_of_lt (by omega)
+    simp [BitVec.getLsbD, Nat.testBit, Nat.shiftRight_eq_div_pow, hDiv]
+  have hSr1 : ∀ (x : BitVec 64) (j : Nat), (x >>> ((UInt64.ofNat k).toBitVec % 64)).getLsbD j = x.getLsbD (k + j) := by
+    intro x j; change (x >>> ((UInt64.ofNat k).toBitVec % 64).toNat).getLsbD j = _; rw [hkBv1, BitVec.getLsbD_ushiftRight]
+  have hSr2 : ∀ (x : BitVec 64) (j : Nat), (x >>> ((UInt64.ofNat (64 - k)).toBitVec % 64)).getLsbD j = x.getLsbD ((64 - k) + j) := by
+    intro x j; change (x >>> ((UInt64.ofNat (64 - k)).toBitVec % 64).toNat).getLsbD j = _; rw [hkBv2, BitVec.getLsbD_ushiftRight]
+  have hSl1 : ∀ (x : BitVec 64) (j : Nat), (x <<< ((UInt64.ofNat k).toBitVec % 64)).getLsbD j =
+      (decide (j < 64) && !decide (j < k) && x.getLsbD (j - k)) := by
+    intro x j; change (x <<< ((UInt64.ofNat k).toBitVec % 64).toNat).getLsbD j = _; rw [hkBv1, BitVec.getLsbD_shiftLeft]
+  have hSl2 : ∀ (x : BitVec 64) (j : Nat), (x <<< ((UInt64.ofNat (64 - k)).toBitVec % 64)).getLsbD j =
+      (decide (j < 64) && !decide (j < 64 - k) && x.getLsbD (j - (64 - k))) := by
+    intro x j; change (x <<< ((UInt64.ofNat (64 - k)).toBitVec % 64).toNat).getLsbD j = _; rw [hkBv2, BitVec.getLsbD_shiftLeft]
+  constructor
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [UInt64.toBitVec_and, UInt64.toBitVec_xor, UInt64.toBitVec_or,
+               UInt64.toBitVec_shiftRight, UInt64.toBitVec_shiftLeft,
+               BitVec.getLsbD_and, BitVec.getLsbD_xor, BitVec.getLsbD_or,
+               hSr1, hSl2]
+    by_cases hLt11 : i < 11
+    · have hLt64k : i < 64 - k := by omega
+      simp [hLt64k]
+    · have hMaskZero : ((0x7E0 : UInt64).toBitVec.getLsbD i) = false := by
+        have : (0x7E0 : UInt64).toBitVec = BitVec.ofNat 64 0x7E0 := rfl
+        rw [this, BitVec.getLsbD_ofNat]
+        have h11 : 2 ^ 11 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) (by omega)
+        have hDiv : 0x7E0 / 2 ^ i = 0 := Nat.div_eq_of_lt (by omega)
+        simp [Nat.testBit, Nat.shiftRight_eq_div_pow, hDiv]
+      rw [hMaskZero]; simp
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [UInt64.toBitVec_or, UInt64.toBitVec_shiftRight, UInt64.toBitVec_shiftLeft,
+               BitVec.getLsbD_or, hSr1, hSr2, hSl1, hSl2]
+    by_cases hLtK : i < k
+    · have h1 : 64 - k + i < 64 := by omega
+      have h2 : ¬(64 - k + i < 64 - k) := by omega
+      have h3 : 64 - k + i - (64 - k) = i := by omega
+      have h4 : rax.toBitVec.getLsbD (k + (64 - k + i)) = false := hGeFalse rax.toBitVec _ (by omega)
+      simp [hLtK, h1, h2, h3, h4]
+    · have h2 : i - k < 64 - k := by omega
+      have h3 : k + (i - k) = i := by omega
+      have h4 : ¬(64 - k + i < 64) := by omega
+      have h5 : rax.toBitVec.getLsbD (k + (64 - k + i)) = false := hGeFalse rax.toBitVec _ (by omega)
+      simp [hLtK, h2, h3, h4, h5, hi]
+
+/-- **Round 10 Theorem 3 (`mem_l1_lea_wm1_bounds_exact`):**
+    Wrap-free 2-branch L1/L2 bounds check (`jb miss; lea rdx, [rax + (W - 1)]; cmp [len], rdx; jbe miss`)
+    for `W ∈ {2, 4, 8}`:
+    - When `len = 0` (empty TLB slot or RO store): `len ≤ rdx` ALWAYS holds (rejects every `vmAddr`, even `u64::MAX - 7`).
+    - When `len > 0` and `vaddr ≥ 8` (every valid Solana account region has `vaddr ≥ 0x4_0000_0000 ≥ 8`):
+      after `vmAddr ≥ vaddr`, `(vmAddr - vaddr) + (W - 1)` NEVER wraps `2^64`, and
+      `((vmAddr - vaddr) + (W - 1) < len) ↔ ((vmAddr - vaddr) + W ≤ len)`! -/
+theorem mem_l1_lea_wm1_bounds_exact (vmAddr vaddr len : UInt64) (w : Nat)
+    (hwLo : 1 ≤ w) (hwHi : w ≤ 8)
+    (hSlot : len.toNat = 0 ∨ 8 ≤ vaddr.toNat)
+    (hGe : vaddr.toNat ≤ vmAddr.toNat) :
+    let diff : UInt64 := vmAddr - vaddr
+    let endM1 : UInt64 := diff + UInt64.ofNat (w - 1)
+    (endM1.toNat < len.toNat) ↔ (vmAddr.toNat - vaddr.toNat + w ≤ len.toNat) := by
+  dsimp only
+  have hV : vaddr.toNat < 2 ^ 64 := vaddr.toBitVec.isLt
+  have hM : vmAddr.toNat < 2 ^ 64 := vmAddr.toBitVec.isLt
+  have hDiff : (vmAddr - vaddr).toNat = vmAddr.toNat - vaddr.toNat := by
+    have hSub : (vmAddr - vaddr).toNat = (2 ^ 64 - vaddr.toNat + vmAddr.toNat) % 2 ^ 64 := by
+      change (vmAddr.toBitVec - vaddr.toBitVec).toNat = _
+      rw [BitVec.toNat_sub]; rfl
+    rw [hSub]; omega
+  rcases hSlot with hZero | hV8
+  · simp [hZero]; omega
+  · have hAdd : ((vmAddr - vaddr) + UInt64.ofNat (w - 1)).toNat =
+        ((vmAddr - vaddr).toNat + (UInt64.ofNat (w - 1)).toNat) % 2 ^ 64 := rfl
+    have hWm1 : (UInt64.ofNat (w - 1)).toNat = w - 1 := by
+      rw [UInt64.toNat_ofNat']; omega
+    rw [hAdd, hDiff, hWm1]; omega
 
 /-! ### 2. `PureLeafSuperblock` & `NoopThunk` Verification -/
 

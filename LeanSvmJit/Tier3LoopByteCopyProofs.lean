@@ -493,4 +493,33 @@ theorem witness_bytecopy_preamble_valid_and_mutations_rejected :
     checkByteCopyPreamble weakenedGuard = (true, false) := by
   decide
 
+/-- **Round 10 Theorem 4 (`loop_preheader_fast_cu_and_span_sound`):**
+    When `emit_loop_preheader` verifies `1 ≤ N ≤ 0x01FF_FFFF` (`33,554,431`):
+    1. For any loop body cost `1 ≤ k ≤ 64`, `N * k` fits strictly inside positive signed 32-bit
+       (`< 2^31 < 2^63`), so `imul rax, rax, k` NEVER overflows `u64` or sets the sign bit!
+    2. For any contiguous stream with `step ∈ {1, 2, 4, 8, 16, 32}` (`const_span = step`),
+       `(N - 1) * step + step = N * step ≤ 0x3FFF_FFFF`, eliminating 128-bit `mul`, overflow checks,
+       and `cmp rcx, 0x3FFF_FFFF` on every loop preheader! -/
+theorem loop_preheader_fast_cu_and_span_sound (n k step : Nat)
+    (hn1 : 1 ≤ n) (hnMax : n ≤ 0x01FF_FFFF)
+    (hk1 : 1 ≤ k) (hkMax : k ≤ 64)
+    (_hStep1 : 1 ≤ step) (hStepMax : step ≤ 32) :
+    1 ≤ n * k ∧
+    n * k < 2 ^ 31 ∧
+    n * k < 2 ^ 63 ∧
+    (n - 1) * step + step = n * step ∧
+    n * step ≤ 0x3FFF_FFFF := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · exact Nat.mul_le_mul hn1 hk1
+  · have h1 : n * k ≤ 0x01FF_FFFF * 64 := Nat.mul_le_mul hnMax hkMax
+    omega
+  · have h1 : n * k ≤ 0x01FF_FFFF * 64 := Nat.mul_le_mul hnMax hkMax
+    omega
+  · cases n with
+    | zero => omega
+    | succ m =>
+      simp only [Nat.add_sub_cancel, Nat.succ_mul]
+  · have h2 : n * step ≤ 0x01FF_FFFF * 32 := Nat.mul_le_mul hnMax hStepMax
+    omega
+
 end LeanSvmJit.Tier3LoopByteCopyProofs

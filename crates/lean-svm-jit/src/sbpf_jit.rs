@@ -934,6 +934,8 @@ struct FastEmitter {
     /// Per-fixed-slot (`1..=3`) verified `(exact_vaddr, min_len, checked_write)` within the current
     /// straight-line superblock (allows 2-insn `[f_host_ptr]` reuse on repeated `0x3_0000_0000` ops!).
     const_fixed_checked: [(u64, u32, bool); 4],
+    /// `0..=3` when `Rax` currently holds `fixed_regions[slot].host_ptr` (0xFF = unknown).
+    rax_fixed_slot: u8,
     /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
     /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
     rcx_is_host_r10: bool,
@@ -954,6 +956,9 @@ struct FastEmitter {
     /// Per-function warm `Jcc +1` diamond refund stubs `(jcc_patch_off, merge_hot_off)`:
     /// `add qword [r15], 1; jmp merge_hot_off`, flushed into the same per-function warm pool.
     pending_diamond_stubs: Vec<(u32, u32, u8, Option<(u8, u8)>)>,
+    /// Per-function warm `lddw rB, imm64; jeq/jne rA, 0, +1; mov rB, rA; [mov rA, rB]` diamond
+    /// stubs `(jcc_patch_off, merge_hot_off, rb, imm64, opt_ra_copy)`.
+    pending_diamond_imm64: Vec<(u32, u32, u8, u64, Option<u8>)>,
     /// Per-function warm fused bool-branch taken stubs `(jcc_patch_off, reg_idx, taken_val, rem_k, target_pc)`:
     /// `mov/xor rXd, taken_val; add qword [r15], rem_k; jmp target_pc`, flushed into the same warm pool.
     pending_bool_exits: Vec<(u32, u8, u8, u8, isize)>,
@@ -1127,6 +1132,7 @@ impl FastEmitter {
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
             const_fixed_checked: [(0, 0, false); 4],
+            rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
             zf_reg: None,
             superblock_total_k: 0,
@@ -1135,6 +1141,7 @@ impl FastEmitter {
             pending_side_exits: Vec::with_capacity(64),
             pending_diamond_jcc: None,
             pending_diamond_stubs: Vec::with_capacity(32),
+            pending_diamond_imm64: Vec::with_capacity(16),
             pending_bool_exits: Vec::with_capacity(32),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
@@ -1213,6 +1220,7 @@ impl FastEmitter {
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
             const_fixed_checked: [(0, 0, false); 4],
+            rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
             zf_reg: None,
             superblock_total_k: 0,
@@ -1221,6 +1229,7 @@ impl FastEmitter {
             pending_side_exits: Vec::new(),
             pending_diamond_jcc: None,
             pending_diamond_stubs: Vec::new(),
+            pending_diamond_imm64: Vec::new(),
             pending_bool_exits: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
@@ -1299,6 +1308,7 @@ impl FastEmitter {
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
             const_fixed_checked: [(0, 0, false); 4],
+            rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
             zf_reg: None,
             superblock_total_k: 0,
@@ -1307,6 +1317,7 @@ impl FastEmitter {
             pending_side_exits: Vec::new(),
             pending_diamond_jcc: None,
             pending_diamond_stubs: Vec::new(),
+            pending_diamond_imm64: Vec::new(),
             pending_bool_exits: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
@@ -1393,6 +1404,7 @@ impl FastEmitter {
         self.rce_sum1 = (VN_NONE, VN_NONE, 0);
         self.const_reg_val = [None; 10];
         self.const_fixed_checked = [(0, 0, false); 4];
+        self.rax_fixed_slot = 0xFF;
         self.rcx_is_host_r10 = false;
         self.zf_reg = None;
         self.superblock_total_k = 0;
@@ -1401,6 +1413,7 @@ impl FastEmitter {
         self.pending_side_exits.clear();
         self.pending_diamond_jcc = None;
         self.pending_diamond_stubs.clear();
+        self.pending_diamond_imm64.clear();
         self.pending_bool_exits.clear();
         self.pure_leaf_zero_push = false;
         self.pure_leaf_thunk_exit_pc = None;
@@ -1488,6 +1501,7 @@ impl FastEmitter {
     fn has_pending_warm_stubs(&self) -> bool {
         !self.pending_side_exits.is_empty()
             || !self.pending_diamond_stubs.is_empty()
+            || !self.pending_diamond_imm64.is_empty()
             || !self.pending_bool_exits.is_empty()
     }
 
@@ -1543,6 +1557,29 @@ impl FastEmitter {
                 self.put1_u32(0xE9, jmp_rel as u32);
             }
         }
+        let ni64 = self.pending_diamond_imm64.len();
+        for i in 0..ni64 {
+            let (jcc_po, merge_hot_off, rb, imm64, opt_ra) = self.pending_diamond_imm64[i];
+            let stub_off = self.hot.len() as u32;
+            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    self.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
+            self.reserve_hot(36);
+            unsafe {
+                self.fast_mov_imm64(map_reg(rb), imm64);
+                if let Some(ra) = opt_ra {
+                    self.fast_mov64_rr(map_reg(ra), map_reg(rb));
+                }
+                self.put4(0x49, 0x83, 0x07, 1); // add qword [r15], 1 (skipped `mov rB, rA`)
+                let jmp_po = (self.hot.len() + 1) as u32;
+                let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
+                self.put1_u32(0xE9, jmp_rel as u32);
+            }
+        }
         let nb = self.pending_bool_exits.len();
         for i in 0..nb {
             let (jcc_po, reg_idx, taken_val, rem_k, target_pc) = self.pending_bool_exits[i];
@@ -1571,6 +1608,7 @@ impl FastEmitter {
         self.pending_side_exits.clear();
         self.pending_diamond_jcc = None;
         self.pending_diamond_stubs.clear();
+        self.pending_diamond_imm64.clear();
         self.pending_bool_exits.clear();
         self.pure_leaf_zero_push = false;
         self.pure_leaf_thunk_exit_pc = None;
@@ -1931,6 +1969,7 @@ impl FastEmitter {
         ];
         self.vn_sum = [(VN_NONE, VN_NONE, 0); 10];
         self.vn_stack = [(0, VN_NONE, 0, false); 8];
+        self.rax_fixed_slot = 0xFF;
     }
 
     #[inline(always)]
@@ -5583,6 +5622,7 @@ fn static_stack_rbp_off(
 }
 
 fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
+    e.rax_fixed_slot = 0xFF;
     let xd = map_reg(dst);
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.vn_kill(dst);
@@ -5743,6 +5783,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
 }
 
 fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
+    e.rax_fixed_slot = 0xFF;
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
@@ -5834,6 +5875,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
 }
 
 fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, off: i16, imm: i32) {
+    e.rax_fixed_slot = 0xFF;
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
@@ -8239,6 +8281,10 @@ fn find_rce_window(
     let mut vn_reg = e.vn_reg;
     let mut vn_sum = e.vn_sum;
     let mut vn_stack = e.vn_stack;
+    // Pass 15D: track which `vn_stack` slots were written INSIDE this RCE window (so preheader
+    // `dirty_checks` ONLY guard pre-existing spills from before `start_pc`!) and keep `vn_stack`
+    // dirty-marking in 100% lockstep with `emit_stx`/`emit_stimm`!
+    let mut vn_written_in_win = [false; 8];
     let mut stack_alias_min = i32::MAX;
     let mut stack_alias_max = i32::MIN;
     let mut dirty_checks = [(0i32, 0u8, 0i32); 6];
@@ -8418,11 +8464,32 @@ fn find_rce_window(
             if let Some(tot) = static_stack_tot {
                 // Static stack `stimm` uses 1-insn `[rcx+disp] = imm` (0 `Rax`/`Rdx` clobber!).
                 if is_st {
+                    let end = tot + (w.bytes() as i32);
+                    for i in 0..8 {
+                        if vn_stack[i].1 != VN_NONE && vn_stack[i].0 < end && tot < vn_stack[i].0 + 8 {
+                            vn_stack[i].1 = VN_NONE;
+                            vn_written_in_win[i] = false;
+                        }
+                    }
                     if is_stx && w == MemWidth::B8 && (src as usize) < 10 {
                         let (vid, voff) = vn_reg[src as usize];
-                        vn_stack_store_arr(&mut vn_stack, tot, vid, voff);
-                    } else {
-                        vn_stack_invalidate_arr(&mut vn_stack, tot, w.bytes() as i32);
+                        if vid != VN_NONE {
+                            let mut placed = false;
+                            for i in 0..8 {
+                                if vn_stack[i].1 == VN_NONE {
+                                    vn_stack[i] = (tot, vid, voff, false);
+                                    vn_written_in_win[i] = true;
+                                    placed = true;
+                                    break;
+                                }
+                            }
+                            if !placed {
+                                vn_stack.rotate_left(1);
+                                vn_written_in_win.rotate_left(1);
+                                vn_stack[7] = (tot, vid, voff, false);
+                                vn_written_in_win[7] = true;
+                            }
+                        }
                     }
                 }
                 if is_ld && (ld_dst as usize) < 10 {
@@ -8435,7 +8502,15 @@ fn find_rce_window(
                     vn_sum[ld_dst as usize] = (VN_NONE, VN_NONE, 0);
                     written_mask |= 1u16 << ld_dst;
                     if w == MemWidth::B8 {
-                        if let Some((vid, voff, dirty)) = vn_stack_lookup_arr(&vn_stack, tot) {
+                        let mut found_slot: Option<(u16, i32, bool, bool)> = None;
+                        for i in 0..8 {
+                            let (so, vid, delta, dirty) = vn_stack[i];
+                            if vid != VN_NONE && so == tot {
+                                found_slot = Some((vid, delta, dirty, vn_written_in_win[i]));
+                                break;
+                            }
+                        }
+                        if let Some((vid, voff, dirty, in_win)) = found_slot {
                             let matched: Option<(u8, i32)> = if vid == v0_id {
                                 voff.checked_sub(v0_off)
                                     .filter(|d| (-32768..=32767).contains(d))
@@ -8450,6 +8525,8 @@ fn find_rce_window(
                             if let Some((b_idx, d)) = matched {
                                 let dirty_ok = if !dirty {
                                     true
+                                } else if in_win {
+                                    false
                                 } else {
                                     let mut found = false;
                                     let mut conflict = false;
@@ -8505,6 +8582,7 @@ fn find_rce_window(
                 }
                 if is_st {
                     needs_write = true;
+                    vn_stack_mark_dirty_arr(&mut vn_stack);
                 }
                 cnt0 += 1;
                 last_mem_end = p + 1;
@@ -8536,6 +8614,7 @@ fn find_rce_window(
                 }
                 if is_st {
                     needs_write2 = true;
+                    vn_stack_mark_dirty_arr(&mut vn_stack);
                 }
                 cnt1 += 1;
                 last_mem_end = p + 1;
@@ -8587,6 +8666,9 @@ fn find_rce_window(
                 min_off2 = mo as i64;
                 max_end2 = (mo as i64) + (w.bytes() as i64);
                 needs_write2 = is_st;
+                if is_st {
+                    vn_stack_mark_dirty_arr(&mut vn_stack);
+                }
                 cnt1 = 1;
                 last_mem_end = p + 1;
                 if is_ld && (ld_dst as usize) < 10 {
@@ -8621,7 +8703,7 @@ fn find_rce_window(
                 bypass_snap_dc = num_dirty_checks;
                 bypass_cnt += 1;
                 if is_st {
-                    vn_stack = [(0, VN_NONE, 0, false); 8];
+                    vn_stack_mark_dirty_arr(&mut vn_stack);
                 }
                 if is_ld && (ld_dst as usize) < 10 {
                     stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -8853,8 +8935,18 @@ fn find_rce_window(
 /// (`mov`/`lddw`) BEFORE any read, branch, call, exit, memory op, or trapping `div`/`mod` within
 /// `[start_pc, limit)`. Strictly conservative and deterministic across `find_fault_pc_in_block`.
 #[inline]
-fn reg_is_dead_in_sb(ver: Version, text: &[u8], start_pc: usize, limit: usize, reg: u8) -> bool {
+fn reg_is_dead_in_sb(
+    cfg: SbpfCompileConfig,
+    use_stack_fast: bool,
+    text: &[u8],
+    start_pc: usize,
+    limit: usize,
+    reg: u8,
+) -> bool {
+    let ver = cfg.version;
     let disable_lddw = ver.disable_lddw();
+    let host_r10 = use_host_r10(cfg, use_stack_fast);
+    let frame_sz = cfg.stack_frame_size as i32;
     let mut p = start_pc;
     let mut steps = 0usize;
     while p < limit && steps < 16 {
@@ -8874,8 +8966,26 @@ fn reg_is_dead_in_sb(ver: Version, text: &[u8], start_pc: usize, limit: usize, r
         if cls == 0x05 || cls == 0x06 {
             return false;
         }
-        if decode_mem_meta(ver, opc, d, s, o16).is_some() {
-            return false;
+        if let Some((is_ld, is_st, br, ld_dst, mo, w)) = decode_mem_meta(ver, opc, d, s, o16) {
+            // Pass 15B-2: static `r10`-relative stack ops strictly inside `[-frame_sz, 0]` cannot fault!
+            let safe_r10 = host_r10
+                && br == 10
+                && (mo as i32) >= -frame_sz
+                && (mo as i32).checked_add(w.bytes() as i32).is_some_and(|en| en <= 0);
+            if !safe_r10 {
+                return false;
+            }
+            let is_stx =
+                is_st && ((opc & 0x07) == 0x03 || (ver.move_mem_classes() && (opc & 0x0F) == 0x0F));
+            if is_stx && s == reg {
+                return false;
+            }
+            if is_ld && ld_dst == reg {
+                return true;
+            }
+            p += 1;
+            steps += 1;
+            continue;
         }
         if opc == 0xb7 || opc == 0xb4 {
             if d == reg {
@@ -8991,6 +9101,19 @@ fn emit_block_body(
         e.superblock_cur_step = step_idx;
         let max_rem = max_insns - (step_idx as usize);
         let opc0 = unsafe { *text_ptr.add(cur * 8) };
+        // Keep `rax_fixed_slot` live ONLY across instructions guaranteed never to touch `Rax`
+        // (`LDDW`, `mem_lut == 1` pure ALU, conditional `Jcc`, or `const_fixed_checked` mem ops).
+        if e.rax_fixed_slot != 0xFF {
+            let cls0 = opc0 & 0x07;
+            let is_cond_jcc0 = (cls0 == 0x05
+                && !matches!(opc0, 0x05 | 0x85 | 0x8d | 0x95 | 0x9d))
+                || (cls0 == 0x06 && cfg.version.enable_jmp32());
+            let is_mem0 = (cls0 == 0x01 || cls0 == 0x02 || cls0 == 0x03)
+                || (cfg.version.move_mem_classes() && cls0 == 0x07 && (opc0 & 0x08) != 0);
+            if opc0 != 0x18 && mem_lut[opc0 as usize] != 1 && !is_cond_jcc0 && !is_mem0 {
+                e.rax_fixed_slot = 0xFF;
+            }
+        }
 
         // 0. If the previous instruction was an internal `Jcc +1` diamond, emit ONLY this single
         //    skipped pure ALU/MOV instruction without fusing across `B_merge`, then register the
@@ -9054,28 +9177,120 @@ fn emit_block_body(
             continue;
         }
 
-        // 0a. Pass 14D-1: `mov rD, rA; add rD, rB; mov rX, 1; jlt rD, rA, +1; mov rX, 0; and rX, 1;
-        //     jne rX, 0, target` immediately followed by `jeq/jne rD, 0` (e.g. Solana BumpAllocator!):
-        //     emit `mov rD, rA; add rD, rB; jb stub; [mov rXd, 0]` preserving BOTH `CF` (overflow)
-        //     AND `ZF` (`rD == 0`), eliminating BOTH `cmp rD, rA` AND `test rD, rD`!
-        if opc0 == 0xbf
+        // 0a-0. Pass 15C-3 (proved in `Tier1MemBranchProofs.lddw_diamond_sink_exact`):
+        //       `lddw rB, imm64; jeq/jne rA, 0, +1; mov rB, rA; [mov rA, rB]` (e.g. Solana
+        //       `BumpAllocator::alloc`!): sink `movabs rB, imm64` (and optional `mov rA, rB`) into
+        //       the taken `+1`-CU diamond stub, emitting only `mov rB, rA` on the hot fallthrough!
+        if opc0 == 0x18
+            && !cfg.version.disable_lddw()
             && e.superblock_total_k > 0
             && !e.cold_emit_mode
             && e.rce_base_reg == 0xFF
-            && cur + 8 <= limit
-            && max_rem >= 8
+            && cur + 4 <= limit
+            && max_rem >= 3
         {
-            let (_, rd, ra, _, _, _) = read_raw_insn(text, cur);
-            let (o1, d1, rb, _, _, _) = read_raw_insn(text, cur + 1);
-            let (o2, rx, _, _, _, imm2_s) = read_raw_insn(text, cur + 2);
-            let (o3, d3, s3, off3, _, _) = read_raw_insn(text, cur + 3);
-            let (o4, d4, _, _, _, imm4_s) = read_raw_insn(text, cur + 4);
-            let (o5, d5, _, _, _, imm5_s) = read_raw_insn(text, cur + 5);
-            let (o6, d6, _, off6, _, imm6_s) = read_raw_insn(text, cur + 6);
-            let (o7, d7, _, _, _, imm7_s) = read_raw_insn(text, cur + 7);
+            let (_, rb, _, _, lo_u, _) = read_raw_insn(text, cur);
+            let (o2, ra, _, off2, _, imm2_s) = read_raw_insn(text, cur + 2);
+            let (o3, d3, s3, _, _, _) = read_raw_insn(text, cur + 3);
+            if rb < 10
+                && (o2 == 0x15 || o2 == 0x55)
+                && ra < 10
+                && ra != rb
+                && off2 == 1
+                && imm2_s == 0
+                && o3 == 0xbf
+                && d3 == rb
+                && s3 == ra
+            {
+                let hi_u = u32::from_le_bytes(
+                    text[(cur + 1) * 8 + 4..(cur + 1) * 8 + 8].try_into().unwrap(),
+                );
+                let full_u64 = (lo_u as u64) | ((hi_u as u64) << 32);
+                let has_copy_back = cur + 4 < limit
+                    && max_rem >= 4
+                    && {
+                        let (o4, d4, s4, _, _, _) = read_raw_insn(text, cur + 4);
+                        o4 == 0xbf && d4 == ra && s4 == rb
+                    };
+                let cc = if o2 == 0x15 { Cond::E } else { Cond::Ne };
+                let xra = map_reg(ra);
+                let xrb = map_reg(rb);
+                if e.zf_reg != Some((ra, true)) {
+                    e.emit_hot(X64Insn::TestRR64(xra, xra));
+                }
+                e.reserve_hot(16);
+                let jcc_po = (e.hot.len() + 2) as u32;
+                unsafe {
+                    e.put2_u32(0x0F, cc.opcode(), 0);
+                }
+                e.emit_hot(X64Insn::MovRR64(xrb, xra));
+                let after = e.hot.len() as u32;
+                e.pending_diamond_imm64.push((
+                    jcc_po,
+                    after,
+                    rb,
+                    full_u64,
+                    if has_copy_back { Some(ra) } else { None },
+                ));
+                e.zf_reg = None;
+                e.const_reg_val[rb as usize] = None;
+                e.stack_reg_off[rb as usize] = STACK_OFF_UNKNOWN;
+                if has_copy_back {
+                    e.const_reg_val[ra as usize] = None;
+                    e.stack_reg_off[ra as usize] = STACK_OFF_UNKNOWN;
+                    e.vn_kill(ra);
+                    // On BOTH taken (`ra = rb = imm64`) and fallthrough (`rb = ra`), `ra == rb`!
+                    e.vn_reg[rb as usize] = e.vn_reg[ra as usize];
+                    e.vn_sum[rb as usize] = (VN_NONE, VN_NONE, 0);
+                } else {
+                    e.vn_kill(rb);
+                }
+                if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rb || (has_copy_back && cb == ra)) {
+                    e.last_mem_rax = None;
+                }
+                cur += if has_copy_back { 5 } else { 4 };
+                step_idx += if has_copy_back { 4 } else { 3 };
+                continue;
+            }
+        }
+
+        // 0a. Pass 14D-1 + 15C-3: `[mov rD, rA;] add rD, rB; mov rX, 1; jlt rD, rA, +1; mov rX, 0;
+        //     and rX, 1; jne rX, 0, target` immediately followed by `jeq/jne rD, 0` (e.g. Solana
+        //     BumpAllocator!): emit `[mov rD, rA;] add rD, rB; jb stub; [mov rXd, 0]` preserving
+        //     BOTH `CF` (overflow) AND `ZF` (`rD == 0`), eliminating `cmp rD, rA` AND `test rD, rD`!
+        if (opc0 == 0xbf || opc0 == 0x0f)
+            && e.superblock_total_k > 0
+            && !e.cold_emit_mode
+            && e.rce_base_reg == 0xFF
+            && cur + (if opc0 == 0xbf { 8 } else { 7 }) <= limit
+            && max_rem >= (if opc0 == 0xbf { 8 } else { 7 })
+        {
+            let has_mov = opc0 == 0xbf;
+            let sh = if has_mov { 1usize } else { 0usize };
+            let (rd, ra_opt) = if has_mov {
+                let (_, d0, s0, _, _, _) = read_raw_insn(text, cur);
+                (d0, Some(s0))
+            } else {
+                let (_, d0, _, _, _, _) = read_raw_insn(text, cur);
+                (d0, None)
+            };
+            let (o1, d1, rb, _, _, _) = read_raw_insn(text, cur + sh);
+            let (o2, rx, _, _, _, imm2_s) = read_raw_insn(text, cur + sh + 1);
+            let (o3, d3, s3, off3, _, _) = read_raw_insn(text, cur + sh + 2);
+            let (o4, d4, _, _, _, imm4_s) = read_raw_insn(text, cur + sh + 3);
+            let (o5, d5, _, _, _, imm5_s) = read_raw_insn(text, cur + sh + 4);
+            let (o6, d6, _, off6, _, imm6_s) = read_raw_insn(text, cur + sh + 5);
+            let (o7, d7, _, _, _, imm7_s) = read_raw_insn(text, cur + sh + 6);
+            let ra = ra_opt.unwrap_or(s3);
+            let alias_ok = if has_mov {
+                true
+            } else {
+                ra < 10 && rd < 10 && e.vn_reg[rd as usize] == e.vn_reg[ra as usize]
+            };
             if rd < 10
                 && ra < 10
                 && rd != ra
+                && alias_ok
                 && o1 == 0x0f
                 && d1 == rd
                 && rb < 10
@@ -9103,15 +9318,18 @@ fn emit_block_body(
                 && d7 == rd
                 && imm7_s == 0
             {
-                let t_exit = ((cur + 6) as isize) + 1 + (off6 as isize);
+                let pat_n = 6 + sh;
+                let t_exit = ((cur + sh + 5) as isize) + 1 + (off6 as isize);
                 if t_exit < (start_pc as isize) || t_exit >= (e.superblock_end_pc as isize) {
-                    let taken_refund = e.superblock_total_k.saturating_sub(step_idx + 7) + 1;
+                    let taken_refund = e.superblock_total_k.saturating_sub(step_idx + (pat_n as u32)) + 1;
                     let xd = map_reg(rd);
                     let xa = map_reg(ra);
                     let xb = map_reg(rb);
                     e.reserve_hot(32);
                     unsafe {
-                        e.fast_mov64_rr(xd, xa);
+                        if has_mov {
+                            e.fast_mov64_rr(xd, xa);
+                        }
                         e.fast_rr(1, 0x01, xd, xb); // add rd, rb (sets CF = (rd <u ra) AND ZF = (rd == 0)!)
                     }
                     let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
@@ -9182,7 +9400,7 @@ fn emit_block_body(
                         }
                         e.jcc_hot_to_cold_off(Cond::B, cold_off);
                     }
-                    let rx_dead = reg_is_dead_in_sb(cfg.version, text, cur + 7, limit, rx);
+                    let rx_dead = reg_is_dead_in_sb(cfg, e.use_stack_fast, text, cur + pat_n, limit, rx);
                     if !rx_dead {
                         // Flag-preserving `mov rXd, 0` (`X64Insn::MovImm32`, NOT `xor`!) keeps hardware `ZF = (rD == 0)` live!
                         e.emit_hot(X64Insn::MovImm32(map_reg(rx), 0));
@@ -9199,8 +9417,8 @@ fn emit_block_body(
                         e.last_mem_rax = None;
                     }
                     e.zf_reg = Some((rd, true));
-                    cur += 7;
-                    step_idx += 7;
+                    cur += pat_n;
+                    step_idx += pat_n as u32;
                     continue;
                 }
             }
@@ -9487,7 +9705,7 @@ fn emit_block_body(
                                 e.put4(0x49, 0x83, 0x07, 1);
                             }
                         }
-                        let rx_dead = reg_is_dead_in_sb(cfg.version, text, cur + pat_len, limit, rx);
+                        let rx_dead = reg_is_dead_in_sb(cfg, e.use_stack_fast, text, cur + pat_len, limit, rx);
                         if !rx_dead {
                             let xrx = map_reg(rx);
                             e.reserve_hot(8);
@@ -9616,7 +9834,7 @@ fn emit_block_body(
                                         e.put4(0x49, 0x83, 0x07, 1);
                                     }
                                 }
-                                let rx_dead = reg_is_dead_in_sb(cfg.version, text, skip_pc + 1, limit, rx);
+                                let rx_dead = reg_is_dead_in_sb(cfg, e.use_stack_fast, text, skip_pc + 1, limit, rx);
                                 if !rx_dead {
                                     let xrx = map_reg(rx);
                                     e.reserve_hot(8);
@@ -10754,8 +10972,12 @@ fn emit_block_body(
                                 && (!is_st || chk_wr)
                             {
                                 // Already verified `fixed[slot].vaddr == vm_addr` & `len >= w_bytes`
-                                // earlier in this superblock: 2-insn `[f_host_ptr]` fast access!
-                                e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, f_host_off));
+                                // earlier in this superblock: 1-insn `[rax]` if `Rax` still holds
+                                // `fixed[slot].host_ptr`, else 2-insn reload + access!
+                                if e.rax_fixed_slot != slot as u8 {
+                                    e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, f_host_off));
+                                    e.rax_fixed_slot = slot as u8;
+                                }
                                 e.reserve_hot(16);
                                 unsafe {
                                     if is_ld {
@@ -10851,10 +11073,7 @@ fn emit_block_body(
                                 unsafe { e.put2_u32(0x0F, Cond::Ne.opcode(), 0); }
                                 slow_patches[slow_cnt] = po1;
                                 slow_cnt += 1;
-                                e.emit_hot_all(&[
-                                    X64Insn::MovImm32(Reg::Rdx, w_bytes as u32),
-                                    X64Insn::CmpMemRR64(Reg::R15, f_len_off, Reg::Rdx),
-                                ]);
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, f_len_off, w_bytes));
                                 e.reserve_hot(8);
                                 let po2 = (e.hot.len() + 2) as u32;
                                 unsafe { e.put2_u32(0x0F, Cond::B.opcode(), 0); }
@@ -10909,6 +11128,7 @@ fn emit_block_body(
                                 }
                                 e.const_fixed_checked[slot as usize] =
                                     (vm_addr, w_bytes as u32, true);
+                                e.rax_fixed_slot = slot as u8;
                                 e.zf_reg = None;
                                 if is_ld && (ld_dst as usize) < 10 {
                                     e.stack_reg_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -12736,6 +12956,7 @@ fn analyze_memory_loop(
 fn emit_loop_preheader(
     e: &mut FastEmitter,
     plan: &LoopPlan,
+    want_direct_host: bool,
 ) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
     let mut sp0 = Vec::with_capacity(8);
     let mut sp1 = Vec::with_capacity(12);
@@ -13030,19 +13251,29 @@ fn emit_loop_preheader(
             jcc_slow(e, Cond::Ae, sp);
             e.define_hot(ok_disjoint);
         }
-        e.emit_hot(X64Insn::PushReg(Reg::Rax));
-        e.call_hot(if s.needs_write {
-            LBL_RCE_RESOLVE_W
+        if want_direct_host {
+            e.call_hot(if s.needs_write {
+                LBL_RCE_RESOLVE_W
+            } else {
+                LBL_RCE_RESOLVE_R
+            });
+            // `LBL_RCE_RESOLVE_{R,W}` already sets `ZF = (Rax == 0)` and returns `Rax = host_lo`!
+            jcc_slow(e, Cond::E, sp);
         } else {
-            LBL_RCE_RESOLVE_R
-        });
-        e.emit_hot(X64Insn::PopReg(Reg::Rdx));
-        // `LBL_RCE_RESOLVE_{R,W}` already sets `ZF = (Rax == 0)` and `PopReg` preserves EFLAGS!
-        jcc_slow(e, Cond::E, sp);
-        e.emit_hot_all(&[
-            X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
-            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        ]);
+            e.emit_hot(X64Insn::PushReg(Reg::Rax));
+            e.call_hot(if s.needs_write {
+                LBL_RCE_RESOLVE_W
+            } else {
+                LBL_RCE_RESOLVE_R
+            });
+            e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+            // `LBL_RCE_RESOLVE_{R,W}` already sets `ZF = (Rax == 0)` and `PopReg` preserves EFLAGS!
+            jcc_slow(e, Cond::E, sp);
+            e.emit_hot_all(&[
+                X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            ]);
+        }
     };
 
     // Case 0: Unbounded `InvariantOnly` memory loop (keep per-iteration CU, hoist stream bias(es)!)
@@ -13078,6 +13309,54 @@ fn emit_loop_preheader(
                 plan.bound,
                 LoopBound::SignedUpperLt { .. } | LoopBound::SignedUpperLe { .. }
             );
+            let bound_on_ee = plan.early_exit.is_some_and(|ee| ee.bound_on_early_exit);
+            let fast_step1_strict = step == 1
+                && !bound_on_ee
+                && matches!(
+                    plan.bound,
+                    LoopBound::UpperLt { .. }
+                        | LoopBound::UpperNe { .. }
+                        | LoopBound::SignedUpperLt { .. }
+                )
+                && !(is_signed && matches!(bound, LoopBoundOp::Imm(c) if (c as i64) < 0));
+            if fast_step1_strict {
+                // Pass 15A (proved in `Tier3LoopByteCopyProofs.step1_strict_trip_count_sub_exact`):
+                // `Rax = bound - iv; Jcc(Be, slow)` checks `iv < bound` AND computes exact
+                // wrap-free `N = bound - iv >= 1` in 3 insns (saving 7 insns on every `step == 1` loop!).
+                e.reserve_hot(64);
+                if is_signed {
+                    unsafe {
+                        e.fast_rr(1, 0x85, xiv, xiv);
+                    }
+                    jcc_slow(e, Cond::S, &mut sp0);
+                }
+                match bound {
+                    LoopBoundOp::Reg(b) => unsafe {
+                        e.fast_mov64_rr(Reg::Rax, map_reg(b));
+                    },
+                    LoopBoundOp::Imm(c) => unsafe {
+                        e.fast_mov_imm64(Reg::Rax, c);
+                    },
+                    LoopBoundOp::StackOff(off) => {
+                        e.emit_hot_all(&[
+                            X64Insn::Load64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
+                            X64Insn::Load64(Reg::Rax, Reg::Rax, off as i32),
+                        ]);
+                    }
+                }
+                if is_signed && matches!(bound, LoopBoundOp::Reg(_) | LoopBoundOp::StackOff(_)) {
+                    e.reserve_hot(16);
+                    unsafe {
+                        e.fast_rr(1, 0x85, Reg::Rax, Reg::Rax);
+                    }
+                    jcc_slow(e, Cond::S, &mut sp0);
+                }
+                e.reserve_hot(24);
+                unsafe {
+                    e.fast_rr(1, 0x29, Reg::Rax, xiv); // Rax = bound - iv
+                }
+                jcc_slow(e, Cond::Be, &mut sp0); // bail iff bound <= iv
+            } else {
             e.reserve_hot(112);
             if is_signed {
                 // Reject `iv < 0` so signed comparisons coincide 100% with unsigned `[0, i64::MAX]`.
@@ -13120,7 +13399,6 @@ fn emit_loop_preheader(
                     jcc_slow(e, Cond::A, &mut sp0);
                 }
             }
-            let bound_on_ee = plan.early_exit.is_some_and(|ee| ee.bound_on_early_exit);
             let cmp_iv = if bound_on_ee {
                 // Pass 13B: `ctrl_iv` is stepped `+step` in Block 1 BEFORE the early-exit bound
                 // check, so compute `Rdx = iv_0 + step` (bailing on carry or signed wrap) and
@@ -13214,6 +13492,7 @@ fn emit_loop_preheader(
                     }
                     jcc_slow(e, Cond::B, &mut sp0);
                 }
+            }
             }
         }
         LoopBound::CountdownNe0 { cnt, dec } => {
@@ -13316,18 +13595,29 @@ fn emit_loop_preheader(
     e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
     jcc_slow(e, Cond::L, &mut sp1);
 
-    // Resolve Stream 0 (`N` at `[rsp + 0]`) -> `Rdx = bias0`
+    // Resolve Stream 0 (`N` at `[rsp + 0]`) -> `Rdx = bias0` (or `Rax = host0` if `want_direct_host`)
     emit_resolve_stream(e, &plan.streams[0], Some(0), &mut sp1);
 
     if plan.num_streams == 2 {
-        // Save `bias0` (`[rsp + 0] = bias0`, `[rsp + 8] = N`), resolve Stream 1 -> `Rcx = bias1`, restore `Rdx = bias0`!
-        e.emit_hot(X64Insn::PushReg(Reg::Rdx)); // stack depth = 2
-        emit_resolve_stream(e, &plan.streams[1], Some(8), &mut sp2);
-        e.reserve_hot(16);
-        unsafe {
-            e.fast_mov64_rr(Reg::Rcx, Reg::Rdx);
+        if want_direct_host {
+            // Save `host0` (`[rsp + 0] = host0`, `[rsp + 8] = N`), resolve Stream 1 -> `Rcx = host1`, restore `Rdx = host0`!
+            e.emit_hot(X64Insn::PushReg(Reg::Rax)); // stack depth = 2
+            emit_resolve_stream(e, &plan.streams[1], Some(8), &mut sp2);
+            e.reserve_hot(16);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rcx, Reg::Rax);
+            }
+            e.emit_hot(X64Insn::PopReg(Reg::Rdx)); // stack depth = 1
+        } else {
+            // Save `bias0` (`[rsp + 0] = bias0`, `[rsp + 8] = N`), resolve Stream 1 -> `Rcx = bias1`, restore `Rdx = bias0`!
+            e.emit_hot(X64Insn::PushReg(Reg::Rdx)); // stack depth = 2
+            emit_resolve_stream(e, &plan.streams[1], Some(8), &mut sp2);
+            e.reserve_hot(16);
+            unsafe {
+                e.fast_mov64_rr(Reg::Rcx, Reg::Rdx);
+            }
+            e.emit_hot(X64Insn::PopReg(Reg::Rdx)); // stack depth = 1
         }
-        e.emit_hot(X64Insn::PopReg(Reg::Rdx)); // stack depth = 1
     }
 
     // ALL GUARDS PASSED! Pop `N` (`stack depth = 0`), then finalize CU & `Rcx` setup.
@@ -13397,7 +13687,17 @@ fn emit_loop_optimized_block(
     // Define `LBL_BLOCK_BASE + start_pc` at the PREHEADER so external entries run the guard once.
     e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
 
-    let (sp0, sp1, sp2) = emit_loop_preheader(e, plan);
+    let direct_qword_copy = matches!(
+        plan.byte_copy,
+        Some(bc) if bc.elem_bytes == 8 && bc.direct_ok
+    );
+    let want_direct_host = (direct_qword_copy || (plan.qword_cmp.is_some() && plan.early_exit.is_some()))
+        && plan.num_streams == 2
+        && plan.streams[0].min_off == 0
+        && plan.streams[1].min_off == 0
+        && plan.bound != LoopBound::InvariantOnly;
+
+    let (sp0, sp1, sp2) = emit_loop_preheader(e, plan, want_direct_host);
 
     let emit_cmp_jcc_operands = |e: &mut FastEmitter,
                                  is_jmp32: bool,
@@ -13494,10 +13794,6 @@ fn emit_loop_optimized_block(
     };
 
     let cold_slow_loop = e.eager && !e.cold_emit_mode;
-    let direct_qword_copy = matches!(
-        plan.byte_copy,
-        Some(bc) if bc.elem_bytes == 8 && bc.direct_ok
-    );
 
     // ---- 0. Optional 8-byte QWORD fast copy preamble for hoisted 1-byte or 8-byte `memcpy` loops ----
     // - When `elem_bytes == 8 && !has_tmp_regs`: runs ALL `N >= 1` qwords directly in a 4-insn loop
@@ -13603,19 +13899,21 @@ fn emit_loop_optimized_block(
                 X64Insn::MovRR64(Reg::Rcx, xtmp),
             ]);
         }
-        let ss = &plan.streams[bc.src_stream as usize];
-        let ds = &plan.streams[bc.dst_stream as usize];
-        if let Some(br) = ss.base_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(br)));
-        }
-        if let Some(ir) = ss.iv_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(ir)));
-        }
-        if let Some(br) = ds.base_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(br)));
-        }
-        if let Some(ir) = ds.iv_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
+        if !want_direct_host {
+            let ss = &plan.streams[bc.src_stream as usize];
+            let ds = &plan.streams[bc.dst_stream as usize];
+            if let Some(br) = ss.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(br)));
+            }
+            if let Some(ir) = ss.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(ir)));
+            }
+            if let Some(br) = ds.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(br)));
+            }
+            if let Some(ir) = ds.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
+            }
         }
         for r in 0..10u8 {
             if (bc.iv_mask & (1u16 << r)) != 0 {
@@ -13656,19 +13954,21 @@ fn emit_loop_optimized_block(
     } else if let (Some(qc), Some(ee)) = (plan.qword_cmp, plan.early_exit) {
         let xv0 = map_reg(qc.v0_reg);
         let xv1 = map_reg(qc.v1_reg);
-        let s0 = &plan.streams[0];
-        let s1 = &plan.streams[1];
-        if let Some(br) = s0.base_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(br)));
-        }
-        if let Some(ir) = s0.iv_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(ir)));
-        }
-        if let Some(br) = s1.base_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(br)));
-        }
-        if let Some(ir) = s1.iv_reg {
-            e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
+        if !want_direct_host {
+            let s0 = &plan.streams[0];
+            let s1 = &plan.streams[1];
+            if let Some(br) = s0.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(br)));
+            }
+            if let Some(ir) = s0.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(ir)));
+            }
+            if let Some(br) = s1.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(br)));
+            }
+            if let Some(ir) = s1.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
+            }
         }
         let qcmp_loop = e.fresh_local();
         let qcmp_mismatch = e.fresh_local();
@@ -15632,8 +15932,93 @@ impl SbpfCompiledProgram {
             sc.hot_blocks.reserve(sc.all_blocks.len());
         }
         sc.cold_blocks_list.clear();
-        for &(s, end, ic) in &sc.all_blocks {
-            if get_bit(&sc.cold_bits, s) {
+        for ai in 0..sc.all_blocks.len() {
+            let (s, end, ic) = sc.all_blocks[ai];
+            // Pass 15B-1: Cold-split single-predecessor forward `Ja` immediately after `Jcc +1`
+            // so `emit_jcc` inverts `Jcc +1` to fall straight through into `end` (`next_hot`) with
+            // 0 `AddMemImm64` and 0 `JmpRel32(0)` (e.g. `jup6[5] pc=7835`: `jlt r2, r4, +1; ja +63`)!
+            let is_cold_ja_after_jcc1 = !get_bit(&sc.cold_bits, s)
+                && ic == 1
+                && end == s + 1
+                && text[s * 8] == 0x05
+                && i16::from_le_bytes([text[s * 8 + 2], text[s * 8 + 3]]) > 0
+                && s != entry_pc
+                && !get_bit(&sc.branch_targets, s)
+                && !get_bit(&sc.call_targets, s)
+                && get_kind4(&sc.body_kind_bits, s) == CalleeFrameKind::Full
+                && ai > 0
+                && {
+                    let (ps, pe, _) = sc.all_blocks[ai - 1];
+                    !get_bit(&sc.cold_bits, ps)
+                        && pe == s
+                        && pe > ps
+                        && get_kind4(&sc.body_kind_bits, ps) == CalleeFrameKind::Full
+                        && {
+                            let lo = (pe - 1) * 8;
+                            let lopc = text[lo];
+                            let lcls = lopc & 0x07;
+                            let is_jcc = (lcls == 0x05
+                                && lopc != 0x05
+                                && lopc != 0x85
+                                && lopc != 0x8d
+                                && lopc != 0x95
+                                && lopc != 0x9d)
+                                || (enable_jmp32 && lcls == 0x06);
+                            is_jcc && i16::from_le_bytes([text[lo + 2], text[lo + 3]]) == 1
+                        }
+                }
+                && sc.all_blocks.get(ai + 1).is_some_and(|&(ns, _, _)| {
+                    if ns != end
+                        || get_bit(&sc.cold_bits, ns)
+                        || get_kind4(&sc.body_kind_bits, ns) != CalleeFrameKind::Full
+                    {
+                        return false;
+                    }
+                    let ja_off = i16::from_le_bytes([text[s * 8 + 2], text[s * 8 + 3]]);
+                    let ja_tgt = (s as isize) + 1 + (ja_off as isize);
+                    let tgt_is_cold = ja_tgt >= 0
+                        && (ja_tgt as usize) < num_slots
+                        && get_bit(&sc.cold_bits, ja_tgt as usize);
+                    if tgt_is_cold {
+                        return true;
+                    }
+                    // Loop-continuation heuristic: `ns..ne` (or its 2-block superblock) contains a
+                    // backedge targeting `<= ns` while `Ja` jumps forward past `ne` (loop exit)!
+                    let mut scan = ai + 1;
+                    let mut lim = ns;
+                    while scan < sc.all_blocks.len() && scan <= ai + 6 {
+                        let (bs, be, _) = sc.all_blocks[scan];
+                        if bs != lim || be <= bs || get_bit(&sc.cold_bits, bs) {
+                            break;
+                        }
+                        let lo = (be - 1) * 8;
+                        let lopc = text[lo];
+                        let lcls = lopc & 0x07;
+                        let is_br = lopc == 0x05
+                            || (lcls == 0x05
+                                && !matches!(lopc, 0x85 | 0x8d | 0x95 | 0x9d))
+                            || (enable_jmp32 && lcls == 0x06);
+                        if is_br {
+                            let bo16 = i16::from_le_bytes([text[lo + 2], text[lo + 3]]);
+                            let bt = ((be - 1) as isize) + 1 + (bo16 as isize);
+                            if bt >= 0 && (bt as usize) <= ns && ja_tgt >= be as isize {
+                                return true;
+                            }
+                            if lopc == 0x05 || bo16 <= 0 {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                        lim = be;
+                        scan += 1;
+                    }
+                    false
+                });
+            if get_bit(&sc.cold_bits, s) || is_cold_ja_after_jcc1 {
+                if is_cold_ja_after_jcc1 {
+                    set_bit(&mut sc.cold_bits, s);
+                }
                 sc.cold_blocks_list.push((s, end));
             } else {
                 sc.hot_blocks.push((s, end, ic));

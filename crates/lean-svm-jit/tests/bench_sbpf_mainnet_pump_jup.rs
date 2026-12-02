@@ -1008,6 +1008,7 @@ impl SbpfMainnetEngine {
                                 | X64Insn::CmpImm64(_, _)
                                 | X64Insn::CmpImm32(_, _)
                                 | X64Insn::CmpMemRR64(_, _, _)
+                                | X64Insn::CmpMemImm64(_, _, _)
                                 | X64Insn::TestRR64(_, _)
                                 | X64Insn::TestRR32(_, _)
                                 | X64Insn::TestImm64(_, _)
@@ -1427,6 +1428,52 @@ fn verify_and_report(label: &str, name: &str) {
                 let imm = ((raw >> 32) as u32) as i32;
                 println!("        pc={cur:6}: opc=0x{opc:02x} dst=r{dst} src=r{src} off={off} imm={imm}");
                 cur += if opc == 0x18 { 2 } else { 1 };
+            }
+        }
+    }
+    if let Ok(spec) = std::env::var("DUMP_X64_PCS") {
+        for tok in spec.split(',') {
+            let mut it = tok.split(':');
+            if let (Some(ps), Some(pcs)) = (it.next(), it.next()) {
+                if let (Ok(pidx), Ok(pc)) = (ps.parse::<usize>(), pcs.parse::<usize>()) {
+                    if let Some(pk) = engine.prog_order.get(pidx) {
+                        let prog = &engine.programs[pk];
+                        let code = prog.compiled.machine_code_bytes();
+                        let meta = prog.compiled.debug_block_entries();
+                        if let Some((idx, &(off0_u32, _, insn_cnt))) = meta.iter().enumerate().find(|(_, &(_, sp, _))| sp as usize == pc) {
+                            let off0 = off0_u32 as usize;
+                            let off1 = meta.get(idx + 1).map_or(prog.compiled.hot_code_length(), |&(n, _, _)| n as usize).min(code.len());
+                            println!("  === DUMP {label} prog[{pidx}] pc={pc} (+{insn_cnt} sbpf) hot=[0x{off0:x}..0x{off1:x}) ===");
+                            let mut cur = pc;
+                            for _ in 0..insn_cnt {
+                                if cur * 8 + 8 > prog.text.len() { break; }
+                                let raw = u64::from_le_bytes(prog.text[cur * 8..cur * 8 + 8].try_into().unwrap());
+                                let opc = raw as u8;
+                                let dst = ((raw >> 8) as u8) & 0x0F;
+                                let src = ((raw >> 8) as u8) >> 4;
+                                let off = ((raw >> 16) as u16) as i16;
+                                let imm = ((raw >> 32) as u32) as i32;
+                                println!("    sbpf {cur:6}: opc=0x{opc:02x} dst=r{dst} src=r{src} off={off} imm={imm}");
+                                cur += if opc == 0x18 { 2 } else { 1 };
+                            }
+                            let mut pos = off0;
+                            let mut ni = 0usize;
+                            while pos < off1 && ni < 120 {
+                                match lean_svm_jit::x64::decode_insn(&code[pos..]) {
+                                    Some((ins, len)) => {
+                                        println!("    x64  0x{pos:06x} (+{len:2}): {ins:?}");
+                                        pos += len;
+                                        ni += 1;
+                                    }
+                                    None => {
+                                        println!("    x64  0x{pos:06x}: <ERR>");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }

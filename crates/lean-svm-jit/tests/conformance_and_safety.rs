@@ -116,6 +116,8 @@ fn x64_encode_decode_roundtrip_exhaustive() {
             check(Insn::LeaDisp64(d, s, -128));
             check(Insn::SubMemRR64(d, 0, s));
             check(Insn::CmpMemRR64(d, 0, s));
+            check(Insn::CmpMemImm64(d, 7600, 8));
+            check(Insn::CmpMemImm64(d, 7600, 0x1000));
             check(Insn::AddRegMem64(d, s, 24));
             check(Insn::SubRegMem64(d, s, -16));
             if s != Reg::Rsp {

@@ -114,6 +114,7 @@ inductive ProdInsn where
   | subMemImm32   (base : Reg) (disp : Int32) (imm : Int32)
   | subMemRR64    (base : Reg) (disp : Int32) (src : Reg)
   | cmpMemRR64    (base : Reg) (disp : Int32) (src : Reg)
+  | cmpMemImm64   (base : Reg) (disp : Int32) (imm : Int32)
   | cmpMemSibRR64 (base idx : Reg) (disp : Int32) (src : Reg)
   | addRegMem64   (dst base : Reg) (disp : Int32)
   | addRegMemSib64 (dst base idx : Reg) (disp : Int32)
@@ -574,6 +575,7 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
           | 0, true  => return (.addMemImm64 base disp imm, 6 + n)
           | 5, true  => return (.subMemImm64 base disp imm, 6 + n)
           | 5, false => return (.subMemImm32 base disp imm, 6 + n)
+          | 7, true  => return (.cmpMemImm64 base disp imm, 6 + n)
           | _, _ => none
         else
           let d ← decReg rxB (m &&& 7)
@@ -603,6 +605,7 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
           | 0, true  => return (.addMemImm64 base disp imm, 3 + n)
           | 5, true  => return (.subMemImm64 base disp imm, 3 + n)
           | 5, false => return (.subMemImm32 base disp imm, 3 + n)
+          | 7, true  => return (.cmpMemImm64 base disp imm, 3 + n)
           | _, _ => none
         else
           let d ← decReg rxB (m &&& 7)
@@ -915,6 +918,10 @@ def execProdInsn (st : MachineState) (ilen : UInt64) (i : ProdInsn) : ExecResult
     match st.mem.readN (st.regs b + sext32 disp) 8 with
     | none => .trap .gp
     | some old => adv { st with flags := subFlags64 old (st.regs s) }
+  | .cmpMemImm64 b disp imm =>
+    match st.mem.readN (st.regs b + sext32 disp) 8 with
+    | none => .trap .gp
+    | some old => adv { st with flags := subFlags64 old (sext32 imm) }
   | .cmpMemSibRR64 b idx disp s =>
     match st.mem.readN (st.regs b + st.regs idx + sext32 disp) 8 with
     | none => .trap .gp

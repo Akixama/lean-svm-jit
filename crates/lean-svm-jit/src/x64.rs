@@ -229,6 +229,7 @@ pub enum Insn {
     SubMemImm32(Reg, i32, i32),
     SubMemRR64(Reg, i32, Reg),
     CmpMemRR64(Reg, i32, Reg),
+    CmpMemImm64(Reg, i32, i32),
     CmpMemSibRR64(Reg, Reg, i32, Reg),
     AddRegMem64(Reg, Reg, i32),
     AddRegMemSib64(Reg, Reg, Reg, i32),
@@ -386,6 +387,9 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::AddRegMemSib64(..)
         | Insn::SubRegMemSib64(..) => 8,
         Insn::LoadSib16z(..) | Insn::LoadSib8z(..) | Insn::StoreSib16(..) => 9,
+        Insn::CmpMemImm64(base, _, imm) => {
+            2 + mem_disp32_len(base) + if imm >= -128 && imm <= 127 { 1 } else { 4 }
+        }
         Insn::AddMemImm64(base, _, _)
         | Insn::SubMemImm64(base, _, _)
         | Insn::SubMemImm32(base, _, _)
@@ -626,6 +630,17 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
         Insn::CmpMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x39]);
             push_mem_disp32(out, s.lo3(), base, disp);
+        }
+        Insn::CmpMemImm64(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x83]);
+                push_mem_disp32(out, 7, base, disp);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x81]);
+                push_mem_disp32(out, 7, base, disp);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
         }
         Insn::CmpMemSibRR64(base, idx, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), idx.hi1(), base.hi1()), 0x39]);
@@ -1132,6 +1147,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (0, true) => Insn::AddMemImm64(base, disp, imm),
                     (5, true) => Insn::SubMemImm64(base, disp, imm),
                     (5, false) => Insn::SubMemImm32(base, disp, imm),
+                    (7, true) => Insn::CmpMemImm64(base, disp, imm),
                     _ => return None,
                 };
                 Some((insn, 2 + n + n2))
@@ -1168,6 +1184,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (0, true) => Insn::AddMemImm64(base, disp, imm),
                     (5, true) => Insn::SubMemImm64(base, disp, imm),
                     (5, false) => Insn::SubMemImm32(base, disp, imm),
+                    (7, true) => Insn::CmpMemImm64(base, disp, imm),
                     _ => return None,
                 };
                 Some((insn, 3 + n))
@@ -1965,6 +1982,12 @@ unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
                 let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                 let old = read_host(addr, 8, pc)?;
                 let rhs = regs[s as usize];
+                flags = Flags::sub64(old, rhs);
+            }
+            Insn::CmpMemImm64(b, disp, imm) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                let old = read_host(addr, 8, pc)?;
+                let rhs = imm as i64 as u64;
                 flags = Flags::sub64(old, rhs);
             }
             Insn::CmpMemSibRR64(b, idx, disp, s) => {

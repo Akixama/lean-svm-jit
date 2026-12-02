@@ -657,4 +657,32 @@ theorem early_exit_bounded_blk1_iv_trip_and_cu_exact
       omega
     · exact (early_exit_blk1_iv_cu_exact ((bound - (iv0 + step)) / step + 1) k1 k2).2
 
+/-- **Round 15 Theorem 2 (`step1_strict_trip_count_sub_exact`):**
+    For any `step = 1` strict-upper-bound (`UpperLt` / `UpperNe`) loop preheader, executing
+    `mov rax, bound; sub rax, iv; jbe slow; cmp rax, 0x01FF_FFFF; ja slow` (eliminating
+    `cmp bound, -2`, `cmp iv, bound`, `sub bound, 1`, `add 1`, and `jb`) produces the exact
+    wrap-free trip count `N = bound - iv` satisfying `1 ≤ N ≤ 0x01FF_FFFF`, `iv + t < bound`
+    for every `t < N`, and `iv + N = bound` — even when `bound = u64::MAX`! -/
+theorem step1_strict_trip_count_sub_exact (iv bound : UInt64)
+    (hNotBe : ¬ (bound ≤ iv))
+    (hCap : (bound - iv).toNat ≤ 0x01FF_FFFF) :
+    let n : Nat := (bound - iv).toNat
+    1 ≤ n ∧
+    n ≤ 0x01FF_FFFF ∧
+    iv.toNat + n = bound.toNat ∧
+    (∀ t, t < n → iv.toNat + t < bound.toNat) ∧
+    iv + (bound - iv) = bound := by
+  have hLt : iv.toNat < bound.toNat := by
+    have hLe : ¬ (bound.toNat ≤ iv.toNat) := fun h => hNotBe (UInt64.le_iff_toNat_le.mpr h)
+    omega
+  have hSub : (bound - iv).toNat = bound.toNat - iv.toNat := by
+    rw [UInt64.toNat_sub_of_le bound iv (UInt64.le_iff_toNat_le.mpr (Nat.le_of_lt hLt))]
+  refine ⟨by omega, hCap, by omega, fun t ht => by omega, ?_⟩
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  change (iv + (bound - iv)).toNat = bound.toNat
+  rw [UInt64.toNat_add, hSub]
+  have hB : bound.toNat < 2 ^ 64 := bound.toBitVec.isLt
+  rw [Nat.add_sub_cancel' (Nat.le_of_lt hLt), Nat.mod_eq_of_lt hB]
+
 end LeanSvmJit.Tier3LoopByteCopyProofs

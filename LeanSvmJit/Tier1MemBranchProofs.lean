@@ -1013,7 +1013,6 @@ theorem diamond_bool_branch_fusion_sound (cond1 isJeqZero : Bool) (cuTotal : Int
     let rxRef : UInt64 := if cond1 then 1 else 0
     let cu1 : Int := if cond1 then 1 else 0 -- skipped `mov rX, 0`
     let skipItRef : Bool := if isJeqZero then (rxRef == 0) else (rxRef != 0)
-    let cu2 : Int := if skipItRef then 1 else 0 -- skipped `skip_insn`
     let cuRef : Int := cuTotal - (if hasAnd then 5 else 4) + cu1 - (if skipItRef then 0 else 1)
     let branchTaken : Bool := if isJeqZero then !cond1 else cond1
     let takenRefund : Int := if isJeqZero then 1 else 2
@@ -1022,5 +1021,26 @@ theorem diamond_bool_branch_fusion_sound (cond1 isJeqZero : Bool) (cuTotal : Int
     let cuFused : Int := cuTotal - (if hasAnd then 6 else 5) + (if branchTaken then takenRefund else ftRefund)
     branchTaken = skipItRef ∧ rxFused = rxRef ∧ cuFused = cuRef := by
   cases cond1 <;> cases isJeqZero <;> cases hasAnd <;> simp <;> omega
+
+/-- **Round 15 Theorem 1 (`lddw_diamond_sink_exact`):**
+    For the heap-init / default-value diamond `lddw rB, imm64; Jcc(cond rA), +1; mov rB, rA;
+    [mov rA, rB]` (with `rA ≠ rB`, e.g. Solana `BumpAllocator::alloc`), sinking `movabs rB, imm64`
+    (and optional `mov rA, imm64`) into the taken `+1`-CU diamond stub while executing only
+    `mov rB, rA` on the hot fallthrough (eliding the no-op `mov rA, rB` since `rB == rA`!)
+    produces bit-exact `(rA', rB', remaining_cu)` on BOTH paths! -/
+theorem lddw_diamond_sink_exact (cond : Bool) (hasCopyBack : Bool)
+    (rA imm64 : UInt64) (cuTotal : Int) :
+    let patCu : Int := if hasCopyBack then 4 else 3
+    -- Reference sBPF semantics: `rB := imm64; if !cond then rB := rA; if hasCopyBack then rA := rB`
+    let rB_ref : UInt64 := if cond then imm64 else rA
+    let rA_ref : UInt64 := if hasCopyBack then rB_ref else rA
+    let cu_ref : Int := cuTotal - patCu + (if cond then 1 else 0)
+    -- Sunk JIT semantics: taken stub sets `rB := imm64` (and `rA := imm64` if `hasCopyBack`) + refund 1;
+    -- fallthrough sets `rB := rA` and leaves `rA` untouched!
+    let rB_jit : UInt64 := if cond then imm64 else rA
+    let rA_jit : UInt64 := if cond then (if hasCopyBack then imm64 else rA) else rA
+    let cu_jit : Int := (cuTotal - patCu) + (if cond then 1 else 0)
+    rA_jit = rA_ref ∧ rB_jit = rB_ref ∧ cu_jit = cu_ref := by
+  cases cond <;> cases hasCopyBack <;> simp
 
 end LeanSvmJit.Tier1MemBranchProofs

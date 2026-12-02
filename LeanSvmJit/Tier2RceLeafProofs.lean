@@ -264,7 +264,7 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
           | _, _ => some (baseXr, 0, startIdx + 1)
         else some (baseXr, 0, startIdx + 1)
       | .leaDisp64 .rax baseXr m =>
-        if m.toInt > 0 then some (baseXr, m.toInt, startIdx + 1) else none
+        if m.toInt ≠ 0 then some (baseXr, m.toInt, startIdx + 1) else none
       | _ => none
     match baseAndIdx? with
     | none => none
@@ -618,5 +618,71 @@ theorem rce_dirty_stack_alias_runtime_check_sound
   intro i hi
   rw [hDisjoint (sLo + i) (by omega) (by omega)]
   exact hEntry i hi
+
+/-- **Round 16 Theorem 1 (`rce_lea_neg_wrap_sound`):**
+    1-insn `lea rax, [base + minOff]` for ANY `minOff` (including negative `minOff < 0`,
+    eliminating `mov + sub + jb`!) is 100% sound without an underflow `jb` guard:
+    whenever `LBL_RCE_RESOLVE_{R,W}` accepts `(lo = base + minOff, span - 1)` against any
+    non-wrapping region (`vaddr + len ≤ 2^64`), then `lo + span ≤ 2^64`, so for EVERY access
+    `[rel, rel + w) ⊆ [0, span)` inside the window, `base + (minOff + rel) = lo + rel`
+    without 64-bit wraparound and `[lo + rel, lo + rel + w) ⊆ [vaddr, vaddr + len)`! -/
+theorem rce_lea_neg_wrap_sound
+    (base minOffU64 vaddr len : UInt64) (span rel w : Nat)
+    (hSpanPos : 1 ≤ span)
+    (hWPos : 1 ≤ w)
+    (hRelBound : rel + w ≤ span)
+    (hRegNoWrap : vaddr.toNat + len.toNat ≤ 2 ^ 64)
+    (hLoGe : vaddr.toNat ≤ (base + minOffU64).toNat)
+    (hSpanOk : ((base + minOffU64).toNat - vaddr.toNat) + (span - 1) < len.toNat) :
+    let lo := base + minOffU64
+    lo.toNat + span ≤ 2 ^ 64 ∧
+    (base + (minOffU64 + UInt64.ofNat rel)).toNat = lo.toNat + rel ∧
+    vaddr.toNat ≤ lo.toNat + rel ∧
+    lo.toNat + rel + w ≤ vaddr.toNat + len.toNat := by
+  intro lo
+  have hlo : lo.toNat = (base + minOffU64).toNat := rfl
+  have hLoSpan : lo.toNat + span ≤ vaddr.toNat + len.toNat := by omega
+  have hLoNoWrap : lo.toNat + span ≤ 2 ^ 64 := by omega
+  have hAssoc : base + (minOffU64 + UInt64.ofNat rel) = lo + UInt64.ofNat rel := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    show (base.toNat + (minOffU64.toNat + rel % 2 ^ 64) % 2 ^ 64) % 2 ^ 64 =
+         ((base.toNat + minOffU64.toNat) % 2 ^ 64 + rel % 2 ^ 64) % 2 ^ 64
+    rw [Nat.add_mod_mod, Nat.mod_add_mod, Nat.add_assoc]
+  have hRelLt : rel < 2 ^ 64 := by omega
+  have hAddExact : (lo + UInt64.ofNat rel).toNat = lo.toNat + rel := by
+    show (lo.toNat + rel % 2 ^ 64) % 2 ^ 64 = lo.toNat + rel
+    rw [Nat.mod_eq_of_lt hRelLt]
+    exact Nat.mod_eq_of_lt (by omega)
+  refine ⟨hLoNoWrap, ?_, by omega, by omega⟩
+  rw [hAssoc, hAddExact]
+
+/-- **Round 16 Theorem 2 (`mem_b1_sub_no_jb_sound`):**
+    For 1-byte `LBL_MEM_{R,W}_1` across ALL non-wrapping regions (`vaddr + len ≤ 2^64`,
+    including Fixed, L1, and L2), `cmp [len], (va - vaddr); jbe miss` is 100% equivalent
+    to `vaddr ≤ va ∧ va - vaddr < len` — eliminating the redundant `jb` branch! -/
+theorem mem_b1_sub_no_jb_sound (va vaddr len : UInt64)
+    (hRegNoWrap : vaddr.toNat + len.toNat ≤ 2 ^ 64) :
+    ((va - vaddr).toNat < len.toNat) ↔ (vaddr.toNat ≤ va.toNat ∧ va.toNat - vaddr.toNat < len.toNat) := by
+  have hva : va.toNat < 2 ^ 64 := va.toBitVec.isLt
+  have hvd : vaddr.toNat < 2 ^ 64 := vaddr.toBitVec.isLt
+  have hSub : (va - vaddr).toNat = (2 ^ 64 - vaddr.toNat + va.toNat) % 2 ^ 64 := by
+    exact BitVec.toNat_sub va.toBitVec vaddr.toBitVec
+  rw [hSub]
+  by_cases hGe : vaddr.toNat ≤ va.toNat
+  · have hEq : (2 ^ 64 - vaddr.toNat + va.toNat) % 2 ^ 64 = va.toNat - vaddr.toNat := by
+      have hRewrite : 2 ^ 64 - vaddr.toNat + va.toNat = 2 ^ 64 + (va.toNat - vaddr.toNat) := by omega
+      rw [hRewrite, Nat.add_mod_left]
+      exact Nat.mod_eq_of_lt (by omega)
+    rw [hEq]
+    constructor
+    · intro h; exact ⟨hGe, h⟩
+    · intro ⟨_, h⟩; exact h
+  · have hEq : (2 ^ 64 - vaddr.toNat + va.toNat) % 2 ^ 64 = 2 ^ 64 - vaddr.toNat + va.toNat := by
+      exact Nat.mod_eq_of_lt (by omega)
+    rw [hEq]
+    constructor
+    · intro h; omega
+    · intro ⟨h1, _⟩; omega
 
 end LeanSvmJit.Tier2RceLeafProofs

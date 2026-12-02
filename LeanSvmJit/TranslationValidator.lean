@@ -313,8 +313,8 @@ def isNoopSbpf (ver : Sbpf.Version) (sb : Sbpf.Insn) : Bool :=
   | .alu64Imm .xor d imm => d.toNat < 10 && isZeroI32 imm
   | _ => false
 
-/-- Match 2-instruction `sbpf_jit.rs` LEA fusion (`mov64 d, s; add64 d, imm` → `leaDisp64 d s imm`,
-    or `mov64 d, s; add64 d, t` → `leaSib64 d s t 0 0` when `d ≠ t`). -/
+/-- Match 2-instruction `sbpf_jit.rs` LEA & 3-operand IMUL fusion (`mov64 d, s; add64 d, imm` → `leaDisp64`,
+    `mov64 d, s; add64 d, t` → `leaSib64`, `mov64 d, s; mul64 d, imm` → `imulImm64` / `leaSib64` for 2/3/5/9). -/
 def matchFused2Alu (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
   match sb1, sb2, xi with
   | .alu64Reg .mov d1 s1, .alu64Imm .add d2 imm, .leaDisp64 xd xs xv =>
@@ -322,6 +322,12 @@ def matchFused2Alu (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
   | .alu64Reg .mov d1 s1, .alu64Reg .add d2 t2, .leaSib64 xd xs xt sc disp =>
     d1 == d2 && d1 != t2 && sc == 0 && disp == 0 &&
     checkReg d1 xd && checkReg s1 xs && checkReg t2 xt
+  | .alu64Reg .mov d1 s1, .alu64Imm .mul d2 imm, .imulImm64 xd xs xv =>
+    d1 == d2 && checkReg d1 xd && checkReg s1 xs && xv == imm
+  | .alu64Reg .mov d1 s1, .alu64Imm .mul d2 imm, .leaSib64 xd xs xt sc disp =>
+    d1 == d2 && xs == xt && disp == 0 &&
+    checkReg d1 xd && checkReg s1 xs &&
+    ((imm == 2 && sc == 0) || (imm == 3 && sc == 1) || (imm == 5 && sc == 2) || (imm == 9 && sc == 3))
   | _, _, _ => false
 
 /-- Match 2-instruction `sbpf_jit.rs` shift zero/sign-ext fusion (`lsh64 d, 32; rsh64/arsh64 d, 32`,
@@ -1023,6 +1029,74 @@ private theorem matchFused2Alu_sound {ver : Sbpf.Version} {sb1 sb2 : Sbpf.Insn} 
             refine ⟨g1, g2, _, by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
                     by simp [stepPureSbpf, evalAlu64, hLtD, g2], rfl, ?_, rfl, ?_, ?_, rfl⟩
             · rw [hg2Eq, hv, hGs]; exact regsRefine_setReg hRef hMapD
+            · exact setReg_preserves_r15 hMapD
+            · exact setReg_preserves_rbp hMapD
+          | _ => cases hMatch
+        | mul =>
+          cases xi with
+          | imulImm64 xd xs xv =>
+            simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+            rcases hMatch with ⟨⟨⟨rfl, hMapD⟩, hMapS⟩, hv⟩
+            have hLtD := sbpfRegToX64_lt_ten hMapD
+            have hLtS := sbpfRegToX64_lt_ten hMapS
+            have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+            let g1 := g.set d1.toNat (g s1.toNat)
+            let g2 := g1.set d1.toNat (g1 d1.toNat * sext32 imm)
+            have hg2Eq : g2 = g.set d1.toNat (g s1.toNat * sext32 imm) := by
+              funext k
+              simp only [g2, g1, GuestRegs.set]
+              by_cases hk : k = d1.toNat <;> simp [hk]
+            refine ⟨g1, g2, _, by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                    by simp [stepPureSbpf, evalAlu64, hLtD, g2], rfl, ?_, rfl, ?_, ?_, rfl⟩
+            · rw [hg2Eq, hv, hGs]; exact regsRefine_setReg hRef hMapD
+            · exact setReg_preserves_r15 hMapD
+            · exact setReg_preserves_rbp hMapD
+          | leaSib64 xd xs xt sc disp =>
+            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, checkReg] at hMatch
+            rcases hMatch with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hMapD⟩, hMapS⟩, hCase⟩
+            have hLtD := sbpfRegToX64_lt_ten hMapD
+            have hLtS := sbpfRegToX64_lt_ten hMapS
+            have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+            let g1 := g.set d1.toNat (g s1.toNat)
+            let g2 := g1.set d1.toNat (g1 d1.toNat * sext32 imm)
+            have hg2Eq : g2 = g.set d1.toNat (g s1.toNat * sext32 imm) := by
+              funext k
+              simp only [g2, g1, GuestRegs.set]
+              by_cases hk : k = d1.toNat <;> simp [hk]
+            have hMulEq : g s1.toNat + (g s1.toNat <<< (sc &&& 3).toUInt64) + 0 = g s1.toNat * sext32 imm := by
+              have hBase : ∀ (x : UInt64) (sh : Nat) (k : Nat),
+                  sh < 4 → k = 1 + 2 ^ sh →
+                  x + (x <<< UInt64.ofNat sh) + 0 = x * UInt64.ofNat k := by
+                intro x sh k hsh hk
+                rw [add_zero_u64]
+                apply UInt64.eq_of_toBitVec_eq
+                apply BitVec.eq_of_toNat_eq
+                have hShMod : ((UInt64.ofNat sh).toBitVec % 64).toNat = sh := by
+                  show (sh % 2 ^ 64) % 64 = sh; omega
+                have hShVal : (x <<< UInt64.ofNat sh).toNat = (x.toNat * 2 ^ sh) % 2 ^ 64 := by
+                  show ((x.toBitVec <<< ((UInt64.ofNat sh).toBitVec % 64).toNat).toNat) = _
+                  rw [hShMod, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+                  rfl
+                show (x.toNat + (x <<< UInt64.ofNat sh).toNat) % 2 ^ 64 =
+                     (x.toNat * (k % 2 ^ 64)) % 2 ^ 64
+                rw [hShVal, Nat.add_mod_mod]
+                have hkLt : k < 2 ^ 64 := by
+                  have : 2 ^ sh ≤ 8 := by
+                    match sh with | 0 | 1 | 2 | 3 => decide
+                  omega
+                rw [Nat.mod_eq_of_lt hkLt, hk, Nat.mul_add, Nat.mul_one]
+              rcases hCase with (((⟨rfl, rfl⟩ | ⟨rfl, rfl⟩) | ⟨rfl, rfl⟩) | ⟨rfl, rfl⟩)
+              · exact hBase (g s1.toNat) 0 2 (by omega) (by decide)
+              · exact hBase (g s1.toNat) 1 3 (by omega) (by decide)
+              · exact hBase (g s1.toNat) 2 5 (by omega) (by decide)
+              · exact hBase (g s1.toNat) 3 9 (by omega) (by decide)
+            refine ⟨g1, g2, _, by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                    by simp [stepPureSbpf, evalAlu64, hLtD, g2], rfl, ?_, rfl, ?_, ?_, rfl⟩
+            · simp only [hg2Eq, hGs]
+              change RegsRefine (g.set d1.toNat (g s1.toNat * sext32 imm))
+                { (st.setReg xd (g s1.toNat + (g s1.toNat <<< (sc &&& 3).toUInt64) + 0)) with rip := st.rip + ilen }
+              rw [hMulEq]
+              exact regsRefine_setReg hRef hMapD
             · exact setReg_preserves_r15 hMapD
             · exact setReg_preserves_rbp hMapD
           | _ => cases hMatch
@@ -2389,34 +2463,135 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
       match sb with
       | .alu64Reg .mov d 10 =>
         if let some xd := sbpfRegToX64 d.toNat then
-          if xi < endIdx && (decArr[xi]!.2.1 == .load64 xd .rbp (-48) || decArr[xi]!.2.1 == .movRR64 xd .rcx) then
+          -- Determine whether `mov d, r10` is fused with an immediately following `add/sub d, imm`
+          let fusedImmOpt : Option (Int × Nat) :=
+            if si + 1 < bodyLen then
+              match sbpfArr[si + 1]!.2.2 with
+              | .alu64Imm .add d2 imm => if d2 == d then some (imm.toInt, 2) else none
+              | .alu64Imm .sub d2 imm =>
+                if d2 == d && !ver.swapSubImm && imm.toInt ≠ -2147483648 then some (-imm.toInt, 2) else none
+              | _ => none
+            else none
+          let targetOff : Int := match fusedImmOpt with | some (t, _) => t | none => 0
+          let targetConsume : Nat := match fusedImmOpt with | some (_, c) => c | none => 1
+          -- Pass 16D: 1-insn register reuse `lea xd, [xk + delta]` / `mov xd, xk` from known `stackOff[k]`!
+          if !matched && xi < endIdx then
+            match decArr[xi]!.2.1 with
+            | .leaDisp64 xd2 xk delta =>
+              if xd2 == xd then
+                for k in [:10] do
+                  if sbpfRegToX64 k == some xk then
+                    if let some offK := stackOff[k]! then
+                      if offK + delta.toInt == targetOff then
+                        xi := xi + 1
+                        stackOff := stackOff.set! d.toNat (some targetOff)
+                        if let some (cb, _, _, _) := lastMem then
+                          if cb == d.toNat then lastMem := none
+                        si := si + targetConsume
+                        matched := true
+                        break
+            | .movRR64 xd2 xk =>
+              if xd2 == xd then
+                for k in [:10] do
+                  if sbpfRegToX64 k == some xk then
+                    if let some offK := stackOff[k]! then
+                      if offK == targetOff then
+                        xi := xi + 1
+                        stackOff := stackOff.set! d.toNat (some targetOff)
+                        if let some (cb, _, _, _) := lastMem then
+                          if cb == d.toNat then lastMem := none
+                        si := si + targetConsume
+                        matched := true
+                        break
+            | _ => pure ()
+          -- Pass 16D: 0-insn self-reuse when `stackOff[d]` ALREADY equals `targetOff`!
+          if !matched && stackOff[d.toNat]! == some targetOff then
+            si := si + targetConsume
+            matched := true
+          -- Fused `try_emit_lea_fusion` on `r10`: `[load64 rcx rbp -48]; leaDisp64 xd rcx targetOff; [subRegMem64 xd r15 _]`
+          if !matched && targetConsume == 2 && xi < endIdx then
+            let mut k := xi
+            if k < endIdx && decArr[k]!.2.1 == .load64 .rcx .rbp (-48) then
+              k := k + 1
+            if k < endIdx then
+              match decArr[k]!.2.1 with
+              | .leaDisp64 xd2 .rcx disp2 =>
+                if xd2 == xd && disp2.toInt == targetOff then
+                  k := k + 1
+                  if k < endIdx then
+                    match decArr[k]!.2.1 with
+                    | .subRegMem64 xd3 .r15 _ => if xd3 == xd then k := k + 1
+                    | _ => pure ()
+                  xi := k
+                  stackOff := stackOff.set! d.toNat (some targetOff)
+                  if let some (cb, _, _, _) := lastMem then
+                    if cb == d.toNat then lastMem := none
+                  si := si + 2
+                  matched := true
+              | _ => pure ()
+          if !matched && xi < endIdx && (decArr[xi]!.2.1 == .load64 xd .rbp (-48) || decArr[xi]!.2.1 == .movRR64 xd .rcx) then
             let mut k := xi + 1
             if k < endIdx then
               match decArr[k]!.2.1 with
-              | .subRegMem64 xd2 .r15 _ => if xd2 == xd then k := k + 1
-              | _ => pure ()
-            if si + 1 < bodyLen then
-              match sbpfArr[si + 1]!.2.2 with
-              | .alu64Imm .add d2 imm =>
-                if d2 == d && k < endIdx then
-                  match decArr[k]!.2.1 with
-                  | .addImm64 xd3 i2 =>
-                    if xd3 == xd && i2 == imm then
-                      xi := k + 1
-                      stackOff := stackOff.set! d.toNat (some imm.toInt)
-                      if let some (cb, _, _, _) := lastMem then
-                        if cb == d.toNat then lastMem := none
-                      si := si + 2
-                      matched := true
-                  | _ => pure ()
+              | .leaDisp64 xd2 xd3 disp2 =>
+                if targetConsume == 2 && xd2 == xd && xd3 == xd && disp2.toInt == targetOff then
+                  k := k + 1
+                  if k < endIdx then
+                    match decArr[k]!.2.1 with
+                    | .subRegMem64 xd4 .r15 _ => if xd4 == xd then k := k + 1
+                    | _ => pure ()
+                  xi := k
+                  stackOff := stackOff.set! d.toNat (some targetOff)
+                  if let some (cb, _, _, _) := lastMem then
+                    if cb == d.toNat then lastMem := none
+                  si := si + 2
+                  matched := true
               | _ => pure ()
             if !matched then
-              xi := k
-              stackOff := stackOff.set! d.toNat (some 0)
-              if let some (cb, _, _, _) := lastMem then
-                if cb == d.toNat then lastMem := none
-              si := si + 1
-              matched := true
+              if k < endIdx then
+                match decArr[k]!.2.1 with
+                | .subRegMem64 xd2 .r15 _ => if xd2 == xd then k := k + 1
+                | _ => pure ()
+              if si + 1 < bodyLen then
+                match sbpfArr[si + 1]!.2.2 with
+                | .alu64Imm .add d2 imm =>
+                  if d2 == d && k < endIdx then
+                    match decArr[k]!.2.1 with
+                    | .addImm64 xd3 i2 =>
+                      if xd3 == xd && i2 == imm then
+                        xi := k + 1
+                        stackOff := stackOff.set! d.toNat (some imm.toInt)
+                        if let some (cb, _, _, _) := lastMem then
+                          if cb == d.toNat then lastMem := none
+                        si := si + 2
+                        matched := true
+                    | _ => pure ()
+                | _ => pure ()
+              if !matched then
+                xi := k
+                stackOff := stackOff.set! d.toNat (some 0)
+                if let some (cb, _, _, _) := lastMem then
+                  if cb == d.toNat then lastMem := none
+                si := si + 1
+                matched := true
+      | .alu64Imm .mov rx imm | .alu32Imm .mov rx imm =>
+        -- Pass 16E-2: dead-temp `mov rTmp, imm; stx [r10-off], rTmp` -> 1-insn `StoreMemImm`!
+        if si + 1 < bodyLen && rx.toNat < 10 then
+          match sbpfArr[si + 1]!.2.2 with
+          | .stx w dst s1 off =>
+            if s1 == rx && dst != rx then
+              if let some tot := stackFastOff? dst.toNat off w then
+                let mut k := xi
+                if k < endIdx && decArr[k]!.2.1 == .load64 .rcx .rbp (-48) then
+                  k := k + 1
+                if k < endIdx && isExactStoreImm w .rcx tot imm decArr[k]!.2.1 then
+                  xi := k + 1
+                  stackOff := stackOff.set! rx.toNat none
+                  if let some (cb, _, _, _) := lastMem then
+                    if cb == rx.toNat then lastMem := none
+                  si := si + 2
+                  matched := true
+          | _ => pure ()
       | _ => pure ()
       if !matched && si + 2 < bodyLen && xi < endIdx then
         let sb2 := sbpfArr[si + 1]!.2.2

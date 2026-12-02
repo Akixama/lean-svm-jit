@@ -4380,7 +4380,9 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
     ]);
     if width_i32 == 1 {
-        e.jcc_hot(Cond::B, l2_probe_lbl);
+        // Pass 16C (proved in `Tier2RceLeafProofs.mem_b1_sub_no_jb_sound`):
+        // For any non-wrapping region (`vaddr + len <= 2^64`), if `va < vaddr`, then
+        // `rax = 2^64 + va - vaddr >= 2^64 - vaddr >= len`, so `cmp len, rax; jbe` ALWAYS rejects!
         e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l1_len_off, Reg::Rax));
         e.jcc_hot(Cond::Be, l2_probe_lbl);
     } else {
@@ -4413,7 +4415,7 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_SMALL_TLB_OFF),
     ]);
     if width_i32 == 1 {
-        e.jcc_hot(Cond::B, slow_miss_lbl);
+        // Pass 16C (`Tier2RceLeafProofs.mem_b1_sub_no_jb_sound`): `cmp len, rax; jbe` catches `va < vaddr`!
         e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l2_len_off, Reg::Rax));
         e.jcc_hot(Cond::Be, slow_miss_lbl);
     } else {
@@ -6407,24 +6409,60 @@ fn emit_sbpf_insn(
 
         // ---- ALU64 REG (hottest opcodes!) + V2 moved STX ----
         0xbf => {
+            let mut reused_stack_reg = false;
             if dst != src {
                 let xd = map_reg(dst);
                 unsafe {
                     if src == 10 {
-                        // Load guest `r10` from `Rcx` (if cached) or `[rbp + HOST_R10_RBP_OFF]`,
-                        // subtracting `ctx.stack_bias` via 1-insn `SubRegMem64` (0 Rdx clobber!).
-                        if e.rcx_is_host_r10 {
-                            e.fast_mov64_rr(xd, Reg::Rcx);
-                        } else {
-                            e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
-                        }
+                        // Pass 16D: if another guest register `k` already holds `vm_r10 + off_k`,
+                        // materialize `vm_r10` in 1 insn (`mov` / `lea xd, [xk - off_k]`) with 0 loads!
+                        let mut best_k: Option<(u8, i32)> = None;
                         if host_r10 {
-                            e.put3_u32(
-                                rex(1, xd.hi1(), 0, 1),
-                                0x2B,
-                                modrm(2, xd.lo3(), 7),
-                                CTX_STACK_BIAS_OFF as u32,
-                            );
+                            for k in 0..10u8 {
+                                let ok = e.stack_reg_off[k as usize];
+                                if ok != STACK_OFF_UNKNOWN {
+                                    if let Some(delta) = 0i32.checked_sub(ok) {
+                                        let better = match best_k {
+                                            None => true,
+                                            Some((_, bd)) => {
+                                                (delta == 0 && bd != 0)
+                                                    || (bd != 0
+                                                        && (-128..=127).contains(&delta)
+                                                        && !(-128..=127).contains(&bd))
+                                            }
+                                        };
+                                        if better {
+                                            best_k = Some((k, delta));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((k, delta)) = best_k {
+                            if delta == 0 {
+                                if k != dst {
+                                    e.fast_mov64_rr(xd, map_reg(k));
+                                }
+                            } else {
+                                e.fast_lea_disp64(xd, map_reg(k), delta);
+                            }
+                            reused_stack_reg = true;
+                        } else {
+                            // Load guest `r10` from `Rcx` (if cached) or `[rbp + HOST_R10_RBP_OFF]`,
+                            // subtracting `ctx.stack_bias` via 1-insn `SubRegMem64` (0 Rdx clobber!).
+                            if e.rcx_is_host_r10 {
+                                e.fast_mov64_rr(xd, Reg::Rcx);
+                            } else {
+                                e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
+                            }
+                            if host_r10 {
+                                e.put3_u32(
+                                    rex(1, xd.hi1(), 0, 1),
+                                    0x2B,
+                                    modrm(2, xd.lo3(), 7),
+                                    CTX_STACK_BIAS_OFF as u32,
+                                );
+                            }
                         }
                     } else {
                         e.fast_mov64_rr(xd, map_reg(src));
@@ -6456,7 +6494,7 @@ fn emit_sbpf_insn(
                     }
                 }
             }
-            if !(src == 10 && host_r10) && matches!(prev_zf, Some((zr, _)) if zr != dst) {
+            if (!(src == 10 && host_r10) || reused_stack_reg) && matches!(prev_zf, Some((zr, _)) if zr != dst) {
                 e.zf_reg = prev_zf;
             }
             (1, false)
@@ -7989,7 +8027,8 @@ fn try_emit_lea_fusion(
     if e.rce_base_reg == d || e.rce_base_reg2 == d {
         return 0;
     }
-    // Special fast fusion for `&local_var`: `mov d, r10; add/sub d, imm` -> 2 insns when `rcx_is_host_r10`!
+    // Special fast fusion for `&local_var`: `mov d, r10; add/sub d, imm` -> 1-insn `lea` from any
+    // already-materialized `vm_r10 + off_k` guest register (Pass 16D), or 2 insns via `rcx_is_host_r10`!
     if a == 10 {
         if o1 == 0x07 || (o1 == 0x17 && !swap_sub) {
             let disp = if o1 == 0x07 {
@@ -8001,29 +8040,64 @@ fn try_emit_lea_fusion(
             };
             let host_r10 = use_host_r10(cfg, e.use_stack_fast);
             let xd = map_reg(d);
-            e.reserve_hot(24);
-            unsafe {
-                if e.rcx_is_host_r10 {
-                    e.fast_lea_disp64(xd, Reg::Rcx, disp);
-                } else if host_r10 && disp != 0 && e.loop_fast_streams != 2 {
-                    e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
-                    e.rcx_is_host_r10 = true;
-                    e.fast_lea_disp64(xd, Reg::Rcx, disp);
-                } else {
-                    e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
-                    if disp != 0 {
-                        e.fast_lea_disp64(xd, xd, disp);
+            let mut best_k: Option<(u8, i32)> = None;
+            for k in 0..10u8 {
+                let ok = e.stack_reg_off[k as usize];
+                if ok != STACK_OFF_UNKNOWN {
+                    if let Some(delta) = disp.checked_sub(ok) {
+                        let better = match best_k {
+                            None => true,
+                            Some((_, bd)) => {
+                                (delta == 0 && bd != 0)
+                                    || (bd != 0
+                                        && (-128..=127).contains(&delta)
+                                        && !(-128..=127).contains(&bd))
+                            }
+                        };
+                        if better {
+                            best_k = Some((k, delta));
+                        }
                     }
                 }
-                if host_r10 {
-                    e.put3_u32(
-                        rex(1, xd.hi1(), 0, 1),
-                        0x2B,
-                        modrm(2, xd.lo3(), 7),
-                        CTX_STACK_BIAS_OFF as u32,
-                    );
-                }
             }
+            let reused_stack_reg = if let Some((k, delta)) = best_k {
+                e.reserve_hot(12);
+                unsafe {
+                    if delta == 0 {
+                        if k != d {
+                            e.fast_mov64_rr(xd, map_reg(k));
+                        }
+                    } else {
+                        e.fast_lea_disp64(xd, map_reg(k), delta);
+                    }
+                }
+                true
+            } else {
+                e.reserve_hot(24);
+                unsafe {
+                    if e.rcx_is_host_r10 {
+                        e.fast_lea_disp64(xd, Reg::Rcx, disp);
+                    } else if host_r10 && disp != 0 && e.loop_fast_streams != 2 {
+                        e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
+                        e.rcx_is_host_r10 = true;
+                        e.fast_lea_disp64(xd, Reg::Rcx, disp);
+                    } else {
+                        e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
+                        if disp != 0 {
+                            e.fast_lea_disp64(xd, xd, disp);
+                        }
+                    }
+                    if host_r10 {
+                        e.put3_u32(
+                            rex(1, xd.hi1(), 0, 1),
+                            0x2B,
+                            modrm(2, xd.lo3(), 7),
+                            CTX_STACK_BIAS_OFF as u32,
+                        );
+                    }
+                }
+                false
+            };
             e.stack_reg_off[d as usize] = disp;
             e.const_reg_val[d as usize] = None;
             e.vn_kill(d);
@@ -8034,7 +8108,7 @@ fn try_emit_lea_fusion(
             if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                 e.last_mem_rax = None;
             }
-            if host_r10 || matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+            if (host_r10 && !reused_stack_reg) || matches!(e.zf_reg, Some((zr, _)) if zr == d) {
                 e.zf_reg = None;
             }
             return 2;
@@ -8208,6 +8282,37 @@ fn try_emit_lea_fusion(
             e.last_mem_rax = None;
         }
         if matches!(e.zf_reg, Some((zr, _)) if zr == d) {
+            e.zf_reg = None;
+        }
+        return 2;
+    }
+
+    // Pattern E (Pass 16E-1): 3-operand `mov64 d, a; mul64 d, imm32` -> 1-insn `lea`/`imul`!
+    if o1 == 0x27 && !ver.move_mem_classes() && !ver.enable_pqr() && imm1_s != 0 && imm1_s != 1 {
+        let xd = map_reg(d);
+        let xa = map_reg(a);
+        e.reserve_hot(12);
+        unsafe {
+            match imm1_s {
+                2 => e.fast_lea_sib64(xd, xa, xa, 0, 0),
+                3 => e.fast_lea_sib64(xd, xa, xa, 1, 0),
+                5 => e.fast_lea_sib64(xd, xa, xa, 2, 0),
+                9 => e.fast_lea_sib64(xd, xa, xa, 3, 0),
+                _ => e.fast_imul_imm(1, xd, xa, imm1_s),
+            }
+        }
+        e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
+        e.const_reg_val[d as usize] = e.const_reg_val[a as usize]
+            .map(|v| v.wrapping_mul(sext32_to_64(imm1_s)));
+        e.vn_kill(d);
+        if e.rce_base_reg != 0xFF {
+            e.rce_alias0[d as usize] = STACK_OFF_UNKNOWN;
+            e.rce_alias1[d as usize] = STACK_OFF_UNKNOWN;
+        }
+        if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
+            e.last_mem_rax = None;
+        }
+        if !matches!(imm1_s, 2 | 3 | 5 | 9) || matches!(e.zf_reg, Some((zr, _)) if zr == d) {
             e.zf_reg = None;
         }
         return 2;
@@ -9432,8 +9537,8 @@ fn emit_block_body(
             && e.superblock_total_k > 0
             && !e.cold_emit_mode
             && e.rce_base_reg == 0xFF
-            && cur + 4 <= limit
-            && max_rem >= 4
+            && cur + 3 <= limit
+            && max_rem >= 3
         {
             let (_, rx, _, _, _, imm0_s) = read_raw_insn(text, cur);
             if rx < 10 && imm0_s == 1 {
@@ -9459,7 +9564,7 @@ fn emit_block_body(
                 };
                 // Skip 0..=2 independent `[r10-off]` stack ops between `mov rX, 1` and `Jcc +1`.
                 let mut pre_n = 0usize;
-                while pre_n < 2 && cur + 1 + pre_n + 3 <= limit && max_rem >= 4 + pre_n {
+                while pre_n < 2 && cur + 1 + pre_n + 2 <= limit && max_rem >= 3 + pre_n {
                     if is_indep_r10_mem(cur + 1 + pre_n, 0xFF, 0xFF) {
                         pre_n += 1;
                     } else {
@@ -9488,6 +9593,8 @@ fn emit_block_body(
                     && o2 == 0xb7
                     && d2 == rx
                     && imm2_s == 0
+                    && jcc_pc + 3 <= limit
+                    && max_rem >= 4 + pre_n
                 {
                     let (o3, d3, _, off3, _, imm3_s) = read_raw_insn(text, jcc_pc + 2);
                     if o3 == 0x57 && d3 == rx && imm3_s == 1 && jcc_pc + 4 <= limit && max_rem >= 5 + pre_n {
@@ -9753,8 +9860,8 @@ fn emit_block_body(
                     && d2 == rx
                     && imm2_s == 0
                 {
-                    let (o3, d3, _, off3, _, imm3_s) = read_raw_insn(text, jcc_pc + 2);
-                    let diamond_match: Option<(usize, usize, bool)> =
+                    let diamond_match: Option<(usize, usize, bool)> = if jcc_pc + 3 <= limit && max_rem >= 4 + pre_n {
+                        let (o3, d3, _, off3, _, imm3_s) = read_raw_insn(text, jcc_pc + 2);
                         if o3 == 0x57 && d3 == rx && imm3_s == 1 && jcc_pc + 5 <= limit && max_rem >= 6 + pre_n {
                             let (o4, d4, _, off4, _, imm4_s) = read_raw_insn(text, jcc_pc + 3);
                             if (o4 == 0x55 || o4 == 0x15)
@@ -9778,7 +9885,10 @@ fn emit_block_body(
                             Some((4 + pre_n, jcc_pc + 3, o3 == 0x15))
                         } else {
                             None
-                        };
+                        }
+                    } else {
+                        None
+                    };
                     if let Some((pat_len, skip_pc, is_jeq_zero)) = diamond_match {
                         let (so, sd, ss, _, _, _) = read_raw_insn(text, skip_pc);
                         let swap_sub = cfg.version.swap_sub_imm();
@@ -10302,12 +10412,13 @@ fn emit_block_body(
                                       cnt: &mut usize| {
                     e.reserve_hot(64);
                     unsafe {
-                        if min_off > 0 {
-                            // 1-insn `lea rax, [base_r + min_off]` (saves 2 insns + 1 branch!):
-                            // Sound without `jb` (proved in `Tier2RceLeafProofs.rce_lea_pos_wrap_slot0`):
-                            // `0 < min_off <= i32::MAX < 2^32`, so any `u64` wrap lands in
-                            // `[0, min_off) < 0x1_0000_0000`, which `LBL_RCE_RESOLVE` always rejects
-                            // in unmapped slot 0 (`fixed_regions[0]`)!
+                        if min_off != 0 && min_off >= i32::MIN as i64 && min_off <= i32::MAX as i64 {
+                            // 1-insn `lea rax, [base_r + min_off]` for BOTH positive AND negative `min_off`
+                            // (saves 2 insns + 1 branch!). Sound without `jb` (proved in
+                            // `Tier2RceLeafProofs.rce_lea_pos_wrap_slot0` & `rce_lea_neg_wrap_sound`):
+                            // `LBL_RCE_RESOLVE` verifies `[lo, lo + span) ⊆ [vaddr, vaddr + len)` with
+                            // `vaddr + len <= 2^64`, so `lo + span <= 2^64` and by associativity of
+                            // 64-bit addition `base.wrapping_add(min_off + rel) = lo + rel` wrap-free!
                             e.fast_lea_disp64(Reg::Rax, map_reg(base_r), min_off as i32);
                         } else {
                             e.fast_mov64_rr(Reg::Rax, map_reg(base_r));
@@ -10522,6 +10633,236 @@ fn emit_block_body(
                         continue;
                     }
                     let op_p = unsafe { *text_ptr.add(p * 8) };
+                    // Pass 16A: `0b-ii` (`Jcc +1` diamond bool-branch fusion) & `0b-iii` (`mov rX, 1; Jcc +1; mov rX, 0`
+                    // diamond sinking) INSIDE active RCE windows! Neither clobbers `Rax`/`Rdx` (both host ptrs remain
+                    // 100% live across the diamond stub — proved in `Tier2RceLeafProofs.rce_diamond_preserves_window_sound`).
+                    if op_p == 0xb7
+                        && !e.cold_emit_mode
+                        && e.superblock_total_k > 0
+                        && p + 3 <= win.end_pc_excl
+                    {
+                        let (_, rx, _, _, _, imm0_s) = read_raw_insn(text, p);
+                        if rx < 10
+                            && imm0_s == 1
+                            && rx != e.rce_base_reg
+                            && rx != e.rce_base_reg2
+                            && e.rce_alias0[rx as usize] == STACK_OFF_UNKNOWN
+                            && e.rce_alias1[rx as usize] == STACK_OFF_UNKNOWN
+                        {
+                            let (o1, d1, s1, off1, _, imm1_s) = read_raw_insn(text, p + 1);
+                            let (o2, d2, _, _, _, imm2_s) = read_raw_insn(text, p + 2);
+                            let c1 = o1 & 0x07;
+                            let is_jmp32 = c1 == 0x06 && cfg.version.enable_jmp32();
+                            let is_cond1 = (c1 == 0x05
+                                && o1 != 0x05
+                                && o1 != 0x85
+                                && o1 != 0x8d
+                                && o1 != 0x95
+                                && o1 != 0x9d)
+                                || is_jmp32;
+                            let is_reg1 = (o1 & 0x08) != 0;
+                            if is_cond1
+                                && off1 == 1
+                                && d1 < 10
+                                && d1 != rx
+                                && (!is_reg1 || (s1 < 10 && s1 != rx))
+                                && o2 == 0xb7
+                                && d2 == rx
+                                && imm2_s == 0
+                            {
+                                let (cond1, is_set1) = match o1 >> 4 {
+                                    0x1 => (JmpCond::Eq, false),
+                                    0x2 => (JmpCond::Gt, false),
+                                    0x3 => (JmpCond::Ge, false),
+                                    0x4 => (JmpCond::Set, true),
+                                    0x5 => (JmpCond::Ne, false),
+                                    0x6 => (JmpCond::Sgt, false),
+                                    0x7 => (JmpCond::Sge, false),
+                                    0xa => (JmpCond::Lt, false),
+                                    0xb => (JmpCond::Le, false),
+                                    0xc => (JmpCond::Slt, false),
+                                    _ => (JmpCond::Sle, false),
+                                };
+                                // Try 0b-ii inside RCE window first (`mov rX,1; Jcc +1; mov rX,0; [and rX,1]; jne/je rX,0,+1; skip_alu`)
+                                let mut rce_diamond_done = false;
+                                let diamond_match: Option<(usize, usize, bool)> = if p + 4 <= win.end_pc_excl {
+                                    let (o3, d3, _, off3, _, imm3_s) = read_raw_insn(text, p + 3);
+                                    if o3 == 0x57 && d3 == rx && imm3_s == 1 && p + 6 <= win.end_pc_excl {
+                                        let (o4, d4, _, off4, _, imm4_s) = read_raw_insn(text, p + 4);
+                                        if (o4 == 0x55 || o4 == 0x15)
+                                            && d4 == rx
+                                            && imm4_s == 0
+                                            && off4 == 1
+                                            && p + 6 <= e.superblock_end_pc
+                                        {
+                                            Some((5, p + 5, o4 == 0x15))
+                                        } else {
+                                            None
+                                        }
+                                    } else if (o3 == 0x55 || o3 == 0x15)
+                                        && d3 == rx
+                                        && imm3_s == 0
+                                        && off3 == 1
+                                        && p + 5 <= win.end_pc_excl
+                                        && p + 5 <= e.superblock_end_pc
+                                    {
+                                        Some((4, p + 4, o3 == 0x15))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((pat_len, skip_pc, is_jeq_zero)) = diamond_match {
+                                    let (so, sd, ss, _, _, _) = read_raw_insn(text, skip_pc);
+                                    let swap_sub = cfg.version.swap_sub_imm();
+                                    let skip_ok = so != 0x18
+                                        && mem_lut[so as usize] == 1
+                                        && matches!(so & 0x07, 0x04 | 0x07)
+                                        && !matches!(so >> 4, 0x3 | 0x9 | 0xe)
+                                        && sd < 10
+                                        && sd != rx
+                                        && sd != e.rce_base_reg
+                                        && sd != e.rce_base_reg2
+                                        && e.rce_alias0[sd as usize] == STACK_OFF_UNKNOWN
+                                        && e.rce_alias1[sd as usize] == STACK_OFF_UNKNOWN
+                                        && (!(swap_sub && (so == 0x17 || so == 0x14)))
+                                        && ((so & 0x08) == 0 || (ss < 10 && ss != rx));
+                                    if skip_ok {
+                                        let branch_cond_opt = if is_jeq_zero {
+                                            if is_set1 { Some(JmpCond::Eq) } else { invert_jmp_cond(cond1) }
+                                        } else {
+                                            Some(cond1)
+                                        };
+                                        if let Some(branch_cond) = branch_cond_opt {
+                                            emit_cmp_jcc_operands_zf(e, is_jmp32, is_reg1, is_set1, cond1, d1, s1, imm1_s);
+                                            let xcc = map_jmp_cond(branch_cond);
+                                            e.reserve_hot(8);
+                                            let po = (e.hot.len() + 2) as u32;
+                                            unsafe {
+                                                e.put2_u32(0x0F, xcc.opcode(), 0);
+                                            }
+                                            if is_jeq_zero {
+                                                e.reserve_hot(8);
+                                                unsafe {
+                                                    e.put4(0x49, 0x83, 0x07, 1);
+                                                }
+                                            }
+                                            let rx_dead = reg_is_dead_in_sb(cfg, e.use_stack_fast, text, skip_pc + 1, limit, rx);
+                                            if !rx_dead {
+                                                let xrx = map_reg(rx);
+                                                e.reserve_hot(8);
+                                                unsafe {
+                                                    if is_jeq_zero {
+                                                        e.fast_mov_imm32(xrx, 1);
+                                                    } else {
+                                                        e.fast_rr(0, 0x31, xrx, xrx);
+                                                    }
+                                                }
+                                            }
+                                            e.zf_reg = None;
+                                            e.const_reg_val[rx as usize] = None;
+                                            e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                                            e.vn_kill(rx);
+                                            let _ = emit_sbpf_insn(
+                                                cfg,
+                                                text,
+                                                num_slots,
+                                                skip_pc,
+                                                None,
+                                                resolve_syscall,
+                                                lookup_internal,
+                                                sym_cache.as_deref_mut(),
+                                                e,
+                                            );
+                                            let after = e.hot.len() as u32;
+                                            let taken_refund: u8 = if is_jeq_zero { 1 } else { 2 };
+                                            let taken_set = if rx_dead {
+                                                None
+                                            } else {
+                                                Some((rx, if is_jeq_zero { 0 } else { 1 }))
+                                            };
+                                            e.pending_diamond_stubs.push((po, after, taken_refund, taken_set));
+                                            e.zf_reg = None;
+                                            e.const_reg_val[sd as usize] = None;
+                                            e.stack_reg_off[sd as usize] = STACK_OFF_UNKNOWN;
+                                            e.vn_kill(sd);
+                                            e.rce_alias0[sd as usize] = STACK_OFF_UNKNOWN;
+                                            e.rce_alias1[sd as usize] = STACK_OFF_UNKNOWN;
+                                            p += pat_len + 1;
+                                            f_step += (pat_len + 1) as u32;
+                                            rce_diamond_done = true;
+                                        }
+                                    }
+                                }
+                                if rce_diamond_done {
+                                    continue;
+                                }
+                                // 0b-iii inside RCE window: `mov rX, 1; Jcc +1; mov rX, 0` diamond sinking!
+                                if p + 3 <= win.end_pc_excl && p + 3 < e.superblock_end_pc {
+                                    emit_cmp_jcc_operands_zf(e, is_jmp32, is_reg1, is_set1, cond1, d1, s1, imm1_s);
+                                    let xcc = map_jmp_cond(cond1);
+                                    e.reserve_hot(16);
+                                    let po = (e.hot.len() + 2) as u32;
+                                    unsafe {
+                                        e.put2_u32(0x0F, xcc.opcode(), 0);
+                                        let xrx = map_reg(rx);
+                                        e.fast_rr(0, 0x31, xrx, xrx);
+                                    }
+                                    let after = e.hot.len() as u32;
+                                    e.pending_diamond_stubs.push((po, after, 1, Some((rx, 1))));
+                                    e.zf_reg = None;
+                                    e.const_reg_val[rx as usize] = None;
+                                    e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                                    e.vn_kill(rx);
+                                    p += 3;
+                                    f_step += 3;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // Pass 16E-2 inside RCE window: dead-temp `mov rTmp, imm32; stx [base+off], rTmp` -> `StoreMemImm`!
+                    if (op_p == 0xb7 || op_p == 0xb4) && p + 1 < win.end_pc_excl {
+                        let (_, rx, _, _, _, imm0_s) = read_raw_insn(text, p);
+                        if rx < 10
+                            && rx != e.rce_base_reg
+                            && rx != e.rce_base_reg2
+                            && e.rce_alias0[rx as usize] == STACK_OFF_UNKNOWN
+                            && e.rce_alias1[rx as usize] == STACK_OFF_UNKNOWN
+                        {
+                            let (o1, d1, s1, off1, _, _) = read_raw_insn(text, p + 1);
+                            if let Some((_, is_st, br, _, mo, w)) =
+                                decode_mem_meta(cfg.version, o1, d1, s1, off1)
+                            {
+                                let is_stx = is_st
+                                    && ((o1 & 0x07) == 0x03
+                                        || (cfg.version.move_mem_classes() && (o1 & 0x0F) == 0x0F));
+                                let non_faulting = static_stack_rbp_off(cfg, e, br, mo, w).is_some()
+                                    || ((br as usize) < 10
+                                        && (e.rce_alias0[br as usize] != STACK_OFF_UNKNOWN
+                                            || e.rce_alias1[br as usize] != STACK_OFF_UNKNOWN));
+                                if is_stx
+                                    && s1 == rx
+                                    && br != rx
+                                    && non_faulting
+                                    && (op_p == 0xb7 || w != MemWidth::B8 || imm0_s >= 0)
+                                    && reg_is_dead_in_sb(cfg, e.use_stack_fast, text, p + 2, limit, rx)
+                                {
+                                    emit_stimm(cfg, e, p + 1, w, br, mo, imm0_s);
+                                    e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                                    e.const_reg_val[rx as usize] = None;
+                                    e.vn_kill(rx);
+                                    if matches!(e.zf_reg, Some((zr, _)) if zr == rx) {
+                                        e.zf_reg = None;
+                                    }
+                                    p += 2;
+                                    f_step += 2;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     if op_p == 0xbf {
                         let rem = win.end_pc_excl - p;
                         let fused = try_emit_lea_fusion(cfg, text, p, win.end_pc_excl, rem, e);
@@ -11309,7 +11650,7 @@ fn emit_block_body(
                     }
                 }
             }
-            if opc0 == 0xbf && (o1 == 0x67 || o1 == 0x0f || o1 == 0x07 || o1 == 0x17) {
+            if opc0 == 0xbf && (o1 == 0x67 || o1 == 0x0f || o1 == 0x07 || o1 == 0x17 || o1 == 0x27) {
                 let lea_slots = try_emit_lea_fusion(cfg, text, cur, limit, max_rem, e);
                 if lea_slots > 0 {
                     cur += lea_slots;
@@ -11434,6 +11775,47 @@ fn emit_block_body(
             }
         }
 
+        // Pass 16E-2: dead-temp `mov rTmp, imm32; stx{b,h,w,dw} [r10-off], rTmp` -> 1-insn `StoreMemImm`!
+        if (opc0 == 0xb7 || opc0 == 0xb4)
+            && e.rce_base_reg == 0xFF
+            && e.loop_fast_streams == 0
+            && cur + 1 < limit
+            && max_rem >= 2
+        {
+            let (_, rx, _, _, _, imm0_s) = read_raw_insn(text, cur);
+            if rx < 10 {
+                let (o1, d1, s1, off1, _, _) = read_raw_insn(text, cur + 1);
+                if let Some((_, is_st, br, _, mo, w)) =
+                    decode_mem_meta(cfg.version, o1, d1, s1, off1)
+                {
+                    let is_stx = is_st
+                        && ((o1 & 0x07) == 0x03
+                            || (cfg.version.move_mem_classes() && (o1 & 0x0F) == 0x0F));
+                    if is_stx
+                        && s1 == rx
+                        && br != rx
+                        && static_stack_rbp_off(cfg, e, br, mo, w).is_some()
+                        && (opc0 == 0xb7 || w != MemWidth::B8 || imm0_s >= 0)
+                        && reg_is_dead_in_sb(cfg, e.use_stack_fast, text, cur + 2, limit, rx)
+                    {
+                        emit_stimm(cfg, e, cur + 1, w, br, mo, imm0_s);
+                        e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                        e.const_reg_val[rx as usize] = None;
+                        e.vn_kill(rx);
+                        if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rx) {
+                            e.last_mem_rax = None;
+                        }
+                        if matches!(e.zf_reg, Some((zr, _)) if zr == rx) {
+                            e.zf_reg = None;
+                        }
+                        cur += 2;
+                        step_idx += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // 4. Standard single-instruction fused emit
         let next_ft = if cur + 1 == limit { fallthrough_pc } else { None };
         let before = e.hot.len() as u32;
@@ -11459,6 +11841,22 @@ fn emit_block_body(
         if is_term {
             terminated = true;
             break;
+        }
+        // Pass 16E-3: after a non-terminating `jne64 rD, imm, off` (`0x55`) falls through inside a
+        // superblock, `rD == sext32(imm)` is guaranteed — elide an immediately following redundant
+        // `mov64 rD, imm` (`0xb7`)!
+        if opc0 == 0x55
+            && e.pending_diamond_jcc.is_none()
+            && cur < limit
+            && max_rem > 1
+        {
+            let (_, d0, _, _, _, imm0_s) = read_raw_insn(text, cur - 1);
+            let (o1, d1, _, _, _, imm1_s) = read_raw_insn(text, cur);
+            if d0 < 10 && o1 == 0xb7 && d1 == d0 && imm1_s == imm0_s {
+                e.const_reg_val[d0 as usize] = Some(sext32_to_64(imm0_s));
+                cur += 1;
+                step_idx += 1;
+            }
         }
     }
 

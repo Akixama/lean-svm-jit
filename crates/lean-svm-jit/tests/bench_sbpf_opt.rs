@@ -6224,3 +6224,285 @@ fn adversarial_round15_step1_direct_host_lddw_diamond_cmp_mem_imm_and_jcc_ja() {
         }
     }
 }
+
+/// Round 16 adversarial & parity test covering:
+/// 1. Pass 16A: `0b-ii` (`Jcc +1` diamond bool-branch fusion) & `0b-iii` diamond sinking INSIDE
+///    an active RCE window (both taken & fallthrough paths, exact CU, RCE `Rax` preserved).
+/// 2. Pass 16B: 1-insn `LeaDisp64` for negative `min_off` in `emit_rce_check` (valid negative
+///    offsets + adversarial underflow wraparound `base < |min_off|` MUST fault!).
+/// 3. Pass 16C: `LBL_MEM_{R,W}_1` L1 & L2 underflow without `jb` (`va < vaddr` MUST reject!).
+/// 4. Pass 16D: `mov rD, r10; [add rD, imm]` register-reuse `LeaDisp64` across multiple stack ptrs.
+/// 5. Pass 16E-1/2/3: 3-op `mov64+mul64` (`lea`/`imul`), dead-temp `mov+stx -> StoreMemImm`
+///    (including negative `mov32` on `stxdw` non-fusion!), and `jne64; mov64` fallthrough elision.
+#[test]
+fn adversarial_round16_rce_diamond_neg_lea_b1_stack_reuse_and_peepholes() {
+    use lean_svm_jit::sbpf::Version;
+    use lean_svm_jit::sbpf_jit::{
+        SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+    };
+
+    let enc = |op: u8, dst: u8, src: u8, off: i16, imm: i32| -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = op;
+        b[1] = (dst & 0x0F) | ((src & 0x0F) << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    };
+    let prog_bytes = |insns: &[[u8; 8]]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(insns.len() * 8);
+        for i in insns {
+            v.extend_from_slice(i);
+        }
+        v
+    };
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        stack_frame_size: 4096,
+        max_call_depth: 64,
+        text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
+    };
+    unsafe extern "C" fn fail_on_miss_trampoline(ctx_ptr: u64) -> u32 {
+        let c = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+        c.exit_code = SbpfExitCode::AccessViolation as u32;
+        1
+    }
+    let tlb_idx = |va: u64| (((va >> 20) ^ (va >> 28)) & 63) as usize;
+    let stlb_idx = |va: u64| (((va >> 7) ^ (va >> 13)) & 63) as usize;
+    let mut stack = vec![0u8; 4096 * 4];
+
+    // ---- 1. Pass 16A: 0b-ii + 0b-iii INSIDE active RCE window ----
+    {
+        let text = prog_bytes(&[
+            enc(0x79, 1, 7, 0, 0),   // r1 = [r7 + 0]   (RCE window on r7: [0..24))
+            enc(0x79, 5, 7, 8, 0),   // r5 = [r7 + 8]
+            enc(0xb7, 4, 0, 0, 1),   // 0b-ii: mov r4, 1
+            enc(0x2d, 1, 5, 1, 0),   //        jgt r1, r5, +1
+            enc(0xb7, 4, 0, 0, 0),   //        mov r4, 0
+            enc(0x55, 4, 0, 1, 0),   //        jne r4, 0, +1
+            enc(0xbf, 8, 1, 0, 0),   //        mov r8, r1 (skipped if r1 > r5)
+            enc(0xb7, 6, 0, 0, 1),   // 0b-iii: mov r6, 1
+            enc(0xad, 8, 5, 1, 0),   //         jlt r8, r5, +1
+            enc(0xb7, 6, 0, 0, 0),   //         mov r6, 0
+            enc(0x79, 2, 7, 16, 0),  // r2 = [r7 + 16]  (verifies Rax host_ptr STILL live!)
+            enc(0xbf, 0, 8, 0, 0),
+            enc(0x0f, 0, 6, 0, 0),
+            enc(0x0f, 0, 2, 0, 0),
+            enc(0x0f, 0, 4, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round16_rce_diamond", prog_e.machine_code_bytes());
+
+        let mut buf = vec![0u8; 32];
+        for (v0, v1, v2, init_r8, exp_cu) in [
+            (100u64, 50u64, 7u64, 10u64, 13i64),  // r1>r5 (skip mov r4,0 & mov r8,r1 => -2 CU), r8=10<50 (skip mov r6,0 => -1 CU) -> 16-3=13
+            (20u64, 50u64, 7u64, 99u64, 15i64),   // r1<=r5 (fallthrough, r8=20), r8=20<50 (skip mov r6,0 => -1 CU) -> 16-1=15
+            (50u64, 50u64, 7u64, 99u64, 16i64),   // r1<=r5 (r8=50), r8>=50 (fallthrough) -> 16
+        ] {
+            buf[0..8].copy_from_slice(&v0.to_le_bytes());
+            buf[8..16].copy_from_slice(&v1.to_le_bytes());
+            buf[16..24].copy_from_slice(&v2.to_le_bytes());
+            let exp_r4 = if v0 > v1 { 1u64 } else { 0u64 };
+            let exp_r8 = if v0 > v1 { init_r8 } else { v0 };
+            let exp_r6 = if exp_r8 < v1 { 1u64 } else { 0u64 };
+            let exp_r0 = exp_r8.wrapping_add(exp_r6).wrapping_add(v2).wrapping_add(exp_r4);
+            for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+                let mut regs = [0u64; 11];
+                regs[7] = 0x3_0000_0000;
+                regs[8] = init_r8;
+                regs[10] = 0x2_0000_1000;
+                let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+                ctx.fixed_regions[2] = TlbEntry {
+                    vaddr: 0x2_0000_0000,
+                    read_len: stack.len() as u64,
+                    write_len: stack.len() as u64,
+                    host_ptr: stack.as_mut_ptr() as u64,
+                };
+                ctx.fixed_regions[3] = TlbEntry {
+                    vaddr: 0x3_0000_0000,
+                    read_len: buf.len() as u64,
+                    write_len: buf.len() as u64,
+                    host_ptr: buf.as_mut_ptr() as u64,
+                };
+                ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "16A {tag} ({v0},{v1})");
+                assert_eq!(ctx.regs[0], exp_r0, "16A r0 {tag} ({v0},{v1})");
+                assert_eq!(ctx.regs[4], exp_r4, "16A r4 {tag} ({v0},{v1})");
+                assert_eq!(ctx.regs[6], exp_r6, "16A r6 {tag} ({v0},{v1})");
+                assert_eq!(500 - ctx.cu_remaining, exp_cu, "16A CU {tag} ({v0},{v1})");
+            }
+        }
+    }
+
+    // ---- 2. Pass 16B: Negative min_off `LeaDisp64` in RCE (valid + adversarial underflow!) ----
+    {
+        let text = prog_bytes(&[
+            enc(0x79, 1, 7, -16, 0), // [r7 - 16]
+            enc(0x79, 2, 7, -8, 0),  // [r7 - 8]
+            enc(0x79, 3, 7, 0, 0),   // [r7 + 0] (straddles 0!)
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x0f, 0, 2, 0, 0),
+            enc(0x0f, 0, 3, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round16_neg_rce_lea", prog_e.machine_code_bytes());
+
+        let mut buf = vec![0u8; 64];
+        buf[16..24].copy_from_slice(&111u64.to_le_bytes());
+        buf[24..32].copy_from_slice(&222u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&333u64.to_le_bytes());
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            // Valid negative offset
+            let mut regs = [0u64; 11];
+            regs[7] = 0x3_0000_0020;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[3] = TlbEntry {
+                vaddr: 0x3_0000_0000,
+                read_len: buf.len() as u64,
+                write_len: buf.len() as u64,
+                host_ptr: buf.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "16B valid {tag}");
+            assert_eq!(ctx.regs[0], 666, "16B r0 {tag}");
+
+            // Adversarial underflow wrap: base = 8 => base - 16 = 2^64 - 8, lo + 24 > 2^64!
+            // Even with a region mapped right up to 2^64 (`vaddr = 2^64 - 64, len = 64`),
+            // `LBL_RCE_RESOLVE_R` MUST reject!
+            let high_vaddr = u64::MAX - 63;
+            let mut regs_bad = [0u64; 11];
+            regs_bad[7] = 8;
+            regs_bad[10] = 0x2_0000_1000;
+            let mut ctx_bad = SbpfJitContext::new_for_invoke(500, 0, &regs_bad);
+            ctx_bad.tlb[tlb_idx(u64::MAX - 7)] = TlbEntry {
+                vaddr: high_vaddr,
+                read_len: 64,
+                write_len: 64,
+                host_ptr: buf.as_mut_ptr() as u64,
+            };
+            ctx_bad.small_tlb[stlb_idx(u64::MAX - 7)] = ctx_bad.tlb[tlb_idx(u64::MAX - 7)];
+            ctx_bad.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc_bad = unsafe {
+                prog.run_with_text(&mut ctx_bad, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_bad, SbpfExitCode::AccessViolation, "16B underflow wrap MUST fault ({tag})");
+        }
+    }
+
+    // ---- 3. Pass 16C: LBL_MEM_{R,W}_1 L1 & L2 underflow without `jb` ----
+    {
+        let text = prog_bytes(&[
+            enc(0x71, 0, 1, 0, 0), // ldxb r0, [r1 + 0]
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let mut buf = vec![0xABu8; 32];
+        let v_l1 = 0x4_0010_0000u64;
+        for &bad_va in &[v_l1 - 1, v_l1 - 16, v_l1 + 32] {
+            let mut regs = [0u64; 11];
+            regs[1] = bad_va;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            let ent = TlbEntry {
+                vaddr: v_l1,
+                read_len: 32,
+                write_len: 32,
+                host_ptr: buf.as_mut_ptr() as u64,
+            };
+            ctx.tlb[tlb_idx(bad_va)] = ent;
+            ctx.small_tlb[stlb_idx(bad_va)] = ent;
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::AccessViolation, "16C underflow/oob va={bad_va:#x} MUST fault");
+        }
+    }
+
+    // ---- 4 & 5. Pass 16D (stack reg reuse), 16E-1 (3-op mov+mul), 16E-2 (dead-temp mov+stx), 16E-3 (jne; mov) ----
+    {
+        let text = prog_bytes(&[
+            // Pass 16D: materialize 4 stack pointers reusing r1 -> r2, r3, r4
+            enc(0xbf, 1, 10, 0, 0),
+            enc(0x07, 1, 0, 0, -16),
+            enc(0xbf, 2, 10, 0, 0),
+            enc(0x07, 2, 0, 0, -64),
+            enc(0xbf, 3, 10, 0, 0),
+            enc(0x07, 3, 0, 0, -16),
+            enc(0xbf, 4, 10, 0, 0),
+            // Pass 16E-2: dead-temp `mov r6, imm; stxdw [r10-16], r6` + negative `mov32` non-fusion check!
+            enc(0xb7, 6, 0, 0, -5),      // r6 = -5 (i64)
+            enc(0x7b, 10, 6, -16, 0),    // [r10 - 16] = -5 (fuses into StoreMemImm64!)
+            enc(0xb4, 6, 0, 0, -1),      // mov32 r6, -1 => 0x0000_0000_FFFF_FFFF (MUST NOT fuse as StoreMemImm64(-1)!)
+            enc(0x7b, 10, 6, -24, 0),    // [r10 - 24] = 0x0000_0000_FFFF_FFFF
+            enc(0xb7, 6, 0, 0, 0),       // kills r6
+            // Pass 16E-1: 3-op `mov64 + mul64` for 2, 3, 5, 9, 48, -7
+            enc(0xbf, 7, 5, 0, 0),
+            enc(0x27, 7, 0, 0, 3),       // r7 = r5 * 3
+            enc(0xbf, 8, 5, 0, 0),
+            enc(0x27, 8, 0, 0, 48),      // r8 = r5 * 48
+            enc(0xbf, 9, 5, 0, 0),
+            enc(0x27, 9, 0, 0, -7),      // r9 = r5 * (-7)
+            // Pass 16E-3: non-terminating `jne r6, 0, +2; mov r6, 0; stxdw [r10-32], r6`
+            enc(0x55, 6, 0, 2, 0),
+            enc(0xb7, 6, 0, 0, 0),
+            enc(0x7b, 10, 6, -32, 0),
+            // Combine results to verify every single value!
+            enc(0x79, 0, 10, -24, 0),    // MUST be 0xFFFF_FFFF (NOT u64::MAX!)
+            enc(0x0f, 0, 7, 0, 0),
+            enc(0x0f, 0, 8, 0, 0),
+            enc(0x0f, 0, 9, 0, 0),
+            enc(0x1f, 4, 2, 0, 0),       // r4 - r2 = 64
+            enc(0x0f, 0, 4, 0, 0),
+            enc(0x1f, 1, 3, 0, 0),       // r1 - r3 = 0
+            enc(0x0f, 0, 1, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round16_peepholes", prog_e.machine_code_bytes());
+
+        let r5_val = 0x1234_5678_9abc_def1u64;
+        let exp = (0xFFFF_FFFFu64)
+            .wrapping_add(r5_val.wrapping_mul(3))
+            .wrapping_add(r5_val.wrapping_mul(48))
+            .wrapping_add(r5_val.wrapping_mul((-7i64) as u64))
+            .wrapping_add(64);
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[5] = r5_val;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "16DE {tag}");
+            assert_eq!(ctx.regs[0], exp, "16DE r0 mismatch ({tag})");
+            assert_eq!(500 - ctx.cu_remaining, 30, "16DE CU ({tag})");
+        }
+    }
+}

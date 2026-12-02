@@ -341,13 +341,13 @@ def matchFused2Alu (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
     `lsh64 d, 48/56; rsh64 d, 48/56`). -/
 def matchFusedShiftExt2 (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
   match sb1, sb2, xi with
-  | .alu64Imm .lsh d1 32, .alu64Imm .rsh d2 32, .movRR32 xd xs =>
-    d1 == d2 && checkReg d1 xd && xs == xd
-  | .alu64Imm .lsh d1 32, .alu64Imm .arsh d2 32, .movsx64_32 xd xs =>
-    d1 == d2 && checkReg d1 xd && xs == xd
-  | .alu64Imm .lsh d1 48, .alu64Imm .rsh d2 48, .andImm32 xd 0xFFFF =>
-    d1 == d2 && checkReg d1 xd
-  | .alu64Imm .lsh d1 56, .alu64Imm .rsh d2 56, .andImm32 xd 0xFF =>
+  | .alu64Imm .lsh d1 imm1, .alu64Imm .rsh d2 imm2, .movRR32 xd xs =>
+    imm1 == 32 && imm2 == 32 && d1 == d2 && checkReg d1 xd && xs == xd
+  | .alu64Imm .lsh d1 imm1, .alu64Imm .arsh d2 imm2, .movsx64_32 xd xs =>
+    imm1 == 32 && imm2 == 32 && d1 == d2 && checkReg d1 xd && xs == xd
+  | .alu64Imm .lsh d1 imm1, .alu64Imm .rsh d2 imm2, .andImm32 xd v =>
+    ((imm1 == 48 && imm2 == 48 && v == 0xFFFF) ||
+     (imm1 == 56 && imm2 == 56 && v == 0xFF)) &&
     d1 == d2 && checkReg d1 xd
   | _, _, _ => false
 
@@ -357,10 +357,10 @@ def matchFusedShiftExt2 (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
     - `mov64 d, s; lsh64 d, 1; add/sub64 d, imm` → `leaSib64 d, s, s, 0, ±imm` (Pass 17A). -/
 def matchFused3ShiftExt (ver : Sbpf.Version) (sb1 sb2 sb3 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
   match sb1, sb2, sb3, xi with
-  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 32, .alu64Imm .rsh d3 32, .movRR32 xd xs =>
-    d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
-  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 32, .alu64Imm .arsh d3 32, .movsx64_32 xd xs =>
-    d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
+  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 imm1, .alu64Imm .rsh d3 imm2, .movRR32 xd xs =>
+    imm1 == 32 && imm2 == 32 && d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
+  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 imm1, .alu64Imm .arsh d3 imm2, .movsx64_32 xd xs =>
+    imm1 == 32 && imm2 == 32 && d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
   | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 imm1, .alu64Imm .add d3 imm2, .leaSib64 xd xs xt sc disp =>
     d1 == d2 && d1 == d3 && xs == xt && sc == 0 &&
     checkReg d1 xd && checkReg s1 xs && (sext32 imm1 &&& 63) == 1 && disp == imm2
@@ -369,6 +369,21 @@ def matchFused3ShiftExt (ver : Sbpf.Version) (sb1 sb2 sb3 : Sbpf.Insn) (xi : Pro
     checkReg d1 xd && checkReg s1 xs && (sext32 imm1 &&& 63) == 1 &&
     imm2.toInt != -2147483648 && disp.toInt == -imm2.toInt
   | _, _, _, _ => false
+
+private theorem and_u32max_eq_toUInt32_toUInt64 (x : UInt64) :
+    (x &&& 0xFFFFFFFF) = x.toUInt32.toUInt64 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  change (x.toBitVec &&& (BitVec.ofNat 64 0xFFFFFFFF)).getLsbD i =
+    ((x.toBitVec.setWidth 32).setWidth 64).getLsbD i
+  simp only [BitVec.getLsbD_and, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  have hMask : (BitVec.ofNat 64 0xFFFFFFFF).getLsbD i = decide (i < 32) := by
+    have hEq : BitVec.ofNat 64 0xFFFFFFFF = BitVec.ofNat 64 (2 ^ 32 - 1) := rfl
+    rw [hEq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+    simp [hi]
+  rw [hMask]
+  by_cases h32 : i < 32 <;> simp [h32]
 
 /-- **Round 12 Theorem 4 (`lsh32_rsh32_zext32_exact`):**
     `(x <<< 32) >>> 32 = x.toUInt32.toUInt64`, proving both 2-insn `lsh64 d, 32; rsh64 d, 32 -> mov32 d, d`
@@ -389,6 +404,172 @@ theorem lsh32_rsh32_zext32_exact (x : UInt64) :
     simp [h32, h1, h2, h3]
   · have h2 : ¬(32 + i < 64) := by omega
     simp [h32, h2]
+
+/-- **Theorem (`lsh32_arsh32_sext32_exact`):**
+    `arsh64 (x <<< 32) 32 = sext32 (Int32.ofUInt32 x.toUInt32)`, proving both
+    `lsh64 d, 32; arsh64 d, 32 -> movsxd d, d` and `mov64 d, s; lsh64 d, 32; arsh64 d, 32 -> movsxd d, s`
+    are bit-exact for ALL `x : UInt64`! -/
+theorem lsh32_arsh32_sext32_exact (x : UInt64) :
+    arsh64 (x <<< 32) 32 = sext32 (Int32.ofUInt32 x.toUInt32) := by
+  have hSe : sext32 (Int32.ofUInt32 x.toUInt32) =
+      UInt64.ofBitVec (BitVec.signExtend 64 x.toUInt32.toBitVec) := by
+    apply UInt64.eq_of_toBitVec_eq
+    rfl
+  rw [hSe]
+  unfold arsh64
+  have hSh : ((32 : UInt64) &&& 63).toNat = 32 := by decide
+  have hGt : decide ((32 : Nat) > 0) = true := by decide
+  have hSub : (64 - 32 : Nat).toUInt64 = (32 : UInt64) := rfl
+  simp only [hSh, hGt, Bool.and_true, hSub]
+  have hBit63 : ((x <<< 32) &&& 0x8000000000000000).toBitVec.getLsbD 63 = x.toBitVec.getLsbD 31 := by
+    simp [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft]
+  have hSignBit : (((x <<< 32) &&& 0x8000000000000000) != 0) = x.toBitVec.getLsbD 31 := by
+    cases h31 : x.toBitVec.getLsbD 31 with
+    | false =>
+      have hZero : ((x <<< 32) &&& 0x8000000000000000) = 0 := by
+        apply UInt64.eq_of_toBitVec_eq
+        apply BitVec.eq_of_getLsbD_eq
+        intro i hi
+        by_cases h63 : i = 63
+        · subst h63; exact hBit63.trans h31
+        · simp only [UInt64.toBitVec_and, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_ofNat,
+            BitVec.getLsbD_and, BitVec.getLsbD_zero]
+          have hBit : (BitVec.ofNat 64 0x8000000000000000).getLsbD i = false := by
+            have hEq : BitVec.ofNat 64 0x8000000000000000 = BitVec.ofNat 64 (2 ^ 63) := rfl
+            rw [hEq, BitVec.getLsbD_ofNat]
+            have : (2 ^ 63 : Nat).testBit i = false := Nat.testBit_two_pow_of_ne (Ne.symm h63)
+            simp [this]
+          simp [hBit]
+      simp [hZero]
+    | true =>
+      have hNe : ((x <<< 32) &&& 0x8000000000000000) ≠ 0 := by
+        intro hEq
+        have hGet := congrArg (fun u : UInt64 => u.toBitVec.getLsbD 63) hEq
+        rw [hBit63, h31] at hGet
+        simp at hGet
+      simp [hNe]
+  rw [hSignBit]
+  cases h31 : x.toBitVec.getLsbD 31 with
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have h31e : x.toBitVec[31] = false := by simpa [BitVec.getLsbD_eq_getElem] using h31
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    change (((x.toBitVec <<< (32 : Nat)) >>> (32 : Nat))).getLsbD i =
+      (BitVec.signExtend 64 (x.toBitVec.setWidth 32)).getLsbD i
+    rw [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_signExtend]
+    simp only [hi, decide_true, Bool.true_and]
+    by_cases hlt : i < 32
+    · have h1 : ¬(32 + i < 32) := by omega
+      have h2 : 32 + i < 64 := by omega
+      have h3 : 32 + i - 32 = i := by omega
+      simp [hlt, h1, h2, h3]
+    · have h2 : ¬(32 + i < 64) := by omega
+      have hMsb : (x.toBitVec.setWidth 32).msb = false := by
+        rw [BitVec.msb_eq_getLsbD_last]
+        simpa using h31e
+      simp [hlt, h2, hMsb]
+  | true =>
+    simp only [↓reduceIte]
+    have h31e : x.toBitVec[31] = true := by simpa [BitVec.getLsbD_eq_getElem] using h31
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    change (((x.toBitVec <<< (32 : Nat)) >>> (32 : Nat)) ||| ((BitVec.ofNat 64 0xFFFFFFFFFFFFFFFF) <<< (32 : Nat))).getLsbD i =
+      (BitVec.signExtend 64 (x.toBitVec.setWidth 32)).getLsbD i
+    rw [BitVec.getLsbD_or, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+        BitVec.getLsbD_shiftLeft, BitVec.getLsbD_signExtend]
+    simp only [hi, decide_true, Bool.true_and]
+    by_cases hlt : i < 32
+    · have h1 : ¬(32 + i < 32) := by omega
+      have h2 : 32 + i < 64 := by omega
+      have h3 : 32 + i - 32 = i := by omega
+      simp [hlt, h1, h2, h3]
+    · have h2 : ¬(32 + i < 64) := by omega
+      have hMask : (BitVec.ofNat 64 0xFFFFFFFFFFFFFFFF).getLsbD (i - 32) = true := by
+        have hLt : i - 32 < 64 := by omega
+        have : BitVec.ofNat 64 0xFFFFFFFFFFFFFFFF = BitVec.allOnes 64 := rfl
+        rw [this, BitVec.getLsbD_allOnes]; simp [hLt]
+      have hMsb : (x.toBitVec.setWidth 32).msb = true := by
+        rw [BitVec.msb_eq_getLsbD_last]
+        simpa using h31e
+      simp [hlt, h2, hMask, hMsb]
+
+/-- **Theorem (`lsh48_rsh48_and16_exact`):**
+    `((x <<< 48) >>> 48) = (x.toUInt32 &&& 0xFFFF).toUInt64`, proving
+    `lsh64 d, 48; rsh64 d, 48 -> and32 d, 0xFFFF` is bit-exact for ALL `x : UInt64`! -/
+theorem lsh48_rsh48_and16_exact (x : UInt64) :
+    ((x <<< 48) >>> 48) = (x.toUInt32 &&& 0xFFFF).toUInt64 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  change (((x.toBitVec <<< (48 : Nat)) >>> (48 : Nat))).getLsbD i =
+    (((x.toBitVec.setWidth 32) &&& (BitVec.ofNat 32 0xFFFF)).setWidth 64).getLsbD i
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_setWidth, BitVec.getLsbD_and, hi, decide_true, Bool.true_and]
+  have hMask : (BitVec.ofNat 32 0xFFFF).getLsbD i = decide (i < 16) := by
+    have hEq : BitVec.ofNat 32 0xFFFF = BitVec.ofNat 32 (2 ^ 16 - 1) := rfl
+    rw [hEq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+    by_cases h16 : i < 16
+    · have h32 : i < 32 := by omega
+      simp [h16, h32]
+    · simp [h16]
+  by_cases h16 : i < 16
+  · have h32 : i < 32 := by omega
+    have h1 : ¬(48 + i < 48) := by omega
+    have h2 : 48 + i < 64 := by omega
+    have h3 : 48 + i - 48 = i := by omega
+    simp [hMask, h16, h32, h1, h2, h3]
+  · have h2 : ¬(48 + i < 64) := by omega
+    simp [hMask, h16, h2]
+
+/-- **Theorem (`lsh56_rsh56_and8_exact`):**
+    `((x <<< 56) >>> 56) = (x.toUInt32 &&& 0xFF).toUInt64`, proving
+    `lsh64 d, 56; rsh64 d, 56 -> and32 d, 0xFF` is bit-exact for ALL `x : UInt64`! -/
+theorem lsh56_rsh56_and8_exact (x : UInt64) :
+    ((x <<< 56) >>> 56) = (x.toUInt32 &&& 0xFF).toUInt64 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  change (((x.toBitVec <<< (56 : Nat)) >>> (56 : Nat))).getLsbD i =
+    (((x.toBitVec.setWidth 32) &&& (BitVec.ofNat 32 0xFF)).setWidth 64).getLsbD i
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_setWidth, BitVec.getLsbD_and, hi, decide_true, Bool.true_and]
+  have hMask : (BitVec.ofNat 32 0xFF).getLsbD i = decide (i < 8) := by
+    have hEq : BitVec.ofNat 32 0xFF = BitVec.ofNat 32 (2 ^ 8 - 1) := rfl
+    rw [hEq, BitVec.getLsbD_ofNat, Nat.testBit_two_pow_sub_one]
+    by_cases h8 : i < 8
+    · have h32 : i < 32 := by omega
+      simp [h8, h32]
+    · simp [h8]
+  by_cases h8 : i < 8
+  · have h32 : i < 32 := by omega
+    have h1 : ¬(56 + i < 56) := by omega
+    have h2 : 56 + i < 64 := by omega
+    have h3 : 56 + i - 56 = i := by omega
+    simp [hMask, h8, h32, h1, h2, h3]
+  · have h2 : ¬(56 + i < 64) := by omega
+    simp [hMask, h8, h2]
+
+private theorem sext32_neg_add_eq_sub (x : UInt64) (imm disp : Int32)
+    (hDisp : disp.toInt = -imm.toInt) :
+    x + sext32 disp = x - sext32 imm := by
+  have hNeg : sext32 disp = 0 - sext32 imm := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    have h1 : (sext32 disp).toBitVec = BitVec.ofInt 64 disp.toInt := by
+      simp only [sext32]; rfl
+    have h2 : (sext32 imm).toBitVec = BitVec.ofInt 64 imm.toInt := by
+      simp only [sext32]; rfl
+    have hSub : (0 - sext32 imm).toBitVec = - (sext32 imm).toBitVec := by
+      change (0 : BitVec 64) - (sext32 imm).toBitVec = -(sext32 imm).toBitVec
+      simp
+    rw [hSub, h1, h2, hDisp, BitVec.ofInt_neg]
+  rw [hNeg]
+  apply UInt64.eq_of_toBitVec_eq
+  change x.toBitVec + ((0 : BitVec 64) - (sext32 imm).toBitVec) = x.toBitVec - (sext32 imm).toBitVec
+  simp [BitVec.sub_eq_add_neg]
 
 /-- Match 2-instruction V0/V1/V3 sign-extended ALU32 (`add32`/`sub32`/`mul32` → `alu32_x64; movsx64_32`). -/
 def matchSextAlu32Pair (ver : Sbpf.Version) (sb : Sbpf.Insn) (x1 x2 : ProdInsn) : Bool :=
@@ -427,32 +608,40 @@ def validatePureAluBody (ver : Sbpf.Version) :
   | curOff, endOff, [], [] => curOff == endOff
   | _, _, [], _ :: _ => false
   | curOff, endOff, sb :: sRest, xItems =>
-    let fused2 :=
+    let fused3 :=
       match sRest, xItems with
-      | sb2 :: sRest2, (off, xi, ilen) :: xRest =>
-        off == curOff && matchFused2Alu sb sb2 xi &&
-        validatePureAluBody ver (curOff + ilen) endOff sRest2 xRest
+      | sb2 :: sb3 :: sRest3, (off, xi, ilen) :: xRest =>
+        off == curOff && matchFused3ShiftExt ver sb sb2 sb3 xi &&
+        validatePureAluBody ver (curOff + ilen) endOff sRest3 xRest
       | _, _ => false
-    if fused2 then true
+    if fused3 then true
     else
-      let single1 :=
-        match xItems with
-        | (off, xi, ilen) :: xRest =>
-          off == curOff && matchSingleAlu ver sb xi &&
-          validatePureAluBody ver (curOff + ilen) endOff sRest xRest
-        | [] => false
-      if single1 then true
+      let fused2 :=
+        match sRest, xItems with
+        | sb2 :: sRest2, (off, xi, ilen) :: xRest =>
+          off == curOff && (matchFused2Alu sb sb2 xi || matchFusedShiftExt2 sb sb2 xi) &&
+          validatePureAluBody ver (curOff + ilen) endOff sRest2 xRest
+        | _, _ => false
+      if fused2 then true
       else
-        let pair2 :=
+        let single1 :=
           match xItems with
-          | (off1, x1, len1) :: (off2, x2, len2) :: xRest =>
-            off1 == curOff && off2 == curOff + len1 &&
-            matchSextAlu32Pair ver sb x1 x2 &&
-            validatePureAluBody ver (curOff + len1 + len2) endOff sRest xRest
-          | _ => false
-        if pair2 then true
+          | (off, xi, ilen) :: xRest =>
+            off == curOff && matchSingleAlu ver sb xi &&
+            validatePureAluBody ver (curOff + ilen) endOff sRest xRest
+          | [] => false
+        if single1 then true
         else
-          isNoopSbpf ver sb && validatePureAluBody ver curOff endOff sRest xItems
+          let pair2 :=
+            match xItems with
+            | (off1, x1, len1) :: (off2, x2, len2) :: xRest =>
+              off1 == curOff && off2 == curOff + len1 &&
+              matchSextAlu32Pair ver sb x1 x2 &&
+              validatePureAluBody ver (curOff + len1 + len2) endOff sRest xRest
+            | _ => false
+          if pair2 then true
+          else
+            isNoopSbpf ver sb && validatePureAluBody ver curOff endOff sRest xItems
 
 /-- Full block validator for a pure-ALU basic block:
     1. Decodes the CU-check header at `bo` (`mode0`, `mode1`, or `mode2`) and verifies
@@ -1218,6 +1407,241 @@ private theorem matchFused2Alu_sound {ver : Sbpf.Version} {sb1 sb2 : Sbpf.Insn} 
     | _ => cases hMatch
   | _ => cases hMatch
 
+private theorem matchFusedShiftExt2_sound {ver : Sbpf.Version} {sb1 sb2 : Sbpf.Insn}
+    {xi : ProdInsn} {g : GuestRegs} {st : MachineState} {ilen : UInt64}
+    (hMatch : matchFusedShiftExt2 sb1 sb2 xi = true)
+    (hRef : RegsRefine g st) :
+    ∃ g1 g2 st',
+      stepPureSbpf ver g sb1 = some g1 ∧
+      stepPureSbpf ver g1 sb2 = some g2 ∧
+      execProdInsn st ilen xi = .ok st' ∧
+      RegsRefine g2 st' ∧
+      st'.mem = st.mem ∧
+      st'.regs .r15 = st.regs .r15 ∧
+      st'.regs .rbp = st.regs .rbp ∧
+      st'.rip = st.rip + ilen := by
+  unfold matchFusedShiftExt2 at hMatch
+  cases sb1 with
+  | alu64Imm op1 d1 imm1 =>
+    cases op1 with
+    | lsh =>
+      cases sb2 with
+      | alu64Imm op2 d2 imm2 =>
+        cases op2 with
+        | rsh =>
+          cases xi with
+          | movRR32 xd xs =>
+            simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+            rcases hMatch with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hMapD⟩, rfl⟩
+            have hLtD := sbpfRegToX64_lt_ten hMapD
+            have hGd : st.regs xs = g d1.toNat := hRef d1.toNat xs hMapD
+            have hSh32 : sext32 (32 : Int32) &&& 63 = (32 : UInt64) := by decide
+            let g1 := g.set d1.toNat (g d1.toNat <<< 32)
+            let g2 := g1.set d1.toNat (g1 d1.toNat >>> 32)
+            have hg2Eq : g2 = g.set d1.toNat ((g d1.toNat <<< 32) >>> 32) := by
+              funext k; simp only [g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+            refine ⟨g1, g2, _,
+              by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g1],
+              by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g2],
+              rfl, ?_, rfl, ?_, ?_, rfl⟩
+            · simp only [hg2Eq, hGd, lsh32_rsh32_zext32_exact, and_u32max_eq_toUInt32_toUInt64]
+              exact regsRefine_setReg hRef hMapD
+            · exact setReg_preserves_r15 hMapD
+            · exact setReg_preserves_rbp hMapD
+          | andImm32 xd v =>
+            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, checkReg] at hMatch
+            rcases hMatch with ⟨⟨hCase, rfl⟩, hMapD⟩
+            have hLtD := sbpfRegToX64_lt_ten hMapD
+            have hGd : st.regs xd = g d1.toNat := hRef d1.toNat xd hMapD
+            rcases hCase with ⟨⟨rfl, rfl⟩, rfl⟩ | ⟨⟨rfl, rfl⟩, rfl⟩
+            · have hSh48 : sext32 (48 : Int32) &&& 63 = (48 : UInt64) := by decide
+              let g1 := g.set d1.toNat (g d1.toNat <<< 48)
+              let g2 := g1.set d1.toNat (g1 d1.toNat >>> 48)
+              have hg2Eq : g2 = g.set d1.toNat ((g d1.toNat <<< 48) >>> 48) := by
+                funext k; simp only [g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+              refine ⟨g1, g2, _,
+                by simp [stepPureSbpf, evalAlu64, hLtD, hSh48, g1],
+                by simp [stepPureSbpf, evalAlu64, hLtD, hSh48, g2],
+                rfl, ?_, rfl, ?_, ?_, rfl⟩
+              · simp only [hg2Eq, hGd, lsh48_rsh48_and16_exact]
+                exact regsRefine_setReg hRef hMapD
+              · exact setReg_preserves_r15 hMapD
+              · exact setReg_preserves_rbp hMapD
+            · have hSh56 : sext32 (56 : Int32) &&& 63 = (56 : UInt64) := by decide
+              let g1 := g.set d1.toNat (g d1.toNat <<< 56)
+              let g2 := g1.set d1.toNat (g1 d1.toNat >>> 56)
+              have hg2Eq : g2 = g.set d1.toNat ((g d1.toNat <<< 56) >>> 56) := by
+                funext k; simp only [g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+              refine ⟨g1, g2, _,
+                by simp [stepPureSbpf, evalAlu64, hLtD, hSh56, g1],
+                by simp [stepPureSbpf, evalAlu64, hLtD, hSh56, g2],
+                rfl, ?_, rfl, ?_, ?_, rfl⟩
+              · simp only [hg2Eq, hGd, lsh56_rsh56_and8_exact]
+                exact regsRefine_setReg hRef hMapD
+              · exact setReg_preserves_r15 hMapD
+              · exact setReg_preserves_rbp hMapD
+          | _ => cases hMatch
+        | arsh =>
+          cases xi with
+          | movsx64_32 xd xs =>
+            simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+            rcases hMatch with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, hMapD⟩, rfl⟩
+            have hLtD := sbpfRegToX64_lt_ten hMapD
+            have hGd : st.regs xs = g d1.toNat := hRef d1.toNat xs hMapD
+            have hSh32 : sext32 (32 : Int32) &&& 63 = (32 : UInt64) := by decide
+            have hSext32 : sext32 (32 : Int32) = (32 : UInt64) := by decide
+            let g1 := g.set d1.toNat (g d1.toNat <<< 32)
+            let g2 := g1.set d1.toNat (arsh64 (g1 d1.toNat) 32)
+            have hg2Eq : g2 = g.set d1.toNat (arsh64 (g d1.toNat <<< 32) 32) := by
+              funext k; simp only [g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+            refine ⟨g1, g2, _,
+              by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g1],
+              by simp [stepPureSbpf, evalAlu64, hLtD, hSext32, g2],
+              rfl, ?_, rfl, ?_, ?_, rfl⟩
+            · simp only [hg2Eq, hGd, lsh32_arsh32_sext32_exact, sext32]
+              exact regsRefine_setReg hRef hMapD
+            · exact setReg_preserves_r15 hMapD
+            · exact setReg_preserves_rbp hMapD
+          | _ => cases hMatch
+        | _ => cases hMatch
+      | _ => cases hMatch
+    | _ => cases hMatch
+  | _ => cases hMatch
+
+private theorem matchFused3ShiftExt_sound {ver : Sbpf.Version} {sb1 sb2 sb3 : Sbpf.Insn}
+    {xi : ProdInsn} {g : GuestRegs} {st : MachineState} {ilen : UInt64}
+    (hMatch : matchFused3ShiftExt ver sb1 sb2 sb3 xi = true)
+    (hRef : RegsRefine g st) :
+    ∃ g1 g2 g3 st',
+      stepPureSbpf ver g sb1 = some g1 ∧
+      stepPureSbpf ver g1 sb2 = some g2 ∧
+      stepPureSbpf ver g2 sb3 = some g3 ∧
+      execProdInsn st ilen xi = .ok st' ∧
+      RegsRefine g3 st' ∧
+      st'.mem = st.mem ∧
+      st'.regs .r15 = st.regs .r15 ∧
+      st'.regs .rbp = st.regs .rbp ∧
+      st'.rip = st.rip + ilen := by
+  unfold matchFused3ShiftExt at hMatch
+  cases sb1 with
+  | alu64Reg op1 d1 s1 =>
+    cases op1 with
+    | mov =>
+      cases sb2 with
+      | alu64Imm op2 d2 imm1 =>
+        cases op2 with
+        | lsh =>
+          cases sb3 with
+          | alu64Imm op3 d3 imm2 =>
+            cases op3 with
+            | rsh =>
+              cases xi with
+              | movRR32 xd xs =>
+                simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+                rcases hMatch with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hMapD⟩, hMapS⟩
+                have hLtD := sbpfRegToX64_lt_ten hMapD
+                have hLtS := sbpfRegToX64_lt_ten hMapS
+                have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+                have hSh32 : sext32 (32 : Int32) &&& 63 = (32 : UInt64) := by decide
+                let g1 := g.set d1.toNat (g s1.toNat)
+                let g2 := g1.set d1.toNat (g1 d1.toNat <<< 32)
+                let g3 := g2.set d1.toNat (g2 d1.toNat >>> 32)
+                have hg3Eq : g3 = g.set d1.toNat ((g s1.toNat <<< 32) >>> 32) := by
+                  funext k; simp only [g3, g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+                refine ⟨g1, g2, g3, _,
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g2],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g3],
+                  rfl, ?_, rfl, ?_, ?_, rfl⟩
+                · simp only [hg3Eq, hGs, lsh32_rsh32_zext32_exact, and_u32max_eq_toUInt32_toUInt64]
+                  exact regsRefine_setReg hRef hMapD
+                · exact setReg_preserves_r15 hMapD
+                · exact setReg_preserves_rbp hMapD
+              | _ => cases hMatch
+            | arsh =>
+              cases xi with
+              | movsx64_32 xd xs =>
+                simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+                rcases hMatch with ⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hMapD⟩, hMapS⟩
+                have hLtD := sbpfRegToX64_lt_ten hMapD
+                have hLtS := sbpfRegToX64_lt_ten hMapS
+                have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+                have hSh32 : sext32 (32 : Int32) &&& 63 = (32 : UInt64) := by decide
+                have hSext32 : sext32 (32 : Int32) = (32 : UInt64) := by decide
+                let g1 := g.set d1.toNat (g s1.toNat)
+                let g2 := g1.set d1.toNat (g1 d1.toNat <<< 32)
+                let g3 := g2.set d1.toNat (arsh64 (g2 d1.toNat) 32)
+                have hg3Eq : g3 = g.set d1.toNat (arsh64 (g s1.toNat <<< 32) 32) := by
+                  funext k; simp only [g3, g2, g1, GuestRegs.set]; by_cases hk : k = d1.toNat <;> simp [hk]
+                refine ⟨g1, g2, g3, _,
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hSh32, g2],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hSext32, g3],
+                  rfl, ?_, rfl, ?_, ?_, rfl⟩
+                · simp only [hg3Eq, hGs, lsh32_arsh32_sext32_exact, sext32]
+                  exact regsRefine_setReg hRef hMapD
+                · exact setReg_preserves_r15 hMapD
+                · exact setReg_preserves_rbp hMapD
+              | _ => cases hMatch
+            | add =>
+              cases xi with
+              | leaSib64 xd xs xt sc disp =>
+                simp only [Bool.and_eq_true, beq_iff_eq, checkReg] at hMatch
+                rcases hMatch with ⟨⟨⟨⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hMapD⟩, hMapS⟩, hSh1⟩, rfl⟩
+                have hLtD := sbpfRegToX64_lt_ten hMapD
+                have hLtS := sbpfRegToX64_lt_ten hMapS
+                have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+                let g1 := g.set d1.toNat (g s1.toNat)
+                let g2 := g1.set d1.toNat (g1 d1.toNat <<< (sext32 imm1 &&& 63))
+                let g3 := g2.set d1.toNat (g2 d1.toNat + sext32 disp)
+                have hg3Eq : g3 = g.set d1.toNat ((g s1.toNat <<< 1) + sext32 disp) := by
+                  funext k; simp only [g3, g2, g1, GuestRegs.set, hSh1]; by_cases hk : k = d1.toNat <;> simp [hk]
+                refine ⟨g1, g2, g3, _,
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, g2],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, g3],
+                  rfl, ?_, rfl, ?_, ?_, rfl⟩
+                · simp only [hg3Eq, hGs]
+                  change RegsRefine (g.set d1.toNat ((g s1.toNat <<< 1) + sext32 disp))
+                    { (st.setReg xd (g s1.toNat + (g s1.toNat <<< 0) + sext32 disp)) with rip := st.rip + ilen }
+                  rw [shl_zero_u64, add_self_eq_shl_one_u64]
+                  exact regsRefine_setReg hRef hMapD
+                · exact setReg_preserves_r15 hMapD
+                · exact setReg_preserves_rbp hMapD
+              | _ => cases hMatch
+            | sub =>
+              cases xi with
+              | leaSib64 xd xs xt sc disp =>
+                simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, bne_iff_ne, checkReg] at hMatch
+                rcases hMatch with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hNoSwap, rfl⟩, rfl⟩, rfl⟩, rfl⟩, hMapD⟩, hMapS⟩, hSh1⟩, _hNeMin⟩, hDisp⟩
+                have hLtD := sbpfRegToX64_lt_ten hMapD
+                have hLtS := sbpfRegToX64_lt_ten hMapS
+                have hGs : st.regs xs = g s1.toNat := hRef s1.toNat xs hMapS
+                let g1 := g.set d1.toNat (g s1.toNat)
+                let g2 := g1.set d1.toNat (g1 d1.toNat <<< (sext32 imm1 &&& 63))
+                let g3 := g2.set d1.toNat (g2 d1.toNat - sext32 imm2)
+                have hg3Eq : g3 = g.set d1.toNat ((g s1.toNat <<< 1) - sext32 imm2) := by
+                  funext k; simp only [g3, g2, g1, GuestRegs.set, hSh1]; by_cases hk : k = d1.toNat <;> simp [hk]
+                refine ⟨g1, g2, g3, _,
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hLtS, g1],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, g2],
+                  by simp [stepPureSbpf, evalAlu64, hLtD, hNoSwap, g3],
+                  rfl, ?_, rfl, ?_, ?_, rfl⟩
+                · simp only [hg3Eq, hGs]
+                  change RegsRefine (g.set d1.toNat ((g s1.toNat <<< 1) - sext32 imm2))
+                    { (st.setReg xd (g s1.toNat + (g s1.toNat <<< 0) + sext32 disp)) with rip := st.rip + ilen }
+                  rw [shl_zero_u64, add_self_eq_shl_one_u64, sext32_neg_add_eq_sub _ imm2 disp hDisp]
+                  exact regsRefine_setReg hRef hMapD
+                · exact setReg_preserves_r15 hMapD
+                · exact setReg_preserves_rbp hMapD
+              | _ => cases hMatch
+            | _ => cases hMatch
+          | _ => cases hMatch
+        | _ => cases hMatch
+      | _ => cases hMatch
+    | _ => cases hMatch
+  | _ => cases hMatch
+
 private theorem matchSextAlu32Pair_sound {ver : Sbpf.Version} {sb : Sbpf.Insn}
     {x1 x2 : ProdInsn} {g : GuestRegs} {st : MachineState} {len1 len2 : UInt64}
     (hMatch : matchSextAlu32Pair ver sb x1 x2 = true)
@@ -1399,97 +1823,137 @@ theorem validatePureAluBody_sound (ver : Sbpf.Version)
       | cons sb sRest =>
         unfold validatePureAluBody at hVal
         dsimp only at hVal
-        cases hFused :
+        cases hFused3 :
             (match sRest, xItems with
-             | sb2 :: sRest2, (off, xi, ilen) :: xRest =>
-               off == curOff && matchFused2Alu sb sb2 xi &&
-               validatePureAluBody ver (curOff + ilen) endOff sRest2 xRest
+             | sb2 :: sb3 :: sRest3, (off, xi, ilen) :: xRest =>
+               off == curOff && matchFused3ShiftExt ver sb sb2 sb3 xi &&
+               validatePureAluBody ver (curOff + ilen) endOff sRest3 xRest
              | _, _ => false) with
         | true =>
           cases sRest with
-          | nil => simp at hFused
-          | cons sb2 sRest2 =>
-            cases xItems with
-            | nil => simp at hFused
-            | cons hd xRest =>
-              rcases hd with ⟨off, xi, ilen⟩
-              simp only [Bool.and_eq_true, beq_iff_eq] at hFused
-              rcases hFused with ⟨⟨rfl, hM2⟩, hTail⟩
-              have ⟨g1, g2, st1, hs1, hs2, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
-                matchFused2Alu_sound (ver := ver) (ilen := ilen.toUInt64) hM2 hRef
-              have hRip1 : st1.rip = (off + ilen).toUInt64 := by
-                rw [hrip1, hRip, nat_toUInt64_add]
-              have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
-                ih sRest2 (by simp at hLen; omega) (off + ilen) endOff xRest g2 st1 hTail hRef1 hRip1
-              refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
-              · simp [evalPureSbpfList, hs1, hs2, hEvalRest]
-              · simp [execDecodedList, hRip, hx1, hExecRest]
+          | nil => simp at hFused3
+          | cons sb2 sTail2 =>
+            cases sTail2 with
+            | nil => simp at hFused3
+            | cons sb3 sRest3 =>
+              cases xItems with
+              | nil => simp at hFused3
+              | cons hd xRest =>
+                rcases hd with ⟨off, xi, ilen⟩
+                simp only [Bool.and_eq_true, beq_iff_eq] at hFused3
+                rcases hFused3 with ⟨⟨rfl, hM3⟩, hTail⟩
+                have ⟨g1, g2, g3, st1, hs1, hs2, hs3, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
+                  matchFused3ShiftExt_sound (ver := ver) (ilen := ilen.toUInt64) hM3 hRef
+                have hRip1 : st1.rip = (off + ilen).toUInt64 := by
+                  rw [hrip1, hRip, nat_toUInt64_add]
+                have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                  ih sRest3 (by simp at hLen; omega) (off + ilen) endOff xRest g3 st1 hTail hRef1 hRip1
+                refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
+                · simp [evalPureSbpfList, hs1, hs2, hs3, hEvalRest]
+                · simp [execDecodedList, hRip, hx1, hExecRest]
         | false =>
-          rw [hFused] at hVal
+          rw [hFused3] at hVal
           simp only [Bool.false_eq_true, ↓reduceIte] at hVal
-          cases hSingle :
-              (match xItems with
-               | (off, xi, ilen) :: xRest =>
-                 off == curOff && matchSingleAlu ver sb xi &&
-                 validatePureAluBody ver (curOff + ilen) endOff sRest xRest
-               | [] => false) with
+          cases hFused :
+              (match sRest, xItems with
+               | sb2 :: sRest2, (off, xi, ilen) :: xRest =>
+                 off == curOff && (matchFused2Alu sb sb2 xi || matchFusedShiftExt2 sb sb2 xi) &&
+                 validatePureAluBody ver (curOff + ilen) endOff sRest2 xRest
+               | _, _ => false) with
           | true =>
-            cases xItems with
-            | nil => simp at hSingle
-            | cons hd xRest =>
-              rcases hd with ⟨off, xi, ilen⟩
-              simp only [Bool.and_eq_true, beq_iff_eq] at hSingle
-              rcases hSingle with ⟨⟨rfl, hM1⟩, hTail⟩
-              have ⟨g1, st1, hs1, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
-                matchSingleAlu_sound (ver := ver) (ilen := ilen.toUInt64) hM1 hRef
-              have hRip1 : st1.rip = (off + ilen).toUInt64 := by
-                rw [hrip1, hRip, nat_toUInt64_add]
-              have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
-                ih sRest (by simp at hLen; omega) (off + ilen) endOff xRest g1 st1 hTail hRef1 hRip1
-              refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
-              · simp [evalPureSbpfList, hs1, hEvalRest]
-              · simp [execDecodedList, hRip, hx1, hExecRest]
+            cases sRest with
+            | nil => simp at hFused
+            | cons sb2 sRest2 =>
+              cases xItems with
+              | nil => simp at hFused
+              | cons hd xRest =>
+                rcases hd with ⟨off, xi, ilen⟩
+                simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hFused
+                rcases hFused with ⟨⟨rfl, hM2 | hM2s⟩, hTail⟩
+                · have ⟨g1, g2, st1, hs1, hs2, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
+                    matchFused2Alu_sound (ver := ver) (ilen := ilen.toUInt64) hM2 hRef
+                  have hRip1 : st1.rip = (off + ilen).toUInt64 := by
+                    rw [hrip1, hRip, nat_toUInt64_add]
+                  have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                    ih sRest2 (by simp at hLen; omega) (off + ilen) endOff xRest g2 st1 hTail hRef1 hRip1
+                  refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
+                  · simp [evalPureSbpfList, hs1, hs2, hEvalRest]
+                  · simp [execDecodedList, hRip, hx1, hExecRest]
+                · have ⟨g1, g2, st1, hs1, hs2, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
+                    matchFusedShiftExt2_sound (ver := ver) (ilen := ilen.toUInt64) hM2s hRef
+                  have hRip1 : st1.rip = (off + ilen).toUInt64 := by
+                    rw [hrip1, hRip, nat_toUInt64_add]
+                  have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                    ih sRest2 (by simp at hLen; omega) (off + ilen) endOff xRest g2 st1 hTail hRef1 hRip1
+                  refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
+                  · simp [evalPureSbpfList, hs1, hs2, hEvalRest]
+                  · simp [execDecodedList, hRip, hx1, hExecRest]
           | false =>
-            rw [hSingle] at hVal
+            rw [hFused] at hVal
             simp only [Bool.false_eq_true, ↓reduceIte] at hVal
-            cases hPair :
+            cases hSingle :
                 (match xItems with
-                 | (off1, x1, len1) :: (off2, x2, len2) :: xRest =>
-                   off1 == curOff && off2 == curOff + len1 &&
-                   matchSextAlu32Pair ver sb x1 x2 &&
-                   validatePureAluBody ver (curOff + len1 + len2) endOff sRest xRest
-                 | _ => false) with
+                 | (off, xi, ilen) :: xRest =>
+                   off == curOff && matchSingleAlu ver sb xi &&
+                   validatePureAluBody ver (curOff + ilen) endOff sRest xRest
+                 | [] => false) with
             | true =>
               cases xItems with
-              | nil => simp at hPair
-              | cons hd1 xTail1 =>
-                cases xTail1 with
-                | nil => simp at hPair
-                | cons hd2 xRest =>
-                  rcases hd1 with ⟨off1, x1, len1⟩
-                  rcases hd2 with ⟨off2, x2, len2⟩
-                  simp only [Bool.and_eq_true, beq_iff_eq] at hPair
-                  rcases hPair with ⟨⟨⟨rfl, rfl⟩, hMP⟩, hTail⟩
-                  have ⟨g1, st1, st2, hs1, hx1, hx2, hRef2, hMem2, hr15, hrbp, hrip1, hrip2⟩ :=
-                    matchSextAlu32Pair_sound (ver := ver) (len1 := len1.toUInt64) (len2 := len2.toUInt64) hMP hRef
-                  have hRip1 : st1.rip = (off1 + len1).toUInt64 := by
-                    rw [hrip1, hRip, nat_toUInt64_add]
-                  have hRip2 : st2.rip = (off1 + len1 + len2).toUInt64 := by
-                    rw [hrip2, hRip, nat_toUInt64_add, nat_toUInt64_add]
-                  have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
-                    ih sRest (by simp at hLen; omega) (off1 + len1 + len2) endOff xRest g1 st2 hTail hRef2 hRip2
-                  refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem2, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
-                  · simp [evalPureSbpfList, hs1, hEvalRest]
-                  · simp [execDecodedList, hRip, hx1, hRip1, hx2, hExecRest]
+              | nil => simp at hSingle
+              | cons hd xRest =>
+                rcases hd with ⟨off, xi, ilen⟩
+                simp only [Bool.and_eq_true, beq_iff_eq] at hSingle
+                rcases hSingle with ⟨⟨rfl, hM1⟩, hTail⟩
+                have ⟨g1, st1, hs1, hx1, hRef1, hMem1, hr15, hrbp, hrip1⟩ :=
+                  matchSingleAlu_sound (ver := ver) (ilen := ilen.toUInt64) hM1 hRef
+                have hRip1 : st1.rip = (off + ilen).toUInt64 := by
+                  rw [hrip1, hRip, nat_toUInt64_add]
+                have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                  ih sRest (by simp at hLen; omega) (off + ilen) endOff xRest g1 st1 hTail hRef1 hRip1
+                refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem1, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
+                · simp [evalPureSbpfList, hs1, hEvalRest]
+                · simp [execDecodedList, hRip, hx1, hExecRest]
             | false =>
-              rw [hPair] at hVal
-              simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hVal
-              rcases hVal with ⟨hNoop, hTail⟩
-              have hs1 := isNoopSbpf_sound (g := g) hNoop
-              have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
-                ih sRest (by simp at hLen; omega) curOff endOff xItems g st hTail hRef hRip
-              refine ⟨g', st', ?_, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩
-              simp [evalPureSbpfList, hs1, hEvalRest]
+              rw [hSingle] at hVal
+              simp only [Bool.false_eq_true, ↓reduceIte] at hVal
+              cases hPair :
+                  (match xItems with
+                   | (off1, x1, len1) :: (off2, x2, len2) :: xRest =>
+                     off1 == curOff && off2 == curOff + len1 &&
+                     matchSextAlu32Pair ver sb x1 x2 &&
+                     validatePureAluBody ver (curOff + len1 + len2) endOff sRest xRest
+                   | _ => false) with
+              | true =>
+                cases xItems with
+                | nil => simp at hPair
+                | cons hd1 xTail1 =>
+                  cases xTail1 with
+                  | nil => simp at hPair
+                  | cons hd2 xRest =>
+                    rcases hd1 with ⟨off1, x1, len1⟩
+                    rcases hd2 with ⟨off2, x2, len2⟩
+                    simp only [Bool.and_eq_true, beq_iff_eq] at hPair
+                    rcases hPair with ⟨⟨⟨rfl, rfl⟩, hMP⟩, hTail⟩
+                    have ⟨g1, st1, st2, hs1, hx1, hx2, hRef2, hMem2, hr15, hrbp, hrip1, hrip2⟩ :=
+                      matchSextAlu32Pair_sound (ver := ver) (len1 := len1.toUInt64) (len2 := len2.toUInt64) hMP hRef
+                    have hRip1 : st1.rip = (off1 + len1).toUInt64 := by
+                      rw [hrip1, hRip, nat_toUInt64_add]
+                    have hRip2 : st2.rip = (off1 + len1 + len2).toUInt64 := by
+                      rw [hrip2, hRip, nat_toUInt64_add, nat_toUInt64_add]
+                    have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                      ih sRest (by simp at hLen; omega) (off1 + len1 + len2) endOff xRest g1 st2 hTail hRef2 hRip2
+                    refine ⟨g', st', ?_, ?_, hRef', hMem'.trans hMem2, hr15'.trans hr15, hrbp'.trans hrbp, hrip'⟩
+                    · simp [evalPureSbpfList, hs1, hEvalRest]
+                    · simp [execDecodedList, hRip, hx1, hRip1, hx2, hExecRest]
+              | false =>
+                rw [hPair] at hVal
+                simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at hVal
+                rcases hVal with ⟨hNoop, hTail⟩
+                have hs1 := isNoopSbpf_sound (g := g) hNoop
+                have ⟨g', st', hEvalRest, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩ :=
+                  ih sRest (by simp at hLen; omega) curOff endOff xItems g st hTail hRef hRip
+                refine ⟨g', st', ?_, hExecRest, hRef', hMem', hr15', hrbp', hrip'⟩
+                simp [evalPureSbpfList, hs1, hEvalRest]
   exact hMain sbpfInsns.length sbpfInsns (Nat.le_refl _)
 
 /-- Exact decoded x86-64 instruction list for the CU-check header (fast non-OOC path):
@@ -1744,6 +2208,9 @@ structure ValidationReport where
   callRegVerifiedBlocks : Nat := 0
   exitVerifiedBlocks : Nat := 0
   anyTierVerifiedBlocks : Nat := 0
+  /-- Honest count of blocks that passed structural/safety/CFG/CU checks only (not semantically
+      certified by any tier checker). Rejected fail-closed by `validateArtifactStrict`! -/
+  structurallyOnlyBlocks : Nat := 0
   deriving Repr
 
 private def hexDigit? (c : Char) : Option UInt8 :=
@@ -2962,6 +3429,7 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
   let mut callRegVerified : Nat := 0
   let mut exitVerified : Nat := 0
   let mut anyTierVerified : Nat := 0
+  let mut structurallyOnly : Nat := 0
   let eh := parseExtHelpers art.helpers
 
   for i in [:sortedBlocks.size] do
@@ -3224,6 +3692,8 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                 blkSemanticallyVerified := true
     if blkSemanticallyVerified then
       anyTierVerified := anyTierVerified + 1
+    else
+      structurallyOnly := structurallyOnly + 1
 
   -- Tier 3: Validate EVERY Hoisted Memory Loop Preheader & `ByteCopyPlan`!
   let mut tier3LoopsTotal : Nat := 0
@@ -3294,7 +3764,20 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
     syscallVerifiedBlocks := syscallVerified,
     callRegVerifiedBlocks := callRegVerified,
     exitVerifiedBlocks := exitVerified,
-    anyTierVerifiedBlocks := anyTierVerified
+    anyTierVerifiedBlocks := anyTierVerified,
+    structurallyOnlyBlocks := structurallyOnly
   }
+
+/-- **Fail-Closed Strict Semantic Artifact Validator (`validateArtifactStrict`):**
+    Runs `validateArtifact art` and strictly REJECTS any artifact with even a single
+    structurally-only (unverified) block OR any pure-ALU block that failed the kernel-verified
+    `validatePureAluBlock` checker! -/
+def validateArtifactStrict (art : CompiledArtifact) : Except String ValidationReport := do
+  let rep ← validateArtifact art
+  if rep.semanticVerifiedBlocks < rep.pureAluBlocks then
+    throw s!"ERR_STRICT_SEMANTIC: {rep.pureAluBlocks - rep.semanticVerifiedBlocks} pure-ALU blocks failed kernel-verified validatePureAluBlock"
+  if rep.structurallyOnlyBlocks > 0 then
+    throw s!"ERR_STRICT_SEMANTIC: {rep.structurallyOnlyBlocks}/{rep.blocksTotal} blocks passed structural checks only (not semantically certified)"
+  return rep
 
 end LeanSvmJit.TranslationValidator

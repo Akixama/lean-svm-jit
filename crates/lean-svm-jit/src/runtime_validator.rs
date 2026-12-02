@@ -1,11 +1,20 @@
-//! Fail-closed in-process x86-64 translation validator wired directly into the production
-//! Eager (`compile_borrowed_with_resolved_syscalls`) and Lazy (`LazySbpfArena::compile_region_batch`)
-//! JIT compilation paths.
+//! Fail-closed in-process x86-64 structural, safety, CFG, CU, and div-guard runtime verifier
+//! wired into the production Eager (`compile_borrowed_with_resolved_syscalls`) and Lazy
+//! (`LazySbpfArena::compile_region_batch`) JIT compilation paths.
 //!
-//! Mirrors the formally verified checks in `LeanSvmJit/TranslationValidator.lean::validateArtifact`
-//! (proved sound in `LeanSvmJit/WholeProgramSoundness.lean::validateArtifact_sound`), with zero
-//! external dependencies (`--no-default-features` compatible) and zero execution overhead when
-//! disabled (`validate_on_compile == false` and `LEAN_SVM_JIT_VALIDATE` unset).
+//! ## Scope (Honest TCB Boundary)
+//! This in-process Rust verifier is a fast, zero-dependency (`--no-default-features`) structural
+//! and safety checker. It verifies per compiled block:
+//! - Complete `#UD`-free x86-64 decoding (`decode_range`),
+//! - Exact CU-header deduction (`k == ic`) and exact `PureLeafSuperblock`/wrapper header shape,
+//! - Zero unresolved `rel32 == 0` fixups and all branch/call targets in-bounds,
+//! - Strict `rbp` frame-pointer preservation across every emitted instruction,
+//! - Exact hardware `div`/`idiv` zero-divisor (and signed `INT_MIN / -1` overflow) guards,
+//! - Unconditional termination of hot `exit` (`0x95` / v3 `0x9d`) blocks (no fall-off-the-end).
+//!
+//! It does **not** perform full instruction-by-instruction ALU/memory semantic equivalence checking
+//! in-process; for full semantic translation validation, enable the external Lean 4 binary
+//! (`LEAN_SVM_JIT_VALIDATE_LEAN=1`, running `lake exe lean-jit-validate`).
 //!
 //! ## Activation
 //! - Set `SbpfCompileConfig { validate_on_compile: true, .. }` (or `cfg.with_validation(true)`), OR
@@ -190,25 +199,120 @@ fn decode_cu_header(dec: &[(usize, Insn, usize)]) -> Option<(i32, usize)> {
     }
 }
 
-/// Fallback CU deduction check for specialized PureLeafSuperblocks & memory wrappers
-/// (`memcpy`/`memcmp`/`memmove`/`memset`) whose CU `sub qword [r15], k` appears after a
-/// depth check in the first instructions of the block.
-fn find_any_cu_sub(dec: &[(usize, Insn, usize)]) -> Option<i32> {
-    for &(_, insn, _) in dec.iter().take(16) {
-        if let Insn::SubMemImm64(Reg::R15, 0, k) = insn {
+/// Decode an exact specialized callee wrapper CU header (requiring exact `k == ic`!):
+/// - 6-insn `PureLeafSuperblock` / `PureLeafThunk`:
+///   `Load64(Rdx, R15, 3376); LeaDisp64(Rcx, R15, _); CmpRR64(Rdx, Rcx); JccRel32(Ae, _);
+///    SubMemImm64(R15, 0, k); JccRel32(S, _)`
+/// - 5-insn `Memcpy` / `Memcmp` / `PureLeafFast`:
+///   `LeaDisp64(Rcx, R15, _); CmpMemRR64(R15, 3376, Rcx); JccRel32(Ae, _);
+///    SubMemImm64(R15, 0, k); JccRel32(S, _)`
+/// Returns `Some(k)` ONLY when one of these two exact depth+CU wrapper headers matches.
+fn decode_pure_leaf_wrapper_cu(dec: &[(usize, Insn, usize)]) -> Option<i32> {
+    if dec.len() >= 6 {
+        if let (
+            Insn::Load64(Reg::Rdx, Reg::R15, 3376),
+            Insn::LeaDisp64(Reg::Rcx, Reg::R15, _),
+            Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+            Insn::JccRel32(x64::Cond::Ae, _),
+            Insn::SubMemImm64(Reg::R15, 0, k),
+            Insn::JccRel32(x64::Cond::S, _),
+        ) = (dec[0].1, dec[1].1, dec[2].1, dec[3].1, dec[4].1, dec[5].1)
+        {
+            return Some(k);
+        }
+    }
+    if dec.len() >= 5 {
+        if let (
+            Insn::LeaDisp64(Reg::Rcx, Reg::R15, _),
+            Insn::CmpMemRR64(Reg::R15, 3376, Reg::Rcx),
+            Insn::JccRel32(x64::Cond::Ae, _),
+            Insn::SubMemImm64(Reg::R15, 0, k),
+            Insn::JccRel32(x64::Cond::S, _),
+        ) = (dec[0].1, dec[1].1, dec[2].1, dec[3].1, dec[4].1)
+        {
             return Some(k);
         }
     }
     None
 }
 
-/// Checks if `dec` is a `PureLeafSuperblock` entry (depth check on `[r15 + CTX_FRAMES_PTR_OFF]`
-/// followed by fused `sub qword [r15], sb_k; js cold`).
-fn is_pure_leaf_or_wrapper_header(dec: &[(usize, Insn, usize)]) -> bool {
-    matches!(
-        dec.first().map(|x| x.1),
-        Some(Insn::Load64(Reg::Rdx, Reg::R15, 3376))
-    )
+/// Returns `true` iff `insn` writes register `target` (conservative: used to ensure the
+/// divisor register is not modified between a zero/overflow guard and `div`/`idiv`).
+fn writes_reg(insn: Insn, target: Reg) -> bool {
+    match insn {
+        Insn::MovRR64(d, _)
+        | Insn::MovRR32(d, _)
+        | Insn::MovImm64(d, _)
+        | Insn::MovImm32(d, _)
+        | Insn::Movsx64_32(d, _)
+        | Insn::AddRR64(d, _)
+        | Insn::AddRR32(d, _)
+        | Insn::AddImm64(d, _)
+        | Insn::AddImm32(d, _)
+        | Insn::SubRR64(d, _)
+        | Insn::SubRR32(d, _)
+        | Insn::SubImm64(d, _)
+        | Insn::SubImm32(d, _)
+        | Insn::AndRR64(d, _)
+        | Insn::AndRR32(d, _)
+        | Insn::AndImm64(d, _)
+        | Insn::AndImm32(d, _)
+        | Insn::OrRR64(d, _)
+        | Insn::OrRR32(d, _)
+        | Insn::OrImm64(d, _)
+        | Insn::OrImm32(d, _)
+        | Insn::XorRR64(d, _)
+        | Insn::XorRR32(d, _)
+        | Insn::XorImm64(d, _)
+        | Insn::XorImm32(d, _)
+        | Insn::Neg64(d)
+        | Insn::Neg32(d)
+        | Insn::ImulRR64(d, _)
+        | Insn::ImulRR32(d, _)
+        | Insn::ImulImm64(d, _, _)
+        | Insn::ImulImm32(d, _, _)
+        | Insn::ShlImm64(d, _)
+        | Insn::ShrImm64(d, _)
+        | Insn::SarImm64(d, _)
+        | Insn::ShlCl64(d)
+        | Insn::ShrCl64(d)
+        | Insn::SarCl64(d)
+        | Insn::ShlImm32(d, _)
+        | Insn::ShrImm32(d, _)
+        | Insn::SarImm32(d, _)
+        | Insn::ShlCl32(d)
+        | Insn::ShrCl32(d)
+        | Insn::SarCl32(d)
+        | Insn::Rol64Imm(d, _)
+        | Insn::Ror64Imm(d, _)
+        | Insn::Rol32Imm(d, _)
+        | Insn::Ror32Imm(d, _)
+        | Insn::Rol16Imm(d, _)
+        | Insn::Bswap32(d)
+        | Insn::Bswap64(d)
+        | Insn::Load64(d, _, _)
+        | Insn::Load32(d, _, _)
+        | Insn::Load32s(d, _, _)
+        | Insn::Load16z(d, _, _)
+        | Insn::Load8z(d, _, _)
+        | Insn::LoadSib64(d, _, _, _)
+        | Insn::LoadSib32(d, _, _, _)
+        | Insn::LoadSib16z(d, _, _, _)
+        | Insn::LoadSib8z(d, _, _, _)
+        | Insn::LeaDisp64(d, _, _)
+        | Insn::LeaSib64(d, _, _, _, _)
+        | Insn::AddRegMem64(d, _, _)
+        | Insn::AddRegMemSib64(d, _, _, _)
+        | Insn::SubRegMem64(d, _, _)
+        | Insn::SubRegMemSib64(d, _, _, _)
+        | Insn::LeaRip(d, _)
+        | Insn::PopReg(d) => d == target,
+        Insn::Cqo | Insn::Cdq => target == Reg::Rdx,
+        Insn::Div64(_) | Insn::Div32(_) | Insn::Idiv64(_) | Insn::Idiv32(_) => {
+            target == Reg::Rax || target == Reg::Rdx
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -301,54 +405,129 @@ fn scan_sbpf_block_meta(
 }
 
 /// Verify `#DE`-safety for every hardware `div`/`idiv` instruction inside a decoded block:
-/// every `Div64/Div32/Idiv64/Idiv32(r)` must either be preceded by a zero-divisor check +
-/// conditional branch (`test`/`cmp` + `jcc`), OR have `r` loaded immediately before with a
-/// provably non-zero immediate (`MovImm64`/`MovImm32` with `imm != 0`).
-fn verify_div_safety(dec: &[(usize, Insn, usize)], div_idx: usize, divisor: Reg, is_signed: bool) -> bool {
-    // Check 1: immediate non-zero constant load into `divisor` (used by loop trip-count calc).
+/// - **Constant-divisor fast path**: `divisor` is loaded immediately prior (with no intervening
+///   writes to `divisor`) via `MovImm64`/`MovImm32` with `v != 0` (and for signed `idiv`,
+///   `v != -1` so `INT_MIN / -1` is impossible).
+/// - **Runtime guard path**:
+///   1. Zero-divisor guard on the exact `divisor` register (`test d, d` or `cmp d, 0`) immediately
+///      followed by either `jne +5; call trap` (matching `emit_udiv*`/`emit_sdiv*`) OR `je trap`,
+///      with zero writes to `divisor` between the guard and `div`/`idiv`.
+///   2. For signed `idiv64`/`idiv32`, ALSO requires the exact `INT_MIN / -1` overflow guard:
+///      `cmp d, -1; jne +skip; (movabs rdx, INT64_MIN; cmp _, rdx | cmp _, INT32_MIN); jne +5; call trap`!
+fn verify_div_safety(
+    dec: &[(usize, Insn, usize)],
+    div_idx: usize,
+    divisor: Reg,
+    is_signed: bool,
+    is_64: bool,
+    block_start: usize,
+    block_end: usize,
+) -> bool {
+    // Check 1: immediate non-zero (and non-`-1` for signed) constant load into `divisor`
+    // with NO intervening write to `divisor`.
     if div_idx > 0 {
-        for &(_, prev, _) in dec[..div_idx].iter().rev().take(6) {
+        for &(_, prev, _) in dec[..div_idx].iter().rev().take(8) {
             match prev {
                 Insn::MovImm64(r, v) if r == divisor => {
-                    if v != 0 && (!is_signed || v != u64::MAX) {
-                        return true;
-                    }
-                    break;
+                    return v != 0 && (!is_signed || v != u64::MAX);
                 }
                 Insn::MovImm32(r, v) if r == divisor => {
-                    if v != 0 && (!is_signed || v != u32::MAX) {
-                        return true;
-                    }
-                    break;
+                    return v != 0 && (!is_signed || v != u32::MAX);
                 }
+                other if writes_reg(other, divisor) => break,
                 _ => {}
             }
         }
     }
-    // Check 2: runtime zero-divisor guard (`test`/`cmp` + `jcc`) before `div`/`idiv`.
-    let mut saw_jcc = false;
-    let mut saw_cmp_or_test = false;
-    for &(_, prev, _) in dec[..div_idx].iter().rev().take(24) {
-        if !saw_jcc {
-            if matches!(prev, Insn::JccRel32(_, _)) {
-                saw_jcc = true;
-            }
-        } else if matches!(
-            prev,
-            Insn::TestRR64(_, _)
-                | Insn::TestRR32(_, _)
-                | Insn::CmpImm64(_, _)
-                | Insn::CmpImm32(_, _)
-                | Insn::CmpRR64(_, _)
-                | Insn::CmpRR32(_, _)
-                | Insn::TestImm64(_, _)
-                | Insn::TestImm32(_, _)
-        ) {
-            saw_cmp_or_test = true;
+
+    // Check 2: runtime zero-divisor guard (and signed `INT_MIN / -1` overflow guard) on `divisor`,
+    // scanning backward only while `divisor` is untouched.
+    let lo = div_idx.saturating_sub(24);
+    let mut zero_guarded = false;
+    let mut overflow_guarded = !is_signed;
+
+    for idx in (lo..div_idx).rev() {
+        let (_, insn, _) = dec[idx];
+        // Stop if `divisor` was modified after this instruction (earlier checks don't apply to new value).
+        if idx + 1 < div_idx && writes_reg(dec[idx + 1].1, divisor) {
             break;
         }
+        // Check exact zero-divisor guard starting at `idx`:
+        let is_zero_test = if is_64 {
+            matches!(
+                insn,
+                Insn::TestRR64(a, b) if a == divisor && b == divisor
+            ) || matches!(insn, Insn::CmpImm64(a, 0) if a == divisor)
+        } else {
+            matches!(
+                insn,
+                Insn::TestRR32(a, b) if a == divisor && b == divisor
+            ) || matches!(insn, Insn::CmpImm32(a, 0) if a == divisor)
+        };
+        if is_zero_test && idx + 1 < div_idx {
+            match dec[idx + 1].1 {
+                // Pattern A (`emit_udiv*`/`emit_sdiv*`): `test r, r; jne +5; call trap`
+                Insn::JccRel32(x64::Cond::Ne, 5)
+                    if idx + 2 < div_idx && matches!(dec[idx + 2].1, Insn::CallRel32(_)) =>
+                {
+                    zero_guarded = true;
+                }
+                // Pattern B (cold trap stub): `test r, r; je cold_trap_stub`
+                // Target MUST jump outside `[block_start, block_end)` so a mutated `je +5`
+                // skipping an inline `call trap` is strictly rejected!
+                Insn::JccRel32(x64::Cond::E, rel) if rel != 0 => {
+                    let jcc_next = (dec[idx + 1].0 + dec[idx + 1].2) as isize;
+                    let tgt = jcc_next + rel as isize;
+                    if tgt >= 0 && ((tgt as usize) < block_start || (tgt as usize) >= block_end) {
+                        zero_guarded = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Check exact signed `INT_MIN / -1` overflow guard starting at `idx`:
+        if is_signed && !overflow_guarded {
+            let is_neg1_cmp = if is_64 {
+                matches!(insn, Insn::CmpImm64(a, -1) if a == divisor)
+            } else {
+                matches!(insn, Insn::CmpImm32(a, -1) if a == divisor)
+            };
+            if is_neg1_cmp && idx + 4 < div_idx {
+                if is_64 && idx + 5 < div_idx {
+                    if matches!(
+                        (dec[idx + 1].1, dec[idx + 2].1, dec[idx + 3].1, dec[idx + 4].1, dec[idx + 5].1),
+                        (
+                            Insn::JccRel32(x64::Cond::Ne, 20),
+                            Insn::MovImm64(Reg::Rdx, 0x8000_0000_0000_0000),
+                            Insn::CmpRR64(_, Reg::Rdx),
+                            Insn::JccRel32(x64::Cond::Ne, 5),
+                            Insn::CallRel32(_),
+                        )
+                    ) {
+                        overflow_guarded = true;
+                    }
+                } else if !is_64 {
+                    if matches!(
+                        (dec[idx + 1].1, dec[idx + 2].1, dec[idx + 3].1, dec[idx + 4].1),
+                        (
+                            Insn::JccRel32(x64::Cond::Ne, 14),
+                            Insn::CmpImm32(_, i32::MIN),
+                            Insn::JccRel32(x64::Cond::Ne, 5),
+                            Insn::CallRel32(_),
+                        )
+                    ) {
+                        overflow_guarded = true;
+                    }
+                }
+            }
+        }
+
+        if zero_guarded && overflow_guarded {
+            return true;
+        }
     }
-    saw_jcc && saw_cmp_or_test
+    zero_guarded && overflow_guarded
 }
 
 fn validate_blocks_core(
@@ -450,7 +629,7 @@ fn validate_blocks_core(
         }
         insns_decoded += dec.len();
 
-        // Check 3: Exact CU header verification (Mode 0/1/2, PureLeafSuperblock, MemWrapper).
+        // Check 3: Exact CU header verification (Mode 0/1/2, exact PureLeafSuperblock/Thunk header).
         if let Some((cu_cost, _hdr_len)) = decode_cu_header(&dec) {
             if cu_cost as i64 != ic as i64 {
                 return Err(RuntimeValidationError {
@@ -461,18 +640,12 @@ fn validate_blocks_core(
                 });
             }
             cu_headers_verified += 1;
-        } else if let Some(k) = find_any_cu_sub(&dec) {
-            if k <= 0 {
-                return Err(RuntimeValidationError {
-                    code: "ERR_HEADER_CU",
-                    message: format!("block[{i}] bo={bo} sp={sp} non-positive CU sub {k}"),
-                });
-            }
-            if !is_pure_leaf_or_wrapper_header(&dec) && k as i64 != ic as i64 {
+        } else if let Some(k) = decode_pure_leaf_wrapper_cu(&dec) {
+            if k <= 0 || k as i64 != ic as i64 {
                 return Err(RuntimeValidationError {
                     code: "ERR_HEADER_CU",
                     message: format!(
-                        "block[{i}] bo={bo} sp={sp} CU sub {k} != block_entries ic={ic}"
+                        "block[{i}] bo={bo} sp={sp} PureLeaf/wrapper CU sub {k} != block_entries ic={ic}"
                     ),
                 });
             }
@@ -580,23 +753,45 @@ fn validate_blocks_core(
                     }
                     call_targets_verified += 1;
                 }
-                Insn::Div64(r) | Insn::Div32(r) => {
-                    if !verify_div_safety(&dec, idx, r, false) {
+                Insn::Div64(r) => {
+                    if !verify_div_safety(&dec, idx, r, false, true, bo, blk_end) {
                         return Err(RuntimeValidationError {
                             code: "ERR_DIVMOD",
                             message: format!(
-                                "block[{i}] bo={bo} sp={sp} unguarded unsigned div at off={ioff}"
+                                "block[{i}] bo={bo} sp={sp} unguarded unsigned div64 at off={ioff}"
                             ),
                         });
                     }
                     divmod_guards_verified += 1;
                 }
-                Insn::Idiv64(r) | Insn::Idiv32(r) => {
-                    if !verify_div_safety(&dec, idx, r, true) {
+                Insn::Div32(r) => {
+                    if !verify_div_safety(&dec, idx, r, false, false, bo, blk_end) {
                         return Err(RuntimeValidationError {
                             code: "ERR_DIVMOD",
                             message: format!(
-                                "block[{i}] bo={bo} sp={sp} unguarded signed idiv at off={ioff}"
+                                "block[{i}] bo={bo} sp={sp} unguarded unsigned div32 at off={ioff}"
+                            ),
+                        });
+                    }
+                    divmod_guards_verified += 1;
+                }
+                Insn::Idiv64(r) => {
+                    if !verify_div_safety(&dec, idx, r, true, true, bo, blk_end) {
+                        return Err(RuntimeValidationError {
+                            code: "ERR_DIVMOD",
+                            message: format!(
+                                "block[{i}] bo={bo} sp={sp} unguarded signed idiv64 at off={ioff}"
+                            ),
+                        });
+                    }
+                    divmod_guards_verified += 1;
+                }
+                Insn::Idiv32(r) => {
+                    if !verify_div_safety(&dec, idx, r, true, false, bo, blk_end) {
+                        return Err(RuntimeValidationError {
+                            code: "ERR_DIVMOD",
+                            message: format!(
+                                "block[{i}] bo={bo} sp={sp} unguarded signed idiv32 at off={ioff}"
                             ),
                         });
                     }
@@ -606,18 +801,17 @@ fn validate_blocks_core(
             }
         }
 
-        // Check 8b: Exit blocks in hot code must contain an unconditional terminator
-        // (`jmp`/`jmp reg`/`ret`) rather than falling through past the sBPF exit.
+        // Check 8b: Exit blocks in hot code MUST terminate unconditionally at the block end
+        // (`dec.last()` is `jmp`/`jmp reg`/`ret`) so control flow can NEVER fall off the end!
         let is_exit_opc = last_opc == 0x95
             || (matches!(version, Version::V3 | Version::V4) && last_opc == 0x9d);
         if is_exit_opc && bo < hot_len {
-            let has_uncond_term = dec.iter().any(|&(_, insn, _)| is_uncond_x64_term(insn));
-            if !has_uncond_term {
-                let last_x64 = dec.last().unwrap().1;
+            let last_x64 = dec.last().unwrap().1;
+            if !is_uncond_x64_term(last_x64) {
                 return Err(RuntimeValidationError {
                     code: "ERR_EXIT_EPILOGUE",
                     message: format!(
-                        "block[{i}] bo={bo} sp={sp} sBPF exit block has no unconditional terminator (ends in {last_x64:?})"
+                        "block[{i}] bo={bo} sp={sp} sBPF exit block can fall off the end (last insn={last_x64:?})"
                     ),
                 });
             }

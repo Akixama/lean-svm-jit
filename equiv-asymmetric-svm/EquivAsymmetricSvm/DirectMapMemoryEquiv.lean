@@ -76,9 +76,62 @@ theorem memWidth_roundtrip (w : MemWidth) :
     svmSzToMemWidth (memWidthToSvmSz w) = w := by
   cases w <;> rfl
 
+private theorem nat_lor_mul_pow2_eq_add (a m : Nat) (ha : a < 256) :
+    (a ||| (m * 256)) = a + m * 256 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_or]
+  by_cases hi : i < 8
+  · have h256 : (256 : Nat) = 2 ^ i * 2 ^ (8 - i) := by
+      rw [← Nat.pow_add, Nat.add_sub_of_le (by omega)]
+    have hDiv : (m * 256) / 2 ^ i = m * 2 ^ (8 - i) := by
+      rw [h256, ← Nat.mul_assoc, Nat.mul_comm m (2 ^ i), Nat.mul_assoc,
+          Nat.mul_div_right _ (Nat.two_pow_pos i)]
+    have hEven : 2 ∣ 2 ^ (8 - i) := by
+      have hSub : 8 - i = (7 - i) + 1 := by omega
+      rw [hSub, Nat.pow_succ]; exact ⟨2 ^ (7 - i), by omega⟩
+    rcases hEven with ⟨q, hq⟩
+    have hZero : (m * 256).testBit i = false := by
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hDiv, hq, Nat.one_and_eq_mod_two]
+      rw [Nat.mul_left_comm m 2 q, Nat.mul_mod_right]; rfl
+    have hAddDiv : (a + m * 256) / 2 ^ i = a / 2 ^ i + m * 2 ^ (8 - i) := by
+      rw [h256, ← Nat.mul_assoc, Nat.mul_comm m (2 ^ i), Nat.mul_assoc,
+          Nat.add_mul_div_left _ _ (Nat.two_pow_pos i)]
+    have hAddMod : (a + m * 256).testBit i = a.testBit i := by
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hAddDiv, hq, Nat.one_and_eq_mod_two]
+      rw [Nat.mul_left_comm m 2 q, Nat.add_mul_mod_self_left]
+    rw [hZero, Bool.or_false, hAddMod]
+  · have hA0 : a.testBit i = false := by
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+      have hPow : 256 ≤ 2 ^ i := show 2 ^ 8 ≤ 2 ^ i from Nat.pow_le_pow_right (by omega) (by omega)
+      rw [Nat.div_eq_of_lt (by omega)]; rfl
+    have hPowEq : 2 ^ i = 256 * 2 ^ (i - 8) := by
+      rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_add, Nat.add_sub_of_le (by omega)]
+    have hAddDiv : (a + m * 256) / 2 ^ i = m / 2 ^ (i - 8) := by
+      rw [hPowEq, ← Nat.div_div_eq_div_mul, Nat.mul_comm m 256,
+          Nat.add_mul_div_left _ _ (by omega : 0 < 256), Nat.div_eq_of_lt ha, Nat.zero_add]
+    have hMulDiv : (m * 256) / 2 ^ i = m / 2 ^ (i - 8) := by
+      rw [hPowEq, ← Nat.div_div_eq_div_mul, Nat.mul_div_left _ (by omega : 0 < 256)]
+    rw [hA0, Bool.false_or]
+    simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hAddDiv, hMulDiv]
+
 private theorem u64_or_shl8_eq_add_mul (b : UInt8) (hi : UInt64) :
     (b.toUInt64 ||| (hi <<< 8)) = b.toUInt64 + hi * 256 := by
-  bv_decide
+  have hb : b.toNat < 256 := b.toNat_lt
+  have hMod : (hi.toNat * 256) % 2 ^ 64 = (hi.toNat % 2 ^ 56) * 256 := by
+    have h2 : (2 ^ 64 : Nat) = 2 ^ 56 * 256 := by decide
+    rw [h2, Nat.mul_mod_mul_right]
+  have hShl : (hi <<< 8).toNat = (hi.toNat % 2 ^ 56) * 256 := by
+    rw [UInt64.toNat_shiftLeft, show (8 : UInt64).toNat % 64 = 8 from rfl,
+        Nat.shiftLeft_eq, show (2 ^ 8 : Nat) = 256 from rfl, hMod]
+  have hMul : (hi * 256).toNat = (hi.toNat % 2 ^ 56) * 256 := by
+    rw [UInt64.toNat_mul, show (256 : UInt64).toNat = 256 from rfl, hMod]
+  have hSumLt : b.toNat + (hi.toNat % 2 ^ 56) * 256 < 2 ^ 64 := by
+    have hm : hi.toNat % 2 ^ 56 < 2 ^ 56 := Nat.mod_lt _ (by decide)
+    omega
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_or, UInt64.toNat_add, UInt8.toNat_toUInt64, hShl, hMul,
+      nat_lor_mul_pow2_eq_add b.toNat (hi.toNat % 2 ^ 56) hb, Nat.mod_eq_of_lt hSumLt]
 
 private theorem u64_or_shl8_toNat (b : UInt8) (hi : UInt64) (hHi : hi.toNat < 2 ^ 56) :
     (b.toUInt64 ||| (hi <<< 8)).toNat = b.toNat + 256 * hi.toNat := by
@@ -743,7 +796,12 @@ theorem hoisted_loop_fast_path_refines_svm_memory
             rw [UInt64.toNat_sub_of_le]; exact hLoNat
           have hSub3 : (va - r.vaddr).toNat = va.toNat - r.vaddr.toNat := by
             rw [UInt64.toNat_sub_of_le]; change r.vaddr.toNat ≤ va.toNat; omega
-          have hBiasComm : va + (r.hostPtr - r.vaddr) = r.hostPtr + (va - r.vaddr) := by bv_decide
+          have hBiasComm : va + (r.hostPtr - r.vaddr) = r.hostPtr + (va - r.vaddr) := by
+            apply UInt64.eq_of_toBitVec_eq
+            change va.toBitVec + (r.hostPtr.toBitVec - r.vaddr.toBitVec) =
+              r.hostPtr.toBitVec + (va.toBitVec - r.vaddr.toBitVec)
+            rw [BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, ← BitVec.add_assoc, ← BitVec.add_assoc,
+                BitVec.add_comm va.toBitVec r.hostPtr.toBitVec]
           have hVmVa : r.vmToHost va w.bytes = some (va + (r.hostPtr - r.vaddr)) :=
             (hVmIff va w.bytes _).mpr ⟨by omega, by omega, by omega, hBiasComm⟩
           have hPrVa : r.toTlbEntry.probe access.isStore va w.bytes = some (va + (r.hostPtr - r.vaddr)) :=

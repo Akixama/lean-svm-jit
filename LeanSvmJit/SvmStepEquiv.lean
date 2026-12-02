@@ -4,8 +4,11 @@
 
   Formal instruction-by-instruction semantic correspondence between `lean-svm-jit`'s
   executable sBPF operational semantics (`LeanSvmJit.Sbpf.stepInsn` in `SbpfSem.lean`) and
-  `lean-svm`'s reference small-step sBPF interpreter (`Svm.step` in `Svm/Spec/Sbpf/Vm.lean`
-  & `Svm/Spec/Sbpf/Alu.lean`, plus `LeanSVM.Compiler.Proofs` sBPF v3 ALU32/64 semantics).
+  a self-contained reference model (`SvmRef.step`) mirroring `asymmetric-research/lean-svm`'s
+  small-step sBPF interpreter (`Svm/Spec/Sbpf/{Alu,Vm}.lean`) so the core `LeanSvmJit`
+  package maintains zero external dependencies. For direct machine-checked proofs importing
+  the actual upstream `asymmetric-research/lean-svm` package (`Svm.aluEval`, `Svm.pqrEval`,
+  `Svm.Memory`, `Svm.exec`, `Svm.run`), see `equiv-asymmetric-svm/`.
 
   Proves (with 0 `sorry`, 0 warnings, strictly `[propext, Classical.choice, Quot.sound]`):
   1. `evalAlu64_equiv_svm` — bit-exact agreement across all 64-bit ALU & PQR ops (`add`,

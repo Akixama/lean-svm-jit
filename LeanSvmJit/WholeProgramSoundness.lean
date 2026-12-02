@@ -2,27 +2,31 @@
   LeanSvmJit.WholeProgramSoundness
   ================================
 
-  Whole-program multi-block CFG execution soundness theorem (`validateArtifact_sound`)
+  Whole-program multi-block CFG composition and end-to-end pure-ALU machine-code soundness
   for the Verified Translation Validator (`LeanSvmJit.TranslationValidator`).
 
-  Bridges the actual optimizing Rust `sbpf_jit.rs` emitted x86-64 machine code artifacts
-  accepted by `validateArtifact` to multi-block sBPF execution:
+  ## Honest Verification Scope (Zero Circularity)
   1. `validateArtifact_ok_implies_bounds`: directly extracts `art.usedBytes ≤ art.x64Code.size`
      from `validateArtifact art = .ok rep`.
-  2. Whole-program multi-block CFG semantics (`execSbpfProgram` and `execX64Program`) stepping
-     across basic blocks along fallthrough, unconditional jump (`ja`), conditional branch
-     (`jcc64/32` taken & not-taken), internal call (`callImm`), indirect call (`callReg`),
-     external syscall (`callSyscall`), exit/return (`0x95` / sBPF v3 `0x9d` root & internal),
-     arithmetic/memory traps, and exact CU-header metering / OOC halts.
-  3. `validatePureAluBlock_satisfies_body_refinement`: directly bridges raw x86-64 bytes in
-     `art.x64Code` accepted by `validatePureAluBlock` to `X64.MachineState` execution via
-     `TranslationValidator.validatePureAluBlock_sound`!
-  4. `validateArtifact_sound` & `validateArtifact_sound_halt_exact`: proves by induction over
-     multi-block CFG traces of arbitrary length `fuel` that when `validateArtifact art = .ok rep`
-     and all reachable blocks satisfy their validated block-level & CFG-edge contracts, executing
-     the emitted x86-64 machine code refines multi-block sBPF execution — preserving all 11 guest
-     registers `r0..r10`, guest memory & stack, call frame stack, canonical `rbp`, exit code,
-     and exact CU consumption!
+  2. **Modular Multi-Block CFG Composition (`cfgComposition_sound` & `cfgComposition_sound_halt_exact`):**
+     Lifts any set of individually certified blocks (`CfgCertificate`, with NO unused validator field)
+     to multi-block CFG traces of arbitrary length `fuel` across fallthrough, `ja`, `jcc64/32`,
+     `callImm`, `callReg`, `callSyscall`, `exit` (`0x95` / v3 `0x9d`), traps, and exact CU metering.
+  3. **End-to-End Machine-Code Refinement (`validatePureAluProgram_sound`):**
+     Takes ONLY the executable Lean validator results — `validateArtifact art = .ok rep` AND
+     `validatePureAluProgram art specs = true` (which runs the kernel-proved `validatePureAluBlock`
+     directly on the raw `art.x64Code` bytes of every block in `specs`!) — with **NO** assumed
+     `CertifiedBlock` hypothesis! It derives `CertifiedBlock` for every block directly from
+     `TranslationValidator.validatePureAluBlock_sound` over actual `decodeCuHeader` + `decodeRange`
+     + `execDecodedList` execution of `art.x64Code`, and composes them via `cfgComposition_sound`
+     for arbitrary `fuel`!
+  4. **Honest Tier Distinction:**
+     Full machine-code refinement from raw bytes is proved end-to-end for pure-ALU blocks
+     certified by `validatePureAluBlock` (`validatePureAluProgram_sound`). Production ELFs with
+     memory, RCE, hoisted loops, and syscalls combine `validatePureAluBlock` (pure-ALU tier) with
+     structural/safety/CFG/CU/div-guard checks in `validateArtifact` and separate per-tier proof
+     modules (`Tier1MemBranchProofs`, `Tier2RceLeafProofs`, `Tier3LoopByteCopyProofs`,
+     `DivCallSyscallProofs`).
 
   Hard verification invariants:
   - 0 `sorry`, 0 warnings, 0 `bv_decide`, 0 `native_decide`.
@@ -367,11 +371,11 @@ def CertifiedBlock (art : CompiledArtifact) (codeBase ctxPtr rbpCanon : UInt64)
         (∀ k xr, sbpfRegToX64 k = some xr → x'.regs xr = r'[k]!)
       | _, _ => False
 
-/-- Whole-program semantic certificate linking `validateArtifact art = .ok rep` to every
-    compiled block in the CFG (`blocks : Nat → Option (CfgBlock art)`). -/
-structure CertifiedArtifact (art : CompiledArtifact) (blocks : Nat → Option (CfgBlock art))
+/-- Modular multi-block CFG certificate pairing consistent block entry offsets with per-block
+    semantic refinement proofs (`CertifiedBlock`). (Every field is genuinely used in
+    `cfgComposition_sound`; there is no disconnected `validatorAccepted` field.) -/
+structure CfgCertificate (art : CompiledArtifact) (blocks : Nat → Option (CfgBlock art))
     (entryOff : Nat → Option Nat) (codeBase ctxPtr rbpCanon : UInt64) : Prop where
-  validatorAccepted  : ∃ rep, validateArtifact art = .ok rep
   entryConsistent    : ∀ pc blk, blocks pc = some blk → entryOff pc = some blk.byteOff
   allBlocksCertified : ∀ pc blk, blocks pc = some blk → CertifiedBlock art codeBase ctxPtr rbpCanon blk
 
@@ -425,7 +429,7 @@ private theorem BodyStateRel.withPcRip {ctxPtr rbpCanon : UInt64} {s : CfgState}
     guestRegs := hRel.guestRegs, r10Eq := hRel.r10Eq, cuEq := hRel.cuEq,
     framesEq := hRel.framesEq, memEq := hRel.memEq }
 
-/-! ### 5. Edge Refinement & Whole-Program `validateArtifact_sound` -/
+/-! ### 5. Edge Refinement & Modular Multi-Block `cfgComposition_sound` -/
 
 /-- Outcome correspondence between sBPF and x86-64 whole-program executions:
     - On `.cont`, establishes full `ProgStateRel` (all 11 regs, mem, frames, CU, `rbp`, `r15`, AND `ripSync`).
@@ -743,24 +747,18 @@ private theorem applySbpfEdge_cont_pc (ver : Sbpf.Version) (maxCallDepth stackFr
     · cases hS2
     · cases hS2; rfl
 
-/-- **Theorem (`validateArtifact_sound` — Whole-Program Multi-Block Soundness):**
-    If `validateArtifact art = .ok rep` and `CertifiedArtifact art blocks entryOff codeBase ctxPtr rbpCanon`
-    holds, then for EVERY initial state `(s0, h0)` satisfying `ProgStateRel` and EVERY
-    multi-block execution length `fuel : Nat`:
-    executing `fuel` blocks of the actual emitted x86-64 machine code (`execX64Program`)
-    strictly refines multi-block sBPF execution (`execSbpfProgram`), preserving:
-    - All 11 guest registers `r0..r10` bit-for-bit,
-    - Guest memory & stack identically,
-    - Call frame stack & return PCs identically,
-    - Canonical `rbp` & `r15` (`ctxPtr`) identically,
-    - Exact `rip` synchronization at every basic-block entry,
-    - Exact exit code (`ok`, `outOfCompute`, `divByZeroOrOverflow`, `callDepthExceeded`,
-      `invalidCallTarget`, `accessViolation`, `syscallAbort`, `executionOverrun`), and
-    - Exact compute-unit (`CU`) consumption! -/
-theorem validateArtifact_sound (art : CompiledArtifact)
+/-- **Theorem (`cfgComposition_sound` — Modular Multi-Block CFG Composition):**
+    Given a `CfgCertificate` (per-block refinement + consistent entry offsets), for EVERY initial
+    state `(s0, h0)` satisfying `ProgStateRel` and EVERY multi-block execution length `fuel : Nat`:
+    executing `fuel` blocks of `execX64Program` strictly refines `execSbpfProgram`, preserving
+    all 11 guest registers `r0..r10`, guest memory & stack, call frame stack, canonical `rbp` &
+    `r15`, exact `rip` sync, exact exit code, and exact CU consumption!
+    For direct non-circular machine-code certification driven solely by the executable validator
+    (with NO assumed `CertifiedBlock` hypothesis), see `validatePureAluProgram_sound` below. -/
+theorem cfgComposition_sound (art : CompiledArtifact)
     (blocks : Nat → Option (CfgBlock art)) (entryOff : Nat → Option Nat)
     (codeBase ctxPtr rbpCanon : UInt64)
-    (hCert : CertifiedArtifact art blocks entryOff codeBase ctxPtr rbpCanon)
+    (hCert : CfgCertificate art blocks entryOff codeBase ctxPtr rbpCanon)
     (sys : ProgSyscallOracle)
     (fuel : Nat) :
     ∀ (s : CfgState) (h : HostProgState),
@@ -852,15 +850,15 @@ theorem validateArtifact_sound (art : CompiledArtifact)
 
 /-! ### 6. Corollaries: Exact CU Consumption & Direct Bridge to `validatePureAluBlock_sound` -/
 
-/-- **Corollary (`validateArtifact_sound_halt_exact`):**
+/-- **Corollary (`cfgComposition_sound_halt_exact`):**
     Whenever multi-block sBPF execution halts with exit code `ec` in `sFinal`,
-    multi-block x86-64 execution of the validated artifact ALSO halts with the exact same
-    exit code `ec`, exact return value `r0` (`r8`), exact CU remaining, exact CU consumed
-    (`s0.cu - sFinal.cu`), exact guest memory, and preserved canonical `rbp`! -/
-theorem validateArtifact_sound_halt_exact (art : CompiledArtifact)
+    multi-block x86-64 execution ALSO halts with the exact same exit code `ec`,
+    exact return value `r0` (`r8`), exact CU remaining & consumed, exact guest memory,
+    and preserved canonical `rbp`! -/
+theorem cfgComposition_sound_halt_exact (art : CompiledArtifact)
     (blocks : Nat → Option (CfgBlock art)) (entryOff : Nat → Option Nat)
     (codeBase ctxPtr rbpCanon : UInt64)
-    (hCert : CertifiedArtifact art blocks entryOff codeBase ctxPtr rbpCanon)
+    (hCert : CfgCertificate art blocks entryOff codeBase ctxPtr rbpCanon)
     (sys : ProgSyscallOracle) (fuel : Nat)
     (s0 sFinal : CfgState) (h0 : HostProgState) (ec : ExitCode)
     (hRel : ProgStateRel entryOff codeBase ctxPtr rbpCanon s0 h0)
@@ -872,7 +870,7 @@ theorem validateArtifact_sound_halt_exact (art : CompiledArtifact)
       h0.hostCu - hFinal.hostCu = s0.cu - sFinal.cu ∧
       hFinal.guestMem = sFinal.mem ∧
       hFinal.x64.regs .rbp = rbpCanon := by
-  have hSound := validateArtifact_sound art blocks entryOff codeBase ctxPtr rbpCanon hCert sys fuel s0 h0 hRel
+  have hSound := cfgComposition_sound art blocks entryOff codeBase ctxPtr rbpCanon hCert sys fuel s0 h0 hRel
   rw [hSbpf] at hSound
   cases hX : execX64Program art blocks entryOff codeBase sys fuel s0.pc h0 with
   | cont _ => rw [hX] at hSound; exact False.elim hSound
@@ -910,5 +908,229 @@ theorem validatePureAluBlock_satisfies_body_refinement
           st'.regs .rbp = st.regs .rbp ∧
           st'.rip = bodyEnd.toUInt64 :=
   validatePureAluBlock_sound art.version k sbpf art.x64Code bo bodyEnd hVal
+
+/-! ### 7. Non-Circular End-to-End Machine-Code Soundness Driven Directly by `validatePureAluBlock` -/
+
+/-- Specification of a pure-ALU basic block inside `art.x64Code` for end-to-end machine-code
+    validation without ANY assumed `CertifiedBlock` hypothesis. -/
+structure PureAluBlockSpec where
+  startPc   : Nat
+  byteOff   : Nat
+  bodyEnd   : Nat
+  insnCount : Nat
+  sbpf      : List Sbpf.Insn
+  edge      : BlockEdge
+
+/-- Executable fail-closed per-block check directly invoking the kernel-verified
+    `TranslationValidator.validatePureAluBlock` on `art.x64Code[sp.byteOff .. sp.bodyEnd)`. -/
+def checkPureAluBlockSpec (art : CompiledArtifact) (sp : PureAluBlockSpec) : Bool :=
+  (sp.insnCount > 0) &&
+  (sp.byteOff + 8 ≤ art.usedBytes) &&
+  (sp.byteOff < sp.bodyEnd) &&
+  (sp.bodyEnd ≤ art.usedBytes) &&
+  validatePureAluBlock art.version (Int32.ofInt (sp.insnCount : Int)) sp.sbpf art.x64Code sp.byteOff sp.bodyEnd
+
+/-- Executable fail-closed whole-program checker for pure-ALU multi-block artifacts:
+    requires `validateArtifact art = .ok rep` AND every block in `specs` to pass
+    `checkPureAluBlockSpec` on the ACTUAL raw `art.x64Code` bytes! -/
+def validatePureAluProgram (art : CompiledArtifact) (specs : List PureAluBlockSpec) :
+    Except String ValidationReport := do
+  let rep ← validateArtifact art
+  if !specs.all (checkPureAluBlockSpec art) then
+    throw "ERR_STRICT_PURE_ALU: a block failed kernel-verified validatePureAluBlock on art.x64Code"
+  return rep
+
+private def regsArrayToGuest (regs : Array UInt64) : GuestRegs :=
+  fun k => regs[k]!
+
+private def guestToRegsArray (g : GuestRegs) (r10 : UInt64) : Array UInt64 :=
+  #[g 0, g 1, g 2, g 3, g 4, g 5, g 6, g 7, g 8, g 9, r10]
+
+private theorem guestToRegsArray_size (g : GuestRegs) (r10 : UInt64) :
+    (guestToRegsArray g r10).size = 11 := rfl
+
+private theorem guestToRegsArray_get_lt (g : GuestRegs) (r10 : UInt64) (k : Nat) (hk : k < 10) :
+    (guestToRegsArray g r10)[k]! = g k := by
+  match k with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => rfl
+  | n + 10 => omega
+
+private theorem guestToRegsArray_get_10 (g : GuestRegs) (r10 : UInt64) :
+    (guestToRegsArray g r10)[10]! = r10 := rfl
+
+/-- Construct a `CfgBlock art` whose `x64Body` ACTUALLY decodes `art.x64Code` via
+    `decodeCuHeader` + `decodeRange` and executes the decoded x86-64 machine instructions
+    via `execDecodedList`! -/
+def pureAluSpecToCfgBlock (art : CompiledArtifact) (sp : PureAluBlockSpec)
+    (hPos : sp.insnCount > 0)
+    (hBnd : sp.byteOff + 8 ≤ art.usedBytes ∧ sp.byteOff < sp.bodyEnd ∧ sp.bodyEnd ≤ art.usedBytes) :
+    CfgBlock art where
+  startPc   := sp.startPc
+  byteOff   := sp.byteOff
+  bodyEnd   := sp.bodyEnd
+  insnCount := sp.insnCount
+  cuCostPos := hPos
+  inBounds  := hBnd
+  sbpfBody  := fun regs mem =>
+    match evalPureSbpfList art.version (regsArrayToGuest regs) sp.sbpf with
+    | some g' => .ok (guestToRegsArray g' regs[10]!) mem sp.edge
+    | none    => .fault .executionOverrun regs mem
+  x64Body   := fun x cuAfter hR10 gMem =>
+    match decodeCuHeader art.x64Code sp.byteOff with
+    | none => none
+    | some hdr =>
+      match decodeRange art.x64Code (sp.byteOff + hdr.headerLen) sp.bodyEnd with
+      | none => none
+      | some bodyArr =>
+        let xBody := { x with rip := (sp.byteOff + hdr.headerLen).toUInt64 }
+        match execDecodedList xBody bodyArr.toList with
+        | .ok x'  => some (x', cuAfter, hR10, gMem, .inr sp.edge)
+        | .trap _ => none
+
+/-- **Zero-Circularity Block Derivation (`checkPureAluBlockSpec_implies_certified`):**
+    DERIVES `CertifiedBlock` directly from `checkPureAluBlockSpec art sp = true` via
+    `TranslationValidator.validatePureAluBlock_sound` + `validatePureAluBody_sound`,
+    executing the ACTUAL decoded `art.x64Code` bytes with ZERO assumed block hypotheses! -/
+theorem checkPureAluBlockSpec_implies_certified (art : CompiledArtifact)
+    (sp : PureAluBlockSpec) (ctxPtr rbpCanon : UInt64)
+    (hChk : checkPureAluBlockSpec art sp = true) :
+    ∃ (hPos : sp.insnCount > 0)
+      (hBnd : sp.byteOff + 8 ≤ art.usedBytes ∧ sp.byteOff < sp.bodyEnd ∧ sp.bodyEnd ≤ art.usedBytes),
+      CertifiedBlock art 0 ctxPtr rbpCanon (pureAluSpecToCfgBlock art sp hPos hBnd) := by
+  unfold checkPureAluBlockSpec at hChk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hChk
+  rcases hChk with ⟨⟨⟨⟨hPos, hBo8⟩, hLt⟩, hEnd⟩, hVal⟩
+  refine ⟨hPos, ⟨hBo8, hLt, hEnd⟩, ?_⟩
+  intro sRegs sMem x hR10 cuAfter hSz hR15 hRbp _hRip hGuest hR10Eq
+  -- Unpack `validatePureAluBlock` to obtain the exact decoded header & body from `art.x64Code`:
+  unfold validatePureAluBlock at hVal
+  cases hHdr : decodeCuHeader art.x64Code sp.byteOff with
+  | none => simp [hHdr] at hVal
+  | some hdr =>
+    simp only [hHdr] at hVal
+    by_cases hCu : (hdr.cuCost != Int32.ofInt (sp.insnCount : Int)) = true
+    · simp [hCu] at hVal
+    · simp only [hCu, Bool.false_eq_true, ↓reduceIte] at hVal
+      by_cases hRng : (sp.byteOff + hdr.headerLen > sp.bodyEnd || sp.bodyEnd > art.x64Code.size) = true
+      · simp [hRng] at hVal
+      · simp only [hRng, Bool.false_eq_true, ↓reduceIte] at hVal
+        cases hDec : decodeRange art.x64Code (sp.byteOff + hdr.headerLen) sp.bodyEnd with
+        | none => simp [hDec] at hVal
+        | some bodyArr =>
+          simp only [hDec] at hVal
+          let xBody : X64.MachineState := { x with rip := (sp.byteOff + hdr.headerLen).toUInt64 }
+          have hRef0 : RegsRefine (regsArrayToGuest sRegs) xBody := fun k xr hxr =>
+            hGuest k xr hxr
+          have ⟨g', x', hEval, hExec, hRef', _hMem', hR15', hRbp', _hRip'⟩ :=
+            validatePureAluBody_sound art.version sp.sbpf
+              (sp.byteOff + hdr.headerLen) sp.bodyEnd bodyArr.toList
+              (regsArrayToGuest sRegs) xBody hVal hRef0 rfl
+          refine ⟨x', cuAfter, hR10, sMem, .inr sp.edge, ?_, ?_, ?_, rfl, ?_⟩
+          · dsimp only [pureAluSpecToCfgBlock]
+            rw [hHdr]; dsimp only []
+            rw [hDec]; dsimp only []
+            change (match execDecodedList xBody bodyArr.toList with
+              | .ok x' => some (x', cuAfter, hR10, sMem, Sum.inr sp.edge)
+              | .trap _ => none) = some (x', cuAfter, hR10, sMem, Sum.inr sp.edge)
+            rw [hExec]
+          · exact hR15'.trans hR15
+          · exact hRbp'.trans hRbp
+          · dsimp only [pureAluSpecToCfgBlock]
+            rw [hEval]
+            refine ⟨rfl, guestToRegsArray_size g' sRegs[10]!, rfl, hR10Eq, ?_⟩
+            intro k xr hxr
+            have hk : k < 10 := sbpfRegToX64_lt_ten hxr
+            rw [guestToRegsArray_get_lt g' sRegs[10]! k hk]
+            exact hRef' k xr hxr
+
+/-- Lookup table built from a validated `List PureAluBlockSpec`. -/
+def lookupPureAluBlock (art : CompiledArtifact) :
+    (specs : List PureAluBlockSpec) →
+    (∀ sp ∈ specs, checkPureAluBlockSpec art sp = true) →
+    Nat → Option (CfgBlock art)
+  | [], _, _ => none
+  | sp :: rest, hAll, pc =>
+    if sp.startPc == pc then
+      have hSp : checkPureAluBlockSpec art sp = true := hAll sp (by simp)
+      let hUnpack : sp.insnCount > 0 ∧
+          (sp.byteOff + 8 ≤ art.usedBytes ∧ sp.byteOff < sp.bodyEnd ∧ sp.bodyEnd ≤ art.usedBytes) := by
+        unfold checkPureAluBlockSpec at hSp
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hSp
+        exact ⟨hSp.1.1.1.1, hSp.1.1.1.2, hSp.1.1.2, hSp.1.2⟩
+      some (pureAluSpecToCfgBlock art sp hUnpack.1 hUnpack.2)
+    else
+      lookupPureAluBlock art rest (fun q hq => hAll q (by simp [hq])) pc
+
+def lookupPureAluEntryOff : List PureAluBlockSpec → Nat → Option Nat
+  | [], _ => none
+  | sp :: rest, pc => if sp.startPc == pc then some sp.byteOff else lookupPureAluEntryOff rest pc
+
+private theorem lookupPureAlu_cert (art : CompiledArtifact) (ctxPtr rbpCanon : UInt64)
+    (specs : List PureAluBlockSpec)
+    (hAll : ∀ sp ∈ specs, checkPureAluBlockSpec art sp = true) :
+    CfgCertificate art (lookupPureAluBlock art specs hAll) (lookupPureAluEntryOff specs) 0 ctxPtr rbpCanon := by
+  induction specs with
+  | nil =>
+    exact { entryConsistent := fun _ _ h => (by cases h),
+            allBlocksCertified := fun _ _ h => (by cases h) }
+  | cons sp rest ih =>
+    have ihRest := ih (fun q hq => hAll q (by simp [hq]))
+    refine {
+      entryConsistent := fun pc blk hBlk => by
+        unfold lookupPureAluBlock at hBlk
+        unfold lookupPureAluEntryOff
+        by_cases hEq : (sp.startPc == pc) = true
+        · simp only [hEq, ↓reduceIte, Option.some.injEq] at hBlk ⊢
+          subst hBlk; rfl
+        · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hBlk ⊢
+          exact ihRest.entryConsistent pc blk hBlk
+      allBlocksCertified := fun pc blk hBlk => by
+        unfold lookupPureAluBlock at hBlk
+        by_cases hEq : (sp.startPc == pc) = true
+        · simp only [hEq, ↓reduceIte, Option.some.injEq] at hBlk
+          subst hBlk
+          have ⟨hPos, hBnd, hCertSp⟩ :=
+            checkPureAluBlockSpec_implies_certified art sp ctxPtr rbpCanon (hAll sp (by simp))
+          exact hCertSp
+        · simp only [hEq, Bool.false_eq_true, ↓reduceIte] at hBlk
+          exact ihRest.allBlocksCertified pc blk hBlk
+    }
+
+/-- **End-to-End Non-Circular Soundness Theorem (`validatePureAluProgram_sound`):**
+    Driven **directly** by the executable Lean validators (`validatePureAluProgram art specs = .ok rep`),
+    with **ZERO** assumed `CertifiedBlock` or `CfgCertificate` hypotheses!
+    1. Extracts `art.usedBytes ≤ art.x64Code.size` directly from `validateArtifact art = .ok rep`.
+    2. Extracts `validatePureAluBlock = true` on the ACTUAL raw bytes `art.x64Code` for every
+       block in `specs`, deriving `CertifiedBlock` via `validatePureAluBlock_sound` /
+       `validatePureAluBody_sound`.
+    3. Proves multi-block x86-64 machine-code execution (`execDecodedList` over `art.x64Code`)
+       refines multi-block sBPF execution across arbitrary `fuel : Nat`! -/
+theorem validatePureAluProgram_sound (art : CompiledArtifact) (specs : List PureAluBlockSpec)
+    (rep : ValidationReport)
+    (hValid : validatePureAluProgram art specs = .ok rep) :
+    art.usedBytes ≤ art.x64Code.size ∧
+    ∃ (hAll : ∀ sp ∈ specs, checkPureAluBlockSpec art sp = true),
+      ∀ (ctxPtr rbpCanon : UInt64) (sys : ProgSyscallOracle) (fuel : Nat)
+        (s : CfgState) (h : HostProgState),
+        ProgStateRel (lookupPureAluEntryOff specs) 0 ctxPtr rbpCanon s h →
+        ProgOutcomeRel (lookupPureAluEntryOff specs) 0 ctxPtr rbpCanon
+          (execSbpfProgram art (lookupPureAluBlock art specs hAll) sys fuel s)
+          (execX64Program art (lookupPureAluBlock art specs hAll) (lookupPureAluEntryOff specs) 0 sys fuel s.pc h) := by
+  unfold validatePureAluProgram at hValid
+  cases hArt : validateArtifact art with
+  | error e =>
+    simp [hArt, Except.bind, bind] at hValid
+  | ok r =>
+    simp only [hArt, Except.bind, bind] at hValid
+    by_cases hAllB : specs.all (checkPureAluBlockSpec art) = true
+    · have hAll : ∀ sp ∈ specs, checkPureAluBlockSpec art sp = true :=
+        List.all_eq_true.mp hAllB
+      refine ⟨validateArtifact_ok_implies_bounds art r hArt, hAll, ?_⟩
+      intro ctxPtr rbpCanon sys fuel s h hRel
+      exact cfgComposition_sound art (lookupPureAluBlock art specs hAll) (lookupPureAluEntryOff specs)
+        0 ctxPtr rbpCanon (lookupPureAlu_cert art ctxPtr rbpCanon specs hAll) sys fuel s h hRel
+    · have hFalse : specs.all (checkPureAluBlockSpec art) = false :=
+        Bool.eq_false_iff.mpr hAllB
+      simp [hFalse, throw, throwThe, MonadExceptOf.throw] at hValid
 
 end LeanSvmJit.WholeProgramSoundness

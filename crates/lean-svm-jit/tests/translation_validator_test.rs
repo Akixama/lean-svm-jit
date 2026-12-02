@@ -1913,3 +1913,139 @@ fn runtime_validator_live_lean_cli_bridge() {
     assert_eq!(err.code, "ERR_LEAN_VALIDATOR");
     println!("[runtime-val Lean CLI bridge] accept + fail-closed reject verified!");
 }
+
+#[test]
+fn strict_mode_fail_closed_and_div_polarity_guards() {
+    use lean_svm_jit::runtime_validator::validate_eager_code;
+
+    // 1. Lean CLI `--strict` accepts 100%-semantically-validated pure-ALU artifact (`struct_only=0`)
+    //    and rejects fail-closed with `ERR_STRICT_UNMODELED_BLOCK` when `struct_only > 0`.
+    let text = assemble(&[
+        insn(0xb7, 0, 0, 0, 7),
+        insn(0x67, 0, 0, 0, 32), // lsh64 r0, 32
+        insn(0x77, 0, 0, 0, 32), // rsh64 r0, 32 (fused mov32 r0, r0 — now kernel-verified!)
+        insn(0x95, 0, 0, 0, 0),
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0),
+        &text,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile pure alu");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let bin = find_validator_bin();
+    let mut child = Command::new(&bin)
+        .args(["--strict", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --strict");
+    child.stdin.take().unwrap().write_all(art.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "--strict must accept 100%-semantic pure-ALU artifact: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout_s.contains("struct_only=0"), "got: {stdout_s}");
+
+    // Pinocchio mainnet ELF has struct_only > 0 -> `--strict` MUST reject fail-closed!
+    let pin_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("programs/pinocchio_token_program.so");
+    let elf_bytes = std::fs::read(&pin_path).expect("read pinocchio_token_program.so");
+    let parsed = lean_svm_jit::sbpf::parse_elf(&elf_bytes).expect("parse pinocchio");
+    let pin_prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(parsed.version),
+        &parsed.text,
+        parsed.entry_pc,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile pinocchio");
+    let pin_art = pin_prog.export_validation_artifact(&parsed.text).expect("export pinocchio");
+    let mut child2 = Command::new(&bin)
+        .args(["--strict", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn --strict pinocchio");
+    child2.stdin.take().unwrap().write_all(pin_art.as_bytes()).unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        !out2.status.success() && stderr2.contains("ERR_STRICT_SEMANTIC"),
+        "--strict must reject fail-closed on unmodeled/struct-only blocks: status={:?} stderr={stderr2}",
+        out2.status
+    );
+    println!("[--strict fail-closed verified] {stderr2}");
+
+    // 2. Runtime validator `verify_div_safety` rejects inverted polarity (`jne +5` -> `je +5`)
+    //    AND wrong-register test (`test rcx, rcx` -> `test rax, rax`) before `div rcx`!
+    let div_text = assemble(&[
+        insn(0xb7, 0, 0, 0, 100),
+        insn(0xb7, 2, 0, 0, 5),
+        insn(0x3f, 0, 2, 0, 0), // div64 r0, r2
+        insn(0x95, 0, 0, 0, 0),
+    ]);
+    let div_prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0).with_validation(true),
+        &div_text,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile div");
+    let div_art = div_prog.export_validation_artifact(&div_text).expect("export div");
+    let base_code = hex_to_bytes(parse_artifact_field(&div_art, "x64_hex"));
+    let hot_len: usize = parse_artifact_field(&div_art, "hot_len").parse().unwrap();
+    let block_entries: Vec<(u32, u32, u32)> = parse_artifact_blocks(&div_art)
+        .into_iter()
+        .map(|(bo, sp, ic)| (bo as u32, sp as u32, ic as u32))
+        .collect();
+    let mut pc_offs = vec![0u32; 4];
+    for &(bo, sp, _) in &block_entries {
+        if (sp as usize) < pc_offs.len() {
+            pc_offs[sp as usize] = bo;
+        }
+    }
+    let bo0 = block_entries[0].0 as usize;
+
+    // 2a. Flip `jne +5` (0x75 0x05) -> `je +5` (0x74 0x05): wrong branch polarity!
+    let mut bad_pol = base_code.clone();
+    let mut found_pol = false;
+    for p in bo0..hot_len.saturating_sub(5) {
+        if bad_pol[p..p + 5] == [0x48, 0x85, 0xC9, 0x75, 0x05] {
+            bad_pol[p + 3] = 0x74;
+            found_pol = true;
+            break;
+        }
+    }
+    assert!(found_pol, "expected test rcx, rcx; jne +5");
+    let err_pol = validate_eager_code(Version::V0, 4, &div_text, &bad_pol, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject inverted div-guard branch polarity");
+    assert_eq!(err_pol.code, "ERR_DIVMOD", "got {err_pol}");
+
+    // 2b. Change `test rcx, rcx` (48 85 C9) -> `test rax, rax` (48 85 C0): wrong register!
+    let mut bad_reg = base_code;
+    let mut found_reg = false;
+    for p in bo0..hot_len.saturating_sub(5) {
+        if bad_reg[p..p + 5] == [0x48, 0x85, 0xC9, 0x75, 0x05] {
+            bad_reg[p + 2] = 0xC0;
+            found_reg = true;
+            break;
+        }
+    }
+    assert!(found_reg, "expected test rcx, rcx; jne +5");
+    let err_reg = validate_eager_code(Version::V0, 4, &div_text, &bad_reg, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject wrong-register div guard");
+    assert_eq!(err_reg.code, "ERR_DIVMOD", "got {err_reg}");
+    println!("[runtime-val div polarity + wrong-reg guards verified]");
+}

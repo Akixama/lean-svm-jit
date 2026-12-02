@@ -22,13 +22,14 @@ import LeanSvmJit.TranslationValidator
 
 open LeanSvmJit.TranslationValidator
 
-def runValidateText (content : String) : IO UInt32 := do
+def runValidateText (content : String) (strict : Bool := false) : IO UInt32 := do
   match parseArtifact content with
   | .error e =>
     IO.eprintln e
     return 1
   | .ok art =>
-    match validateArtifact art with
+    let res := if strict then validateArtifactStrict art else validateArtifact art
+    match res with
     | .error e =>
       IO.eprintln e
       return 1
@@ -39,7 +40,7 @@ def runValidateText (content : String) : IO UInt32 := do
       let totalPct : Nat :=
         if rep.blocksTotal == 0 then 100
         else (rep.anyTierVerifiedBlocks * 100) / rep.blocksTotal
-      IO.println s!"OK mode={rep.mode} version={rep.version} blocks={rep.blocksTotal} insns={rep.insnsTotal} pure_alu={rep.semanticVerifiedBlocks}/{rep.pureAluBlocks}({aluPct}%) t1_mem_br={rep.tier1MemBranchVerified}/{rep.tier1MemBranchEligible} t2_rce={rep.tier2RceVerified}/{rep.tier2RceBlocks} t2_leaf={rep.tier2PureLeafVerified}/{rep.tier2PureLeafBlocks} t3_loops={rep.tier3LoopsVerified}/{rep.tier3LoopsTotal} t3_bytecopy={rep.tier3ByteCopyVerified} divmod={rep.divModVerifiedBlocks} calls={rep.callVerifiedBlocks} syscalls={rep.syscallVerifiedBlocks} callx={rep.callRegVerifiedBlocks} exits={rep.exitVerifiedBlocks} total_semantic={rep.anyTierVerifiedBlocks}/{rep.blocksTotal}({totalPct}%)"
+      IO.println s!"OK mode={rep.mode} version={rep.version} blocks={rep.blocksTotal} insns={rep.insnsTotal} pure_alu={rep.semanticVerifiedBlocks}/{rep.pureAluBlocks}({aluPct}%) t1_mem_br={rep.tier1MemBranchVerified}/{rep.tier1MemBranchEligible} t2_rce={rep.tier2RceVerified}/{rep.tier2RceBlocks} t2_leaf={rep.tier2PureLeafVerified}/{rep.tier2PureLeafBlocks} t3_loops={rep.tier3LoopsVerified}/{rep.tier3LoopsTotal} t3_bytecopy={rep.tier3ByteCopyVerified} divmod={rep.divModVerifiedBlocks} calls={rep.callVerifiedBlocks} syscalls={rep.syscallVerifiedBlocks} callx={rep.callRegVerifiedBlocks} exits={rep.exitVerifiedBlocks} total_semantic={rep.anyTierVerifiedBlocks}/{rep.blocksTotal}({totalPct}%) struct_only={rep.structurallyOnlyBlocks}"
       return 0
 
 def main (args : List String) : IO UInt32 := do
@@ -47,14 +48,25 @@ def main (args : List String) : IO UInt32 := do
   | ["--stdin"] =>
     let stdin ← IO.getStdin
     let content ← stdin.readToEnd
-    runValidateText content
+    runValidateText content false
+  | ["--strict", "--stdin"] | ["--stdin", "--strict"] =>
+    let stdin ← IO.getStdin
+    let content ← stdin.readToEnd
+    runValidateText content true
+  | ["--strict", path] | [path, "--strict"] =>
+    try
+      let content ← IO.FS.readFile path
+      runValidateText content true
+    catch e =>
+      IO.eprintln s!"ERR_IO: {e}"
+      return 2
   | [path] =>
     try
       let content ← IO.FS.readFile path
-      runValidateText content
+      runValidateText content false
     catch e =>
       IO.eprintln s!"ERR_IO: {e}"
       return 2
   | _ =>
-    IO.eprintln "Usage: lean-jit-validate <artifact-file> | --stdin"
+    IO.eprintln "Usage: lean-jit-validate [--strict] (<artifact-file> | --stdin)"
     return 2

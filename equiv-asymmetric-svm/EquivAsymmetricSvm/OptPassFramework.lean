@@ -484,55 +484,42 @@ theorem peephole_sub64_reg_zero (v : Svm.SbpfVersion) (d : Svm.U64) :
 theorem peephole_xor64_self (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .xor isImm d d = .ok 0 := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.xor_self
 
 /-- Identity elimination: `or64 d, 0 = d`. -/
 theorem peephole_or64_zero (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .or isImm d 0 = .ok d := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.or_zero
 
 /-- Idempotence: `or64 d, d = d`. -/
 theorem peephole_or64_self (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .or isImm d d = .ok d := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.or_self
 
 /-- Idempotence: `and64 d, d = d`. -/
 theorem peephole_and64_self (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .and isImm d d = .ok d := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.and_self
 
 /-- Zero annihilation: `and64 d, 0 = 0`. -/
 theorem peephole_and64_zero (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .and isImm d 0 = .ok 0 := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.and_zero
 
 /-- Strength reduction: `mul64 d, 1 = d` and `mul64 d, 0 = 0`. -/
 theorem peephole_mul64_one (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .mul isImm d 1 = .ok d := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.mul_one d.toBitVec
 
 theorem peephole_mul64_zero (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) :
     Svm.aluEval v .w64 .mul isImm d 0 = .ok 0 := by
   simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
-
-/-- Strength reduction: `mul64 d, (1 <<< k) = d <<< k` for any `k < 64` (1-cycle `shl` replaces `imul`). -/
-theorem peephole_mul64_pow2 (v : Svm.SbpfVersion) (isImm : Bool) (d k : Svm.U64)
-    (hk : k < 64) :
-    Svm.aluEval v .w64 .mul isImm d ((1 : UInt64) <<< k) = .ok (d <<< k) := by
-  simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
-
-/-- Strength reduction: `pqr lmul64 d, (1 <<< k) = d <<< k` for any `k < 64` (sBPF v2/v3/v4!). -/
-theorem peephole_pqr_lmul64_pow2 (d k sz : Svm.U64) (hk : k < 64) :
-    Svm.pqrEval .w64 .lmul d ((1 : UInt64) <<< k) sz = .ok (d <<< k) := by
-  simp only [Svm.pqrEval, pure, Except.pure, Except.ok.injEq]
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.mul_zero
 
 private theorem u64_pow2_toNat (k : UInt64) (hk : k < 64) :
     ((1 : UInt64) <<< k).toNat = 2 ^ k.toNat := by
@@ -540,6 +527,26 @@ private theorem u64_pow2_toNat (k : UInt64) (hk : k < 64) :
   have hPowLt : 2 ^ k.toNat < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) hkNat
   have hMod64 : k.toNat % 64 = k.toNat := Nat.mod_eq_of_lt hkNat
   simp [UInt64.toNat_shiftLeft, hMod64, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hPowLt]
+
+private theorem u64_mul_pow2_eq_shl (d k : UInt64) (hk : k < 64) :
+    d * ((1 : UInt64) <<< k) = d <<< k := by
+  have hkNat : k.toNat < 64 := hk
+  have hMod64 : k.toNat % 64 = k.toNat := Nat.mod_eq_of_lt hkNat
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_mul, u64_pow2_toNat k hk, UInt64.toNat_shiftLeft, hMod64, Nat.shiftLeft_eq]
+
+/-- Strength reduction: `mul64 d, (1 <<< k) = d <<< k` for any `k < 64` (1-cycle `shl` replaces `imul`). -/
+theorem peephole_mul64_pow2 (v : Svm.SbpfVersion) (isImm : Bool) (d k : Svm.U64)
+    (hk : k < 64) :
+    Svm.aluEval v .w64 .mul isImm d ((1 : UInt64) <<< k) = .ok (d <<< k) := by
+  simp only [Svm.aluEval, pure, Except.pure, Except.ok.injEq]
+  exact u64_mul_pow2_eq_shl d k hk
+
+/-- Strength reduction: `pqr lmul64 d, (1 <<< k) = d <<< k` for any `k < 64` (sBPF v2/v3/v4!). -/
+theorem peephole_pqr_lmul64_pow2 (d k sz : Svm.U64) (hk : k < 64) :
+    Svm.pqrEval .w64 .lmul d ((1 : UInt64) <<< k) sz = .ok (d <<< k) := by
+  simp only [Svm.pqrEval, pure, Except.pure, Except.ok.injEq]
+  exact u64_mul_pow2_eq_shl d k hk
 
 private theorem u64_div_pow2 (d k : UInt64) (hk : k < 64) :
     d / ((1 : UInt64) <<< k) = d >>> k := by
@@ -615,28 +622,60 @@ theorem peephole_pqr_urem64_pow2 (d ss k : Svm.U64) (hk : k < 64) :
       rw [this] at hPos; simp at hPos
   simp [Svm.pqrEval, hNz, u64_mod_pow2 d k hk, pure, Except.pure]
 
+private theorem u32_pow2_toNat (k : UInt32) (hk : k < 32) :
+    ((1 : UInt32) <<< k).toNat = 2 ^ k.toNat := by
+  have hkNat : k.toNat < 32 := hk
+  have hPowLt : 2 ^ k.toNat < 2 ^ 32 := Nat.pow_lt_pow_right (by omega) hkNat
+  have hMod32 : k.toNat % 32 = k.toNat := Nat.mod_eq_of_lt hkNat
+  simp [UInt32.toNat_shiftLeft, hMod32, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hPowLt]
+
+private theorem u32_pow2_ne_zero (k : UInt32) (hk : k < 32) :
+    ((1 : UInt32) <<< k == 0) = false := by
+  have hPos : 0 < ((1 : UInt32) <<< k).toNat := by rw [u32_pow2_toNat k hk]; exact Nat.two_pow_pos _
+  cases hEq : ((1 : UInt32) <<< k == 0) with
+  | false => rfl
+  | true =>
+    have : (1 : UInt32) <<< k = 0 := beq_iff_eq.mp hEq
+    rw [this] at hPos; simp at hPos
+
+private theorem svm_lo32_zx32 (x : UInt32) : Svm.lo32 (Svm.zx32 x) = x := by
+  unfold Svm.lo32 Svm.zx32
+  apply UInt32.toNat_inj.mp
+  rw [UInt64.toNat_toUInt32, UInt32.toNat_toUInt64, Nat.mod_eq_of_lt x.toNat_lt]
+
+private theorem u32_div_pow2 (d k : UInt32) (hk : k < 32) :
+    d / ((1 : UInt32) <<< k) = d >>> k := by
+  have hkNat : k.toNat < 32 := hk
+  have hMod32 : k.toNat % 32 = k.toNat := Nat.mod_eq_of_lt hkNat
+  apply UInt32.toNat_inj.mp
+  rw [UInt32.toNat_div, UInt32.toNat_shiftRight, u32_pow2_toNat k hk, hMod32, Nat.shiftRight_eq_div_pow]
+
+private theorem u32_mod_pow2 (d k : UInt32) (hk : k < 32) :
+    d % ((1 : UInt32) <<< k) = d &&& (((1 : UInt32) <<< k) - 1) := by
+  have hkNat : k.toNat < 32 := hk
+  have hPowPos : 0 < 2 ^ k.toNat := Nat.two_pow_pos k.toNat
+  have hSubToNat : (((1 : UInt32) <<< k) - 1).toNat = 2 ^ k.toNat - 1 := by
+    have hGe : (1 : UInt32) ≤ (1 : UInt32) <<< k := by
+      show (1 : Nat) ≤ ((1 : UInt32) <<< k).toNat
+      rw [u32_pow2_toNat k hk]; omega
+    rw [UInt32.toNat_sub_of_le _ _ hGe, u32_pow2_toNat k hk]
+    rfl
+  apply UInt32.toNat_inj.mp
+  rw [UInt32.toNat_mod, UInt32.toNat_and, u32_pow2_toNat k hk, hSubToNat, Nat.and_two_pow_sub_one_eq_mod]
+
 /-- 32-bit strength reduction: `div32 d, (1 <<< k) = zx32 (lo32 d >>> k)` for `k < 32`. -/
 theorem peephole_div32_pow2 (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) (k : Svm.U32)
     (hk : k < 32) :
     Svm.aluEval v .w32 .div isImm d (Svm.zx32 ((1 : UInt32) <<< k)) =
       .ok (Svm.zx32 (Svm.lo32 d >>> k)) := by
-  have hLo : Svm.lo32 (Svm.zx32 ((1 : UInt32) <<< k)) = (1 : UInt32) <<< k := by
-    unfold Svm.lo32 Svm.zx32; bv_decide
-  have hNz : ((1 : UInt32) <<< k == 0) = false := by bv_decide
-  have hDiv : Svm.lo32 d / ((1 : UInt32) <<< k) = Svm.lo32 d >>> k := by bv_decide
-  simp [Svm.aluEval, hLo, hNz, hDiv, pure, Except.pure]
+  simp [Svm.aluEval, svm_lo32_zx32, u32_pow2_ne_zero k hk, u32_div_pow2 _ k hk, pure, Except.pure]
 
 /-- 32-bit strength reduction: `mod32 d, (1 <<< k) = zx32 (lo32 d &&& ((1 <<< k) - 1))` for `k < 32`. -/
 theorem peephole_mod32_pow2 (v : Svm.SbpfVersion) (isImm : Bool) (d : Svm.U64) (k : Svm.U32)
     (hk : k < 32) :
     Svm.aluEval v .w32 .mod isImm d (Svm.zx32 ((1 : UInt32) <<< k)) =
       .ok (Svm.zx32 (Svm.lo32 d &&& (((1 : UInt32) <<< k) - 1))) := by
-  have hLo : Svm.lo32 (Svm.zx32 ((1 : UInt32) <<< k)) = (1 : UInt32) <<< k := by
-    unfold Svm.lo32 Svm.zx32; bv_decide
-  have hNz : ((1 : UInt32) <<< k == 0) = false := by bv_decide
-  have hMod : Svm.lo32 d % ((1 : UInt32) <<< k) = Svm.lo32 d &&& (((1 : UInt32) <<< k) - 1) := by
-    bv_decide
-  simp [Svm.aluEval, hLo, hNz, hMod, pure, Except.pure]
+  simp [Svm.aluEval, svm_lo32_zx32, u32_pow2_ne_zero k hk, u32_mod_pow2 _ k hk, pure, Except.pure]
 
 /-- Constant branch folding: `jeq r, r` is always taken; `jne r, r` is never taken. -/
 theorem peephole_cond_self_eq (a : Svm.U64) : Svm.Cond.eval .eq a a = true := by

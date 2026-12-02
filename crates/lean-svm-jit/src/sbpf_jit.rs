@@ -958,6 +958,9 @@ struct FastEmitter {
     /// `(hot_patch_off, tgt_leader_idx)` for forward intra-batch edges (0 `binary_search` in Pass 3!).
     lazy_batch_internal_edges: Vec<(u32, usize)>,
     lazy_batch_pending_edges: Vec<(u32, usize)>,
+    /// Pass 22A: 128-entry generation-tagged direct-mapped cache `(gen_tag, target_pc, cold_off)`
+    /// deduplicating identical `mov eax, target_pc; jmp LBL_DISPATCH_PC` cold stubs within a lazy batch!
+    lazy_cold_stubs: [(u32, u32, u32); 128],
     lazy_existing_pc_offsets: *const std::sync::atomic::AtomicU32,
     lazy_batch_rx_base: u64,
     lazy_arena_rx_base: u64,
@@ -1200,6 +1203,7 @@ impl FastEmitter {
             lazy_dual_patch: false,
             lazy_batch_internal_edges: Vec::new(),
             lazy_batch_pending_edges: Vec::new(),
+            lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
             lazy_batch_rx_base: 0,
             lazy_arena_rx_base: 0,
@@ -1302,6 +1306,7 @@ impl FastEmitter {
             lazy_dual_patch: false,
             lazy_batch_internal_edges: Vec::new(),
             lazy_batch_pending_edges: Vec::new(),
+            lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
             lazy_batch_rx_base: 0,
             lazy_arena_rx_base: 0,
@@ -1404,6 +1409,7 @@ impl FastEmitter {
             lazy_dual_patch: true,
             lazy_batch_internal_edges: Vec::with_capacity(128),
             lazy_batch_pending_edges: Vec::with_capacity(128),
+            lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
             lazy_batch_rx_base: 0,
             lazy_arena_rx_base: 0,
@@ -1514,10 +1520,13 @@ impl FastEmitter {
         self.cold_pc_defs.clear();
         self.cold_rce_entries.clear();
         self.cold_emit_mode = false;
-        self.use_cold_rce = false;
+        self.use_cold_rce = true;
         self.local_offs.clear();
         self.lazy_batch_internal_edges.clear();
         self.lazy_batch_pending_edges.clear();
+        if gen_tag == (1 << 8) {
+            self.lazy_cold_stubs = [(0, 0, 0); 128];
+        }
         self.lazy_batch_mode = true;
         self.lazy_dual_patch = dual_patch;
         self.lazy_existing_pc_offsets = existing_pc_offsets;
@@ -6553,15 +6562,33 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     e.last_mem_rax_disp = rax_disp as i8;
 }
 
-/// Emit a compact 8-11B cold dispatch stub (`mov eax, target_pc; jmp LBL_DISPATCH_PC`).
+/// Emit a compact 8-11B cold dispatch stub (`mov eax, target_pc; jmp LBL_DISPATCH_PC`),
+/// deduplicated per lazy batch via O(1) generation-tagged `lazy_cold_stubs` cache (Pass 22A).
 #[inline(always)]
 fn emit_cold_dispatch_stub(e: &mut FastEmitter, target_pc: usize) -> u32 {
+    let pc32 = target_pc as u32;
+    if e.lazy_gen_tag != 0 {
+        let slot = ((target_pc ^ (target_pc >> 7)) & 127) as usize;
+        let ent = e.lazy_cold_stubs[slot];
+        if ent.0 == e.lazy_gen_tag && ent.1 == pc32 {
+            return ent.2;
+        }
+        let cold_off = e.cold.len() as u32;
+        if pc32 == 0 {
+            e.cold.extend_from_slice(&[0x40, 0x31, 0xC0]); // xor eax, eax (3B)
+        } else {
+            let b = pc32.to_le_bytes();
+            e.cold.extend_from_slice(&[0x40, 0xB8, b[0], b[1], b[2], b[3]]); // mov eax, imm32 (6B)
+        }
+        e.jmp_cold(LBL_DISPATCH_PC);
+        e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, cold_off);
+        return cold_off;
+    }
     let cold_off = e.cold.len() as u32;
-    let imm = target_pc as u32;
-    if imm == 0 {
+    if pc32 == 0 {
         e.cold.extend_from_slice(&[0x40, 0x31, 0xC0]); // xor eax, eax (3B)
     } else {
-        let b = imm.to_le_bytes();
+        let b = pc32.to_le_bytes();
         e.cold.extend_from_slice(&[0x40, 0xB8, b[0], b[1], b[2], b[3]]); // mov eax, imm32 (6B)
     }
     e.jmp_cold(LBL_DISPATCH_PC);
@@ -16753,8 +16780,8 @@ impl LazySbpfArena {
         allow_patch: bool,
     ) -> Result<u64, SbpfCompileError> {
         let dual_mapped = self.arena.is_dual_mapped();
-        let max_batch_blocks: usize = if dual_mapped { 64 } else { 128 };
-        let max_batch_insns: usize = if dual_mapped { 768 } else { 1536 };
+        let max_batch_blocks: usize = if dual_mapped { 96 } else { 128 };
+        let max_batch_insns: usize = if dual_mapped { 1024 } else { 1536 };
         let max_inline_call_depth: u8 = if dual_mapped { 3 } else { 2 };
         let abort_hash = crate::syscalls::SYSCALL_HASHES.abort;
         let panic_hash = crate::syscalls::SYSCALL_HASHES.sol_panic;
@@ -16927,14 +16954,26 @@ impl LazySbpfArena {
                                     seen_gen[next_pc] = gen_tag;
                                     queue.push_back((next_pc, call_depth, is_uncond));
                                 }
-                                if is_uncond && call_depth < max_inline_call_depth {
+                                if (is_uncond && call_depth < max_inline_call_depth)
+                                    || (call_depth == 0 && leaders.len() < 32)
+                                {
                                     if let Some(t) = call_tgt {
                                         if t < n
                                             && (load_pc_off(&self.pc_offsets, t) as i32) <= 0
                                             && (seen_gen[t] & !0xFF) != gen_tag
+                                            && (is_uncond
+                                                || classify_cold_block(
+                                                    text,
+                                                    n,
+                                                    t,
+                                                    disable_lddw,
+                                                    static_syscalls,
+                                                    abort_hash,
+                                                    panic_hash,
+                                                ) != ColdBlockKind::Panic)
                                         {
                                             seen_gen[t] = gen_tag;
-                                            queue.push_back((t, call_depth + 1, true));
+                                            queue.push_back((t, call_depth + 1, is_uncond));
                                         }
                                     }
                                 }
@@ -17007,7 +17046,8 @@ impl LazySbpfArena {
                                             panic_hash,
                                         )
                                     });
-                                    if ft_kind == ColdBlockKind::EarlyExit
+                                    if o16 >= 0
+                                        && ft_kind == ColdBlockKind::EarlyExit
                                         && tgt_kind == ColdBlockKind::Normal
                                     {
                                         if let Some(t) = tgt_in {
@@ -17033,6 +17073,24 @@ impl LazySbpfArena {
                                         {
                                             seen_gen[next_pc] = gen_tag;
                                             queue.push_back((next_pc, call_depth, next_uncond));
+                                        }
+                                        // Pass 22B: Follow short local forward normal `Jcc` targets
+                                        // (`if/else` diamonds, `Option::unwrap_or`, small switch arms)
+                                        // at top call depth to avoid extra lazy batch traps!
+                                        if o16 > 0
+                                            && o16 <= 24
+                                            && call_depth == 0
+                                            && leaders.len() < 32
+                                            && tgt_kind == ColdBlockKind::Normal
+                                        {
+                                            if let Some(t) = tgt_in {
+                                                if (load_pc_off(&self.pc_offsets, t) as i32) <= 0
+                                                    && (seen_gen[t] & !0xFF) != gen_tag
+                                                {
+                                                    seen_gen[t] = gen_tag;
+                                                    queue.push_back((t, call_depth, false));
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -17067,6 +17125,21 @@ impl LazySbpfArena {
                             None
                         };
                         if dual_mapped {
+                            // Pass 22B: Split intra-block backward `Jcc32` loop headers cleanly
+                            // (matching `Jcc64`) so sBPF v2/v3 32-bit loops qualify for single-batch
+                            // preheader translation hoisting!
+                            if o16 < 0 {
+                                if let Some(t) = tgt_in {
+                                    if t > b_start
+                                        && t <= cur
+                                        && (load_pc_off(&self.pc_offsets, t) as i32) <= 0
+                                        && (seen_gen[t] & !0xFF) != gen_tag
+                                    {
+                                        seen_gen[t] = gen_tag;
+                                        queue.push_front((t, call_depth, is_uncond));
+                                    }
+                                }
+                            }
                             let ft_kind = if next_pc < n {
                                 classify_cold_block(
                                     text,
@@ -17101,7 +17174,8 @@ impl LazySbpfArena {
                                         panic_hash,
                                     )
                                 });
-                                if ft_kind == ColdBlockKind::EarlyExit
+                                if o16 >= 0
+                                    && ft_kind == ColdBlockKind::EarlyExit
                                     && tgt_kind == ColdBlockKind::Normal
                                 {
                                     if let Some(t) = tgt_in {
@@ -17127,6 +17201,21 @@ impl LazySbpfArena {
                                     {
                                         seen_gen[next_pc] = gen_tag;
                                         queue.push_back((next_pc, call_depth, next_uncond));
+                                    }
+                                    if o16 > 0
+                                        && o16 <= 24
+                                        && call_depth == 0
+                                        && leaders.len() < 32
+                                        && tgt_kind == ColdBlockKind::Normal
+                                    {
+                                        if let Some(t) = tgt_in {
+                                            if (load_pc_off(&self.pc_offsets, t) as i32) <= 0
+                                                && (seen_gen[t] & !0xFF) != gen_tag
+                                            {
+                                                seen_gen[t] = gen_tag;
+                                                queue.push_back((t, call_depth, false));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -17364,37 +17453,51 @@ impl LazySbpfArena {
                 }
             }
 
-            // Resolve cold stub jumps directly in `e.cold` (0 `self_patches`, 0 `hot.extend(cold)`!).
+            // Resolve cold stub & cold RCE fallback jumps directly in `e.cold` (Pass 22C)!
             if !e.cold.is_empty() {
                 let cold_ptr = e.cold.as_mut_ptr();
-                if include_preamble {
-                    let global_offs = e.global_offs;
-                    for &(patch_off, lbl) in &e.fixups_cold {
-                        assert!((lbl as usize) < NUM_GLOBAL_LBLS, "unexpected cold fixup label {lbl} in lazy batch");
-                        let tgt = global_offs[lbl as usize];
+                for &(patch_off, lbl) in &e.fixups_cold {
+                    let rel = if lbl >= LBL_LOCAL_BASE {
+                        let def = e.local_offs[(lbl - LBL_LOCAL_BASE) as usize];
+                        assert!(def != OFF_UNSET, "unresolved lazy cold local label {lbl}");
                         let abs_patch = hot_len + patch_off;
-                        let rel = (tgt as i64 - (abs_patch as i64 + 4)) as i32;
-                        unsafe {
-                            std::ptr::write_unaligned(
-                                cold_ptr.add(patch_off as usize) as *mut u32,
-                                (rel as u32).to_le(),
-                            );
+                        let tgt = if (def & COLD_LOCAL_TAG) != 0 {
+                            hot_len + (def & COLD_LOCAL_MASK)
+                        } else {
+                            def
+                        };
+                        (tgt as i64 - (abs_patch as i64 + 4)) as i32
+                    } else if (lbl as usize) < NUM_GLOBAL_LBLS {
+                        if include_preamble {
+                            let tgt = e.global_offs[lbl as usize];
+                            let abs_patch = hot_len + patch_off;
+                            (tgt as i64 - (abs_patch as i64 + 4)) as i32
+                        } else {
+                            let tgt_rx = self.helper_addrs[lbl as usize];
+                            let next_ip = dst_rx + (hot_len as u64) + (patch_off as u64) + 4;
+                            ((tgt_rx as i64) - (next_ip as i64)) as i32
                         }
-                    }
-                } else {
-                    for &(patch_off, lbl) in &e.fixups_cold {
-                        assert!((lbl as usize) < NUM_GLOBAL_LBLS, "unexpected cold fixup label {lbl} in lazy batch");
-                        let tgt_rx = self.helper_addrs[lbl as usize];
-                        let next_ip = dst_rx + (hot_len as u64) + (patch_off as u64) + 4;
-                        let rel = ((tgt_rx as i64) - (next_ip as i64)) as i32;
-                        unsafe {
-                            std::ptr::write_unaligned(
-                                cold_ptr.add(patch_off as usize) as *mut u32,
-                                (rel as u32).to_le(),
-                            );
-                        }
+                    } else {
+                        panic!("unexpected cold fixup label {lbl} in lazy batch");
+                    };
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            cold_ptr.add(patch_off as usize) as *mut u32,
+                            (rel as u32).to_le(),
+                        );
                     }
                 }
+                for &(patch_off, hot_tgt) in &e.fixups_cold_to_hot {
+                    let abs_patch = hot_len + patch_off;
+                    let rel = (hot_tgt as i64 - (abs_patch as i64 + 4)) as i32;
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            cold_ptr.add(patch_off as usize) as *mut u32,
+                            (rel as u32).to_le(),
+                        );
+                    }
+                }
+                e.fixups_cold_to_hot.clear();
             }
             assert!(e.fixups_hot.is_empty());
             assert!(e.fixups_cold_to_hot.is_empty());

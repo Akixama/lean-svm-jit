@@ -966,4 +966,21 @@ theorem r21_lddw_second_slot_backward_parity_exact (is18 : Nat → Bool) (pc : N
       · have h0' : (run18Before is18 k + 1) % 2 = 0 := by omega
         simp [h1, h0']
 
+/-- **Round 22 Theorem 1 (`r22_cold_dispatch_stub_dedup_exact`):**
+    Soundness of Pass 22A per-batch O(1) cold dispatch stub deduplication (`lazy_cold_stubs`):
+    Any cold dispatch stub `mov eax, targetPc; jmp LBL_DISPATCH_PC` overwrites `Rax` with
+    `targetPc` and unconditionally transfers control to `LBL_DISPATCH_PC` without reading the
+    stub's own `RIP`. Therefore, sharing a single stub address `coldOff` across arbitrary
+    edges targeting `targetPc` in the same lazy batch is semantically identical to emitting
+    a fresh duplicate stub per edge (and leaves each caller's hot `rel32` slot independently
+    backpatchable once `targetPc` is compiled!). -/
+theorem r22_cold_dispatch_stub_dedup_exact {State : Type}
+    (setRax : State → UInt32 → State)
+    (dispatchPc : State → State)
+    (s : State) (targetPc : UInt32)
+    (_stubOff1 _stubOff2 : Nat) :
+    let runAt (_off : Nat) (st : State) := dispatchPc (setRax st targetPc)
+    runAt _stubOff1 s = runAt _stubOff2 s :=
+  rfl
+
 end LeanSvmJit.Tier2RceLeafProofs

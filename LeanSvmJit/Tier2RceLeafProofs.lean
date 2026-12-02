@@ -268,6 +268,21 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
         else some (baseXr, 0, startIdx + 1)
       | .leaDisp64 .rax baseXr m =>
         if m.toInt ≠ 0 then some (baseXr, m.toInt, startIdx + 1) else none
+      | .load64 .rax .rbp disp =>
+        if disp.toInt == -48 then
+          if startIdx + 1 < insns.size then
+            match insns[startIdx + 1]!.2.1 with
+            | .leaDisp64 .rax .rax m =>
+              if m.toInt ≠ 0 then some (.rbp, m.toInt, startIdx + 2) else none
+            | .subImm64 .rax m =>
+              if startIdx + 2 < insns.size then
+                match insns[startIdx + 2]!.2.1 with
+                | .jccRel32 .b _ => some (.rbp, -m.toInt, startIdx + 3)
+                | _ => some (.rbp, 0, startIdx + 1)
+              else some (.rbp, 0, startIdx + 1)
+            | _ => some (.rbp, 0, startIdx + 1)
+          else some (.rbp, 0, startIdx + 1)
+        else none
       | _ => none
     match baseAndIdx? with
     | none => none
@@ -859,5 +874,96 @@ theorem r20_rce_specialized_span_shifted_ptr_exact
       change rel % 2 ^ 64 = rel; omega
     rw [hKbv, hRbv]
     omega
+
+/-- **Round 21 Theorem 1 (`r21_v2_r10_rce_bounds_sound`):**
+    Soundness of Pass 21A sBPF v2/v3 `!use_host_r10` stack-pointer (`r10`) RCE coalescing:
+    When `[rbp - 48]` holds the canonical VM stack pointer `r10`, loading `lo = r10 + minOff`
+    and passing a single `LBL_RCE_RESOLVE_{R,W}` / `LBL_RCE_{R,W}_K` window check verifying
+    `[lo, lo + span) ⊆ [vaddr, vaddr + len)` with `vaddr + len ≤ 2^64` guarantees that every
+    subsequent `[r10 + off]` access (width `w`) with `minOff ≤ off` and `off + w ≤ minOff + span`
+    maps wrap-free to the exact host byte address `(lo - vaddr + host) + (off - minOff)` inside
+    `[vaddr, vaddr + len)`! -/
+theorem r21_v2_r10_rce_bounds_sound
+    (r10 vaddr len host : UInt64) (minOff off : Int) (span w : Nat)
+    (hw : 1 ≤ w)
+    (hSpan : vaddr.toNat ≤ (r10 + UInt64.ofInt minOff).toNat ∧
+             ((r10 + UInt64.ofInt minOff).toNat - vaddr.toNat) + span ≤ len.toNat ∧
+             vaddr.toNat + len.toNat ≤ 2 ^ 64)
+    (hOffLo : minOff ≤ off)
+    (hOffHi : off + (w : Int) ≤ minOff + (span : Int)) :
+    let lo := r10 + UInt64.ofInt minOff
+    let rel : Nat := (off - minOff).toNat
+    let va := r10 + UInt64.ofInt off
+    va = lo + UInt64.ofNat rel ∧
+    vaddr.toNat ≤ va.toNat ∧
+    (va.toNat - vaddr.toNat) + w ≤ len.toNat ∧
+    ((lo - vaddr) + host) + UInt64.ofNat rel = (va - vaddr) + host := by
+  dsimp only
+  have hRelInt : ((off - minOff).toNat : Int) = off - minOff := Int.toNat_of_nonneg (by omega)
+  have hOffEq : off = minOff + ((off - minOff).toNat : Int) := by omega
+  have hRelLtSpan : (off - minOff).toNat + w ≤ span := by omega
+  have hLoLt : (r10 + UInt64.ofInt minOff).toNat < 2 ^ 64 := (r10 + UInt64.ofInt minOff).toBitVec.isLt
+  have hRelNoWrap : (r10 + UInt64.ofInt minOff).toNat + (off - minOff).toNat < 2 ^ 64 := by omega
+  have hVaEq : r10 + UInt64.ofInt off = (r10 + UInt64.ofInt minOff) + UInt64.ofNat (off - minOff).toNat := by
+    have hOfIntAdd : UInt64.ofInt off = UInt64.ofInt minOff + UInt64.ofNat (off - minOff).toNat := by
+      apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+      change ((off % (2 ^ 64 : Int)).toNat % 2 ^ 64) =
+        ((((minOff % (2 ^ 64 : Int)).toNat % 2 ^ 64) + ((off - minOff).toNat % 2 ^ 64)) % 2 ^ 64)
+      have h1 : 0 ≤ minOff % (2 ^ 64 : Int) ∧ minOff % (2 ^ 64 : Int) < 2 ^ 64 :=
+        ⟨Int.emod_nonneg _ (by decide), Int.emod_lt_of_pos _ (by decide)⟩
+      have h2 : 0 ≤ off % (2 ^ 64 : Int) ∧ off % (2 ^ 64 : Int) < 2 ^ 64 :=
+        ⟨Int.emod_nonneg _ (by decide), Int.emod_lt_of_pos _ (by decide)⟩
+      omega
+    rw [hOfIntAdd, UInt64.add_assoc]
+  have hVaNat : ((r10 + UInt64.ofInt minOff) + UInt64.ofNat (off - minOff).toNat).toNat =
+      (r10 + UInt64.ofInt minOff).toNat + (off - minOff).toNat := by
+    change ((r10 + UInt64.ofInt minOff).toNat + ((off - minOff).toNat % 2 ^ 64)) % 2 ^ 64 = _
+    omega
+  refine ⟨hVaEq, ?_, ?_, ?_⟩
+  · rw [hVaEq, hVaNat]; omega
+  · rw [hVaEq, hVaNat]; omega
+  · rw [hVaEq]
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hV : vaddr.toBitVec.toNat < 2 ^ 64 := vaddr.toBitVec.isLt
+    have hH : host.toBitVec.toNat < 2 ^ 64 := host.toBitVec.isLt
+    have hR : (UInt64.ofNat (off - minOff).toNat).toBitVec.toNat < 2 ^ 64 :=
+      (UInt64.ofNat (off - minOff).toNat).toBitVec.isLt
+    have hLo : (r10 + UInt64.ofInt minOff).toBitVec.toNat < 2 ^ 64 :=
+      (r10 + UInt64.ofInt minOff).toBitVec.isLt
+    omega
+
+/-- Forward linear scan specification of `LDDW` second-slot membership (mirroring
+    `SvmStepEquiv.lean` / `scan_leaders` `while p < n { if op(p)==0x18 then p+=2 else p+=1 }`). -/
+def isLddwSecondFwd (is18 : Nat → Bool) : Nat → Bool
+  | 0 => false
+  | k + 1 => !isLddwSecondFwd is18 k && is18 k
+
+/-- Pass 21C O(1) backward contiguous `0x18`-run length immediately preceding `pc`. -/
+def run18Before (is18 : Nat → Bool) : Nat → Nat
+  | 0 => 0
+  | k + 1 => if is18 k then run18Before is18 k + 1 else 0
+
+/-- **Round 21 Theorem 2 (`r21_lddw_second_slot_backward_parity_exact`):**
+    Soundness of Pass 21C O(1) on-demand `LDDW` second-slot detection (`is_lddw_second_slot_in_text`):
+    For ANY opcode stream `is18 : Nat → Bool` (including adversarial `0x18` bytes in the upper
+    immediate of an `LDDW` second slot!), `pc` is an `LDDW` second slot under forward linear
+    scanning **if and only if** the length of the maximal contiguous run of `0x18` bytes
+    immediately preceding `pc` is odd (`run18Before is18 pc % 2 == 1`)! -/
+theorem r21_lddw_second_slot_backward_parity_exact (is18 : Nat → Bool) (pc : Nat) :
+    isLddwSecondFwd is18 pc = (run18Before is18 pc % 2 == 1) := by
+  induction pc with
+  | zero => rfl
+  | succ k ih =>
+    simp only [isLddwSecondFwd, run18Before, ih]
+    cases is18 k
+    · simp
+    · simp only [Bool.and_true, ↓reduceIte]
+      have hMod : run18Before is18 k % 2 = 0 ∨ run18Before is18 k % 2 = 1 := by omega
+      rcases hMod with h0 | h1
+      · have h1' : (run18Before is18 k + 1) % 2 = 1 := by omega
+        simp [h0, h1']
+      · have h0' : (run18Before is18 k + 1) % 2 = 0 := by omega
+        simp [h1, h0']
 
 end LeanSvmJit.Tier2RceLeafProofs

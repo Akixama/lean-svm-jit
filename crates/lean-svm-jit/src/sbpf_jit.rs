@@ -339,32 +339,56 @@ const LBL_PUSH_R6R7R8_HELPER: u32 = 42;
 const LBL_MATERIALIZE_R6R7R8: u32 = 43;
 const LBL_RCE_MISS_RET: u32 = 44;
 const LBL_RCE_R_7: u32 = 45;
-const LBL_RCE_R_15: u32 = 46;
-const LBL_RCE_R_23: u32 = 47;
-const LBL_RCE_R_31: u32 = 48;
-const LBL_RCE_R_39: u32 = 49;
-const LBL_RCE_W_7: u32 = 50;
-const LBL_RCE_W_15: u32 = 51;
-const LBL_RCE_W_23: u32 = 52;
-const LBL_RCE_W_31: u32 = 53;
-const LBL_RCE_W_39: u32 = 54;
-const NUM_GLOBAL_LBLS: usize = 55;
+const LBL_RCE_R_11: u32 = 46;
+const LBL_RCE_R_15: u32 = 47;
+const LBL_RCE_R_23: u32 = 48;
+const LBL_RCE_R_31: u32 = 49;
+const LBL_RCE_R_39: u32 = 50;
+const LBL_RCE_R_47: u32 = 51;
+const LBL_RCE_R_55: u32 = 52;
+const LBL_RCE_R_63: u32 = 53;
+const LBL_RCE_R_71: u32 = 54;
+const LBL_RCE_R_87: u32 = 55;
+const LBL_RCE_W_7: u32 = 56;
+const LBL_RCE_W_11: u32 = 57;
+const LBL_RCE_W_15: u32 = 58;
+const LBL_RCE_W_23: u32 = 59;
+const LBL_RCE_W_31: u32 = 60;
+const LBL_RCE_W_39: u32 = 61;
+const LBL_RCE_W_47: u32 = 62;
+const LBL_RCE_W_55: u32 = 63;
+const LBL_RCE_W_63: u32 = 64;
+const LBL_RCE_W_71: u32 = 65;
+const LBL_RCE_W_87: u32 = 66;
+const NUM_GLOBAL_LBLS: usize = 67;
 
-/// Return the specialized `Rcx`-preserving RCE helper label for common Rust ABI object spans
-/// (`span ∈ {8, 16, 24, 32, 40}`, i.e. `span_m1 ∈ {7, 15, 23, 31, 39}`), or `None` for generic RCE.
+/// Return the specialized `Rcx`-preserving RCE helper label for common Rust/Anchor/Borsh ABI
+/// object spans (`span_m1 ∈ {7, 11, 15, 23, 31, 39, 47, 55, 63, 71, 87}`), or `None` for generic.
 #[inline(always)]
 fn specialized_rce_helper(span_m1: u32, is_store: bool) -> Option<u32> {
     match (is_store, span_m1) {
         (false, 7) => Some(LBL_RCE_R_7),
+        (false, 11) => Some(LBL_RCE_R_11),
         (false, 15) => Some(LBL_RCE_R_15),
         (false, 23) => Some(LBL_RCE_R_23),
         (false, 31) => Some(LBL_RCE_R_31),
         (false, 39) => Some(LBL_RCE_R_39),
+        (false, 47) => Some(LBL_RCE_R_47),
+        (false, 55) => Some(LBL_RCE_R_55),
+        (false, 63) => Some(LBL_RCE_R_63),
+        (false, 71) => Some(LBL_RCE_R_71),
+        (false, 87) => Some(LBL_RCE_R_87),
         (true, 7) => Some(LBL_RCE_W_7),
+        (true, 11) => Some(LBL_RCE_W_11),
         (true, 15) => Some(LBL_RCE_W_15),
         (true, 23) => Some(LBL_RCE_W_23),
         (true, 31) => Some(LBL_RCE_W_31),
         (true, 39) => Some(LBL_RCE_W_39),
+        (true, 47) => Some(LBL_RCE_W_47),
+        (true, 55) => Some(LBL_RCE_W_55),
+        (true, 63) => Some(LBL_RCE_W_63),
+        (true, 71) => Some(LBL_RCE_W_71),
+        (true, 87) => Some(LBL_RCE_W_87),
         _ => None,
     }
 }
@@ -814,6 +838,7 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         pc_offsets,
         dirty_pcs: Vec::with_capacity(512),
         lddw_dirty_pcs: Vec::new(),
+        lddw_sentinels_marked: false,
         block_entries: Vec::with_capacity(512),
         fault_sites: Vec::with_capacity(512),
         batch_spans: Vec::with_capacity(64),
@@ -834,6 +859,7 @@ fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     }
     a.dirty_pcs.clear();
     a.lddw_dirty_pcs.clear();
+    a.lddw_sentinels_marked = false;
     a.block_entries.clear();
     a.fault_sites.clear();
     a.batch_spans.clear();
@@ -967,8 +993,9 @@ struct FastEmitter {
     rce_block_limit: usize,
     rce_has_bypass: bool,
     /// Per-register constant offset relative to `rce_base_reg` / `rce_base_reg2` (`STACK_OFF_UNKNOWN` if not alias).
-    rce_alias0: [i32; 10],
-    rce_alias1: [i32; 10],
+    /// Index 10 is used in sBPF v2/v3 (`!use_host_r10`) for coalesced `[r10 + off]` stack RCE windows!
+    rce_alias0: [i32; 11],
+    rce_alias1: [i32; 11],
     /// Per-block lightweight value-numbering (`vn_reg[r] = (vid, delta)`, `vn_sum[r] = (va, vb, delta)`)
     /// so `find_rce_window` coalesces `r4 = r9 + r2; ldxb [r4]; r2 = r9 + (r2+1); ldxb [r2]` into 1 RCE!
     vn_next: u16,
@@ -1196,8 +1223,8 @@ impl FastEmitter {
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
-            rce_alias0: [STACK_OFF_UNKNOWN; 10],
-            rce_alias1: [STACK_OFF_UNKNOWN; 10],
+            rce_alias0: [STACK_OFF_UNKNOWN; 11],
+            rce_alias1: [STACK_OFF_UNKNOWN; 11],
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
@@ -1298,8 +1325,8 @@ impl FastEmitter {
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
-            rce_alias0: [STACK_OFF_UNKNOWN; 10],
-            rce_alias1: [STACK_OFF_UNKNOWN; 10],
+            rce_alias0: [STACK_OFF_UNKNOWN; 11],
+            rce_alias1: [STACK_OFF_UNKNOWN; 11],
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
@@ -1400,8 +1427,8 @@ impl FastEmitter {
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
-            rce_alias0: [STACK_OFF_UNKNOWN; 10],
-            rce_alias1: [STACK_OFF_UNKNOWN; 10],
+            rce_alias0: [STACK_OFF_UNKNOWN; 11],
+            rce_alias1: [STACK_OFF_UNKNOWN; 11],
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
@@ -1512,8 +1539,8 @@ impl FastEmitter {
         self.rce_end_pc = 0;
         self.rce_block_limit = 0;
         self.rce_has_bypass = false;
-        self.rce_alias0 = [STACK_OFF_UNKNOWN; 10];
-        self.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
+        self.rce_alias0 = [STACK_OFF_UNKNOWN; 11];
+        self.rce_alias1 = [STACK_OFF_UNKNOWN; 11];
         self.vn_reset();
         self.rce_v0 = (VN_NONE, 0);
         self.rce_v1 = (VN_NONE, 0);
@@ -5113,15 +5140,27 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     ]);
     for &(is_store, span_m1, lbl) in &[
         (false, 7, LBL_RCE_R_7),
+        (false, 11, LBL_RCE_R_11),
         (false, 15, LBL_RCE_R_15),
         (false, 23, LBL_RCE_R_23),
         (false, 31, LBL_RCE_R_31),
         (false, 39, LBL_RCE_R_39),
+        (false, 47, LBL_RCE_R_47),
+        (false, 55, LBL_RCE_R_55),
+        (false, 63, LBL_RCE_R_63),
+        (false, 71, LBL_RCE_R_71),
+        (false, 87, LBL_RCE_R_87),
         (true, 7, LBL_RCE_W_7),
+        (true, 11, LBL_RCE_W_11),
         (true, 15, LBL_RCE_W_15),
         (true, 23, LBL_RCE_W_23),
         (true, 31, LBL_RCE_W_31),
         (true, 39, LBL_RCE_W_39),
+        (true, 47, LBL_RCE_W_47),
+        (true, 55, LBL_RCE_W_55),
+        (true, 63, LBL_RCE_W_63),
+        (true, 71, LBL_RCE_W_71),
+        (true, 87, LBL_RCE_W_87),
     ] {
         emit_rce_resolve_span_fast_hot(e, is_store, span_m1, lbl);
     }
@@ -6233,7 +6272,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     e.rax_fixed_slot = 0xFF;
     e.vn_kill(dst);
-    if (src as usize) < 10 && e.rce_alias0[src as usize] != STACK_OFF_UNKNOWN {
+    if (src as usize) < 11 && e.rce_alias0[src as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_load_rax(w, xd, (off as i32) + e.rce_alias0[src as usize] - e.rce_min_off);
         }
@@ -6248,7 +6287,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         }
         return;
     }
-    if (src as usize) < 10 && e.rce_alias1[src as usize] != STACK_OFF_UNKNOWN {
+    if (src as usize) < 11 && e.rce_alias1[src as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_load_rdx(w, xd, (off as i32) + e.rce_alias1[src as usize] - e.rce_min_off2);
         }
@@ -6370,7 +6409,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         }
         return;
     }
-    if (dst as usize) < 10 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
+    if (dst as usize) < 11 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_store_rax(w, map_reg(src), (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off);
         }
@@ -6380,7 +6419,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         }
         return;
     }
-    if (dst as usize) < 10 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
+    if (dst as usize) < 11 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_store_rdx(w, map_reg(src), (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2);
         }
@@ -6457,7 +6496,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         }
         return;
     }
-    if (dst as usize) < 10 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
+    if (dst as usize) < 11 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_store_imm_rax(w, (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off, imm);
         }
@@ -6467,7 +6506,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         }
         return;
     }
-    if (dst as usize) < 10 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
+    if (dst as usize) < 11 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
         unsafe {
             e.fast_store_imm_rdx(w, (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2, imm);
         }
@@ -9328,14 +9367,17 @@ fn find_rce_window(
 
     let (o0, d0, s0, off0, _, _) = read_raw_insn(text, start_pc);
     let (is_ld0, is_st0, base_r, ld_dst0, mo0, w0) = decode_mem_meta(ver, o0, d0, s0, off0)?;
-    if base_r >= 10 {
+    // Pass 21A: Allow `r10` (`base_r == 10`) as an RCE base when `!host_r10` (sBPF v2/v3
+    // `manual_stack_frame_bump` or non-stack-fast mode), coalescing `[r10 + off]` stack
+    // spill/reload clusters into a single bounds check instead of N `LBL_MEM_*` calls!
+    if base_r >= 10 && (base_r != 10 || host_r10) {
         return None;
     }
     if static_stack_rbp_off(cfg, e, base_r, mo0, w0).is_some() {
         return None;
     }
     let is_stx0 = is_st0 && ((o0 & 0x07) == 0x03 || (ver.move_mem_classes() && (o0 & 0x0F) == 0x0F));
-    if (is_stx0 && s0 >= 10) || (is_ld0 && ld_dst0 == base_r) {
+    if (is_stx0 && s0 >= 10) || (is_ld0 && (ld_dst0 == base_r || ld_dst0 >= 10)) {
         return None;
     }
 
@@ -9354,30 +9396,39 @@ fn find_rce_window(
     let mut num_dirty_checks = 0u8;
     let mut v1_id = VN_NONE;
     let mut v1_off = 0i32;
-    let sum0 = vn_sum[base_r as usize];
+    let sum0 = if base_r < 10 {
+        vn_sum[base_r as usize]
+    } else {
+        (VN_NONE, VN_NONE, 0)
+    };
     let mut sum1 = (VN_NONE, VN_NONE, 0i32);
 
     let mut min_off = mo0 as i64;
     let mut max_end = (mo0 as i64) + (w0.bytes() as i64);
     let mut needs_write = is_st0;
     let mut cnt0 = 1u32;
-    let mut alias0 = [STACK_OFF_UNKNOWN; 10];
-    let (v0_id, v0_off) = vn_reg[base_r as usize];
-    for r in 0..10 {
-        if vn_reg[r].0 == v0_id {
-            if let Some(d) = vn_reg[r].1.checked_sub(v0_off) {
-                if (-32768..=32767).contains(&d) {
-                    alias0[r] = d;
+    let mut alias0 = [STACK_OFF_UNKNOWN; 11];
+    let (v0_id, v0_off) = if base_r < 10 {
+        let (vid, voff) = vn_reg[base_r as usize];
+        for r in 0..10 {
+            if vn_reg[r].0 == vid {
+                if let Some(d) = vn_reg[r].1.checked_sub(voff) {
+                    if (-32768..=32767).contains(&d) {
+                        alias0[r] = d;
+                    }
                 }
-            }
-        } else if sum0.0 != VN_NONE && vn_sum[r].0 == sum0.0 && vn_sum[r].1 == sum0.1 {
-            if let Some(d) = vn_sum[r].2.checked_sub(sum0.2) {
-                if (-32768..=32767).contains(&d) {
-                    alias0[r] = d;
+            } else if sum0.0 != VN_NONE && vn_sum[r].0 == sum0.0 && vn_sum[r].1 == sum0.1 {
+                if let Some(d) = vn_sum[r].2.checked_sub(sum0.2) {
+                    if (-32768..=32767).contains(&d) {
+                        alias0[r] = d;
+                    }
                 }
             }
         }
-    }
+        (vid, voff)
+    } else {
+        (VN_NONE, 0)
+    };
     alias0[base_r as usize] = 0;
 
     let mut base_r2 = 0xFFu8;
@@ -9385,7 +9436,7 @@ fn find_rce_window(
     let mut max_end2 = 0i64;
     let mut needs_write2 = false;
     let mut cnt1 = 0u32;
-    let mut alias1 = [STACK_OFF_UNKNOWN; 10];
+    let mut alias1 = [STACK_OFF_UNKNOWN; 11];
 
     let mut bypass_cnt = 0u32;
     let mut bypass_snap_end = start_pc + 1;
@@ -9631,7 +9682,10 @@ fn find_rce_window(
                 steps += 1;
                 continue;
             }
-            if (br as usize) < 10 && alias0[br as usize] != STACK_OFF_UNKNOWN {
+            if is_ld && ld_dst >= 10 {
+                break;
+            }
+            if (br as usize) < 11 && alias0[br as usize] != STACK_OFF_UNKNOWN {
                 let aoff = alias0[br as usize] as i64;
                 let eo = aoff + (mo as i64);
                 let ee = eo + (w.bytes() as i64);
@@ -9663,7 +9717,7 @@ fn find_rce_window(
                 steps += 1;
                 continue;
             }
-            if (br as usize) < 10 && alias1[br as usize] != STACK_OFF_UNKNOWN {
+            if (br as usize) < 11 && alias1[br as usize] != STACK_OFF_UNKNOWN {
                 let aoff = alias1[br as usize] as i64;
                 let eo = aoff + (mo as i64);
                 let ee = eo + (w.bytes() as i64);
@@ -9695,7 +9749,11 @@ fn find_rce_window(
                 steps += 1;
                 continue;
             }
-            if br < 10 && base_r2 == 0xFF && bypass_cnt == 0 && (written_mask & (1u16 << br)) == 0 {
+            if (br < 10 || (br == 10 && !host_r10))
+                && base_r2 == 0xFF
+                && bypass_cnt == 0
+                && (written_mask & (1u16 << br)) == 0
+            {
                 // First access to a second unmodified base register: snapshot 1-base state!
                 snap_end = last_mem_end;
                 snap_cnt0 = cnt0;
@@ -9706,24 +9764,30 @@ fn find_rce_window(
                 snap_sa_max = stack_alias_max;
                 snap_dc = num_dirty_checks;
                 base_r2 = br;
-                sum1 = vn_sum[br as usize];
-                let (v1_i, v1_o) = vn_reg[br as usize];
-                v1_id = v1_i;
-                v1_off = v1_o;
-                for r in 0..10 {
-                    if vn_reg[r].0 == v1_id {
-                        if let Some(d) = vn_reg[r].1.checked_sub(v1_off) {
-                            if (-32768..=32767).contains(&d) {
-                                alias1[r] = d;
+                if br < 10 {
+                    sum1 = vn_sum[br as usize];
+                    let (v1_i, v1_o) = vn_reg[br as usize];
+                    v1_id = v1_i;
+                    v1_off = v1_o;
+                    for r in 0..10 {
+                        if vn_reg[r].0 == v1_id {
+                            if let Some(d) = vn_reg[r].1.checked_sub(v1_off) {
+                                if (-32768..=32767).contains(&d) {
+                                    alias1[r] = d;
+                                }
                             }
-                        }
-                    } else if sum1.0 != VN_NONE && vn_sum[r].0 == sum1.0 && vn_sum[r].1 == sum1.1 {
-                        if let Some(d) = vn_sum[r].2.checked_sub(sum1.2) {
-                            if (-32768..=32767).contains(&d) {
-                                alias1[r] = d;
+                        } else if sum1.0 != VN_NONE && vn_sum[r].0 == sum1.0 && vn_sum[r].1 == sum1.1 {
+                            if let Some(d) = vn_sum[r].2.checked_sub(sum1.2) {
+                                if (-32768..=32767).contains(&d) {
+                                    alias1[r] = d;
+                                }
                             }
                         }
                     }
+                } else {
+                    sum1 = (VN_NONE, VN_NONE, 0);
+                    v1_id = VN_NONE;
+                    v1_off = 0;
                 }
                 alias1[br as usize] = 0;
                 min_off2 = mo as i64;
@@ -11364,7 +11428,7 @@ fn emit_block_body(
         {
             let opc1 = unsafe { *text_ptr.add((cur + 1) * 8) };
             let regs0 = unsafe { *text_ptr.add(cur * 8 + 1) };
-            let is_r10_mem = if !cfg.version.move_mem_classes() {
+            let is_r10_mem = if use_host_r10(cfg, e.use_stack_fast) && !cfg.version.move_mem_classes() {
                 let cls0 = opc0 & 0x07;
                 if cls0 == 0x01 { (regs0 >> 4) == 10 } else { (regs0 & 0x0F) == 10 }
             } else {
@@ -11478,7 +11542,20 @@ fn emit_block_body(
                                       cnt: &mut usize| -> (i32, bool) {
                     e.reserve_hot(64);
                     unsafe {
-                        if min_off != 0 && min_off >= i32::MIN as i64 && min_off <= i32::MAX as i64 {
+                        if base_r == 10 {
+                            // Pass 21A: sBPF v2/v3 `!host_r10` stores canonical VM `r10` directly
+                            // in `[rbp + HOST_R10_RBP_OFF]` (0 `stack_bias` subtraction!).
+                            e.fast_load_rbp(MemWidth::B8, Reg::Rax, HOST_R10_RBP_OFF);
+                            if min_off != 0 && min_off >= i32::MIN as i64 && min_off <= i32::MAX as i64 {
+                                e.fast_lea_disp64(Reg::Rax, Reg::Rax, min_off as i32);
+                            } else if min_off < 0 {
+                                e.fast_imm32(1, 0x81, 5, Reg::Rax, (-min_off) as i32);
+                                let po = (e.hot.len() + 2) as u32;
+                                e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                                patches[*cnt] = po;
+                                *cnt += 1;
+                            }
+                        } else if min_off != 0 && min_off >= i32::MIN as i64 && min_off <= i32::MAX as i64 {
                             // 1-insn `lea rax, [base_r + min_off]` for BOTH positive AND negative `min_off`
                             // (saves 2 insns + 1 branch!). Sound without `jb` (proved in
                             // `Tier2RceLeafProofs.rce_lea_pos_wrap_slot0` & `rce_lea_neg_wrap_sound`):
@@ -11623,29 +11700,34 @@ fn emit_block_body(
                 for i in 0..(win.num_dirty_checks as usize) {
                     e.rce_dirty_offs[i] = win.dirty_checks[i].0;
                 }
-                e.rce_alias0 = [STACK_OFF_UNKNOWN; 10];
-                e.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
-                e.rce_sum0 = e.vn_sum[win.base_r as usize];
-                let (v0_id, v0_off) = e.vn_reg[win.base_r as usize];
-                e.rce_v0 = (v0_id, v0_off);
+                e.rce_alias0 = [STACK_OFF_UNKNOWN; 11];
+                e.rce_alias1 = [STACK_OFF_UNKNOWN; 11];
                 e.rce_v1 = (VN_NONE, 0);
-                for r in 0..10 {
-                    if e.vn_reg[r].0 == v0_id {
-                        if let Some(d) = e.vn_reg[r].1.checked_sub(v0_off) {
-                            if (-32768..=32767).contains(&d) {
-                                e.rce_alias0[r] = d;
+                if win.base_r < 10 {
+                    e.rce_sum0 = e.vn_sum[win.base_r as usize];
+                    let (v0_id, v0_off) = e.vn_reg[win.base_r as usize];
+                    e.rce_v0 = (v0_id, v0_off);
+                    for r in 0..10 {
+                        if e.vn_reg[r].0 == v0_id {
+                            if let Some(d) = e.vn_reg[r].1.checked_sub(v0_off) {
+                                if (-32768..=32767).contains(&d) {
+                                    e.rce_alias0[r] = d;
+                                }
                             }
-                        }
-                    } else if e.rce_sum0.0 != VN_NONE
-                        && e.vn_sum[r].0 == e.rce_sum0.0
-                        && e.vn_sum[r].1 == e.rce_sum0.1
-                    {
-                        if let Some(d) = e.vn_sum[r].2.checked_sub(e.rce_sum0.2) {
-                            if (-32768..=32767).contains(&d) {
-                                e.rce_alias0[r] = d;
+                        } else if e.rce_sum0.0 != VN_NONE
+                            && e.vn_sum[r].0 == e.rce_sum0.0
+                            && e.vn_sum[r].1 == e.rce_sum0.1
+                        {
+                            if let Some(d) = e.vn_sum[r].2.checked_sub(e.rce_sum0.2) {
+                                if (-32768..=32767).contains(&d) {
+                                    e.rce_alias0[r] = d;
+                                }
                             }
                         }
                     }
+                } else {
+                    e.rce_sum0 = (VN_NONE, VN_NONE, 0);
+                    e.rce_v0 = (VN_NONE, 0);
                 }
                 e.rce_alias0[win.base_r as usize] = 0;
                 if win.base_r2 < 10 {
@@ -11671,6 +11753,9 @@ fn emit_block_body(
                         }
                     }
                     e.rce_alias1[win.base_r2 as usize] = 0;
+                } else if win.base_r2 == 10 {
+                    e.rce_sum1 = (VN_NONE, VN_NONE, 0);
+                    e.rce_alias1[10] = 0;
                 } else {
                     e.rce_sum1 = (VN_NONE, VN_NONE, 0);
                 }
@@ -11929,7 +12014,7 @@ fn emit_block_body(
                                     && ((o1 & 0x07) == 0x03
                                         || (cfg.version.move_mem_classes() && (o1 & 0x0F) == 0x0F));
                                 let non_faulting = static_stack_rbp_off(cfg, e, br, mo, w).is_some()
-                                    || ((br as usize) < 10
+                                    || ((br as usize) < 11
                                         && (e.rce_alias0[br as usize] != STACK_OFF_UNKNOWN
                                             || e.rce_alias1[br as usize] != STACK_OFF_UNKNOWN));
                                 if is_stx
@@ -11996,7 +12081,7 @@ fn emit_block_body(
                         if let Some((is_ld, _, br, ld_dst, mo, w)) =
                             decode_mem_meta(cfg.version, opc, dst, src, o16)
                         {
-                            let is_rce0 = (br as usize) < 10
+                            let is_rce0 = (br as usize) < 11
                                 && e.rce_alias0[br as usize] != STACK_OFF_UNKNOWN;
                             let is_sstack = static_stack_rbp_off(cfg, e, br, mo, w).is_some();
                             if !is_rce0 && !is_sstack {
@@ -12059,8 +12144,8 @@ fn emit_block_body(
                 e.rce_stack_alias_min = 0;
                 e.rce_stack_alias_max = 0;
                 e.rce_dirty_len = 0;
-                e.rce_alias0 = [STACK_OFF_UNKNOWN; 10];
-                e.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
+                e.rce_alias0 = [STACK_OFF_UNKNOWN; 11];
+                e.rce_alias1 = [STACK_OFF_UNKNOWN; 11];
                 e.rce_sum0 = (VN_NONE, VN_NONE, 0);
                 e.rce_sum1 = (VN_NONE, VN_NONE, 0);
                 let saved_fast_stack_off = e.stack_reg_off;
@@ -16521,6 +16606,9 @@ struct LazySbpfArena {
     dirty_pcs: Vec<usize>,
     /// `LDDW` second-slot PCs holding `LDDW_SECOND_SLOT_SENTINEL` in `pc_offsets` (cleared on pool release).
     lddw_dirty_pcs: Vec<usize>,
+    /// True once `LDDW_SECOND_SLOT_SENTINEL` entries have been populated in `pc_offsets`
+    /// (deferred lazily until the first `callx` block is compiled; Pass 21C).
+    lddw_sentinels_marked: bool,
     /// `(arena_rel_hot_off, start_pc, insn_count)` strictly increasing by `arena_rel_hot_off`.
     block_entries: Vec<(u32, u32, u32)>,
     /// Exact `(arena_rel_ret_off, fault_pc, step_idx, block_ic)` recorded during lazy batch emission.
@@ -16564,21 +16652,9 @@ impl LazySbpfArena {
             this.preamble_cfg = None;
             this.preamble_len = 0;
         }
-        // HIGH-1(c): Mark every `LDDW` second slot with `LDDW_SECOND_SLOT_SENTINEL` so
-        // `LBL_CALL_REG_HELPER` rejects `callx` into an `LDDW` upper slot BEFORE pushing a frame!
-        if !cfg.version.disable_lddw() {
-            let mut p = 0usize;
-            while p < num_slots {
-                if text[p * 8] == 0x18 && p + 1 < num_slots {
-                    this.pc_offsets[p + 1]
-                        .store(LDDW_SECOND_SLOT_SENTINEL, std::sync::atomic::Ordering::Relaxed);
-                    this.lddw_dirty_pcs.push(p + 1);
-                    p += 2;
-                } else {
-                    p += 1;
-                }
-            }
-        }
+        // Pass 21C: Do NOT eagerly scan all `num_slots` for `LDDW` second slots on lazy load;
+        // `compile_region_batch` populates `LDDW_SECOND_SLOT_SENTINEL` lazily once the first
+        // `callx` (`0x8d`) block is compiled, and `lazy_compile_cb` checks O(1) backward parity!
         match this.compile_region_batch(
             cfg,
             start_pc,
@@ -16719,6 +16795,7 @@ impl LazySbpfArena {
                 queue.push_back((start_pc, 0u8, true));
             }
             let mut total_insns = 0usize;
+            let mut batch_has_callx = false;
 
             // Pass 1: Fast LUT-accelerated trace discovery + Ball-Larus panic/early-exit skip.
             while let Some((b_start, call_depth, is_uncond)) = queue.pop_front() {
@@ -16863,6 +16940,7 @@ impl LazySbpfArena {
                                 }
                             }
                         } else if opc == 0x8d {
+                            batch_has_callx = true;
                             if next_pc < n
                                 && (load_pc_off(&self.pc_offsets, next_pc) as i32) <= 0
                                 && (seen_gen[next_pc] & !0xFF) != gen_tag
@@ -17397,6 +17475,28 @@ impl LazySbpfArena {
                 self.fault_sites
                     .push((batch_hot_end + local_off, fpc, st, ic));
             }
+            // Pass 21C: Populate `LDDW_SECOND_SLOT_SENTINEL` in `pc_offsets` lazily only once
+            // a batch actually compiles a `callx` (`0x8d`) instruction, BEFORE release-publishing
+            // the batch so `LBL_CALL_REG_HELPER` always rejects `callx` into any `LDDW` upper slot!
+            if batch_has_callx && !self.lddw_sentinels_marked && !disable_lddw {
+                let mut p = 0usize;
+                while p < n {
+                    if text[p * 8] == 0x18 && p + 1 < n {
+                        let prev = load_pc_off(&self.pc_offsets, p + 1);
+                        if prev == 0 {
+                            self.pc_offsets[p + 1].store(
+                                LDDW_SECOND_SLOT_SENTINEL,
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            self.lddw_dirty_pcs.push(p + 1);
+                        }
+                        p += 2;
+                    } else {
+                        p += 1;
+                    }
+                }
+                self.lddw_sentinels_marked = true;
+            }
             for (idx, &b_start) in leaders.iter().enumerate() {
                 let abs_off = batch_base_off + block_hot_offs[idx];
                 let prev = load_pc_off(&self.pc_offsets, b_start);
@@ -17409,6 +17509,9 @@ impl LazySbpfArena {
             }
             if dual_mapped {
                 for &(hot_patch_off, target_pc) in &e.lazy_batch_pending_edges {
+                    if is_lddw_second_slot_in_text(ver, text, target_pc) {
+                        continue;
+                    }
                     let cur = load_pc_off(&self.pc_offsets, target_pc);
                     if cur != LDDW_SECOND_SLOT_SENTINEL && (cur as i32) <= 0 {
                         let node_idx = self.pending_nodes.len() as u32;
@@ -17492,7 +17595,9 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
         return 0;
     };
     let existing = lazy.pc_offsets[pc].load(std::sync::atomic::Ordering::Acquire);
-    if existing == LDDW_SECOND_SLOT_SENTINEL {
+    if existing == LDDW_SECOND_SLOT_SENTINEL
+        || is_lddw_second_slot_in_text(env.prog.cfg.version, env.text, pc)
+    {
         return 0;
     }
     if (existing as i32) > 0 {
@@ -17516,12 +17621,31 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
     }
 }
 
+/// Pass 21C: O(1) on-demand `LDDW` second-slot check via backward `0x18` run parity.
+/// Proved 100% equivalent to forward full-text scanning in
+/// `LeanSvmJit/Tier2RceLeafProofs.lean::r21_lddw_second_slot_backward_parity_exact`!
+#[inline]
+fn is_lddw_second_slot_in_text(ver: Version, text: &[u8], pc: usize) -> bool {
+    if ver.disable_lddw() || pc == 0 {
+        return false;
+    }
+    let num_slots = text.len() / 8;
+    if pc >= num_slots {
+        return false;
+    }
+    let mut run = 0usize;
+    let mut i = pc;
+    while i > 0 && text[(i - 1) * 8] == 0x18 {
+        run += 1;
+        i -= 1;
+    }
+    (run & 1) == 1
+}
+
 /// Complete compiled `solana-sbpf` program backed by `lean-svm-jit` x86-64 machine code.
 pub struct SbpfCompiledProgram {
     cfg: SbpfCompileConfig,
     num_slots: usize,
-    /// 1-bit per instruction slot marking `LDDW` second slots (empty when `disable_lddw()`).
-    lddw_second_slots: Vec<u64>,
     owned_text: Option<Box<[u8]>>,
     eager_unit: Option<AssembledUnit>,
     lazy_arena: Mutex<Option<LazySbpfArena>>,
@@ -17610,14 +17734,6 @@ impl SbpfCompiledProgram {
     /// returns `Some(target_u64)` (e.g. direct 64-bit `BuiltinFunction` pointer) baked directly
     /// into emitted `movabs rax, target_u64` at every syscall site, eliminating per-call runtime
     /// `FunctionRegistry::lookup_by_key` overhead!
-    #[inline(always)]
-    fn is_lddw_second_slot(&self, pc: usize) -> bool {
-        if self.lddw_second_slots.is_empty() {
-            return false;
-        }
-        get_bit(&self.lddw_second_slots, pc)
-    }
-
     pub fn compile_borrowed_with_resolved_syscalls(
         cfg: SbpfCompileConfig,
         text: &[u8],
@@ -17627,28 +17743,10 @@ impl SbpfCompiledProgram {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
-        let lddw_second_slots = if !cfg.version.disable_lddw() && num_slots > 0 {
-            let mut bits = vec![0u64; (num_slots + 63) / 64];
-            let mut has_any = false;
-            let mut p = 0usize;
-            while p < num_slots {
-                if text[p * 8] == 0x18 && p + 1 < num_slots {
-                    set_bit(&mut bits, p + 1);
-                    has_any = true;
-                    p += 2;
-                } else {
-                    p += 1;
-                }
-            }
-            if has_any { bits } else { Vec::new() }
-        } else {
-            Vec::new()
-        };
         if lazy || num_slots == 0 {
             return Ok(Self {
                 cfg,
                 num_slots,
-                lddw_second_slots,
                 owned_text: None,
                 eager_unit: None,
                 lazy_arena: Mutex::new(None),
@@ -19136,7 +19234,6 @@ impl SbpfCompiledProgram {
         let prog = Self {
             cfg,
             num_slots,
-            lddw_second_slots,
             owned_text: None,
             eager_unit: Some(eager_unit),
             lazy_arena: Mutex::new(None),
@@ -19251,15 +19348,27 @@ impl SbpfCompiledProgram {
             (LBL_RCE_RESOLVE_W, "RCE_RESOLVE_W"),
             (LBL_RCE_MISS_RET, "RCE_MISS_RET"),
             (LBL_RCE_R_7, "RCE_R_7"),
+            (LBL_RCE_R_11, "RCE_R_11"),
             (LBL_RCE_R_15, "RCE_R_15"),
             (LBL_RCE_R_23, "RCE_R_23"),
             (LBL_RCE_R_31, "RCE_R_31"),
             (LBL_RCE_R_39, "RCE_R_39"),
+            (LBL_RCE_R_47, "RCE_R_47"),
+            (LBL_RCE_R_55, "RCE_R_55"),
+            (LBL_RCE_R_63, "RCE_R_63"),
+            (LBL_RCE_R_71, "RCE_R_71"),
+            (LBL_RCE_R_87, "RCE_R_87"),
             (LBL_RCE_W_7, "RCE_W_7"),
+            (LBL_RCE_W_11, "RCE_W_11"),
             (LBL_RCE_W_15, "RCE_W_15"),
             (LBL_RCE_W_23, "RCE_W_23"),
             (LBL_RCE_W_31, "RCE_W_31"),
             (LBL_RCE_W_39, "RCE_W_39"),
+            (LBL_RCE_W_47, "RCE_W_47"),
+            (LBL_RCE_W_55, "RCE_W_55"),
+            (LBL_RCE_W_63, "RCE_W_63"),
+            (LBL_RCE_W_71, "RCE_W_71"),
+            (LBL_RCE_W_87, "RCE_W_87"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -19813,7 +19922,7 @@ impl SbpfCompiledProgram {
                 return Ok(SbpfExitCode::ExecutionOverrun);
             }
             // HIGH-1(c): Reject dispatch into an `LDDW` second slot even in Adhoc/deopt!
-            if self.is_lddw_second_slot(cur_pc) {
+            if is_lddw_second_slot_in_text(self.cfg.version, text, cur_pc) {
                 ctx.next_pc = cur_pc as u64;
                 ctx.exit_code = SbpfExitCode::CallOutsideTextSegment as u32;
                 convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
@@ -20304,15 +20413,27 @@ impl SbpfCompiledProgram {
                 ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
                 ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
                 ("rce_r_7", LBL_RCE_R_7),
+                ("rce_r_11", LBL_RCE_R_11),
                 ("rce_r_15", LBL_RCE_R_15),
                 ("rce_r_23", LBL_RCE_R_23),
                 ("rce_r_31", LBL_RCE_R_31),
                 ("rce_r_39", LBL_RCE_R_39),
+                ("rce_r_47", LBL_RCE_R_47),
+                ("rce_r_55", LBL_RCE_R_55),
+                ("rce_r_63", LBL_RCE_R_63),
+                ("rce_r_71", LBL_RCE_R_71),
+                ("rce_r_87", LBL_RCE_R_87),
                 ("rce_w_7", LBL_RCE_W_7),
+                ("rce_w_11", LBL_RCE_W_11),
                 ("rce_w_15", LBL_RCE_W_15),
                 ("rce_w_23", LBL_RCE_W_23),
                 ("rce_w_31", LBL_RCE_W_31),
                 ("rce_w_39", LBL_RCE_W_39),
+                ("rce_w_47", LBL_RCE_W_47),
+                ("rce_w_55", LBL_RCE_W_55),
+                ("rce_w_63", LBL_RCE_W_63),
+                ("rce_w_71", LBL_RCE_W_71),
+                ("rce_w_87", LBL_RCE_W_87),
             ] {
                 let _ = writeln!(out, "helper={name},{}", h[lbl as usize]);
             }
@@ -20386,15 +20507,27 @@ impl SbpfCompiledProgram {
             ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
             ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
             ("rce_r_7", LBL_RCE_R_7),
+            ("rce_r_11", LBL_RCE_R_11),
             ("rce_r_15", LBL_RCE_R_15),
             ("rce_r_23", LBL_RCE_R_23),
             ("rce_r_31", LBL_RCE_R_31),
             ("rce_r_39", LBL_RCE_R_39),
+            ("rce_r_47", LBL_RCE_R_47),
+            ("rce_r_55", LBL_RCE_R_55),
+            ("rce_r_63", LBL_RCE_R_63),
+            ("rce_r_71", LBL_RCE_R_71),
+            ("rce_r_87", LBL_RCE_R_87),
             ("rce_w_7", LBL_RCE_W_7),
+            ("rce_w_11", LBL_RCE_W_11),
             ("rce_w_15", LBL_RCE_W_15),
             ("rce_w_23", LBL_RCE_W_23),
             ("rce_w_31", LBL_RCE_W_31),
             ("rce_w_39", LBL_RCE_W_39),
+            ("rce_w_47", LBL_RCE_W_47),
+            ("rce_w_55", LBL_RCE_W_55),
+            ("rce_w_63", LBL_RCE_W_63),
+            ("rce_w_71", LBL_RCE_W_71),
+            ("rce_w_87", LBL_RCE_W_87),
         ] {
             let _ = writeln!(out, "helper={name},{}", rel_h(lbl));
         }

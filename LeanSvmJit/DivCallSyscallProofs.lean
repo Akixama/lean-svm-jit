@@ -836,15 +836,27 @@ def parseExtHelpers (helpers : Array (String × Nat)) : ExtHelperOffsets := Id.r
     else if name == "trap_unsupported" then h := { h with trapUnsupported := off }
     else if name == "trap_call_outside" then h := { h with trapCallOutside := off }
     else if name == "rce_r_7" then specs := specs.push (off, 7, false)
+    else if name == "rce_r_11" then specs := specs.push (off, 11, false)
     else if name == "rce_r_15" then specs := specs.push (off, 15, false)
     else if name == "rce_r_23" then specs := specs.push (off, 23, false)
     else if name == "rce_r_31" then specs := specs.push (off, 31, false)
     else if name == "rce_r_39" then specs := specs.push (off, 39, false)
+    else if name == "rce_r_47" then specs := specs.push (off, 47, false)
+    else if name == "rce_r_55" then specs := specs.push (off, 55, false)
+    else if name == "rce_r_63" then specs := specs.push (off, 63, false)
+    else if name == "rce_r_71" then specs := specs.push (off, 71, false)
+    else if name == "rce_r_87" then specs := specs.push (off, 87, false)
     else if name == "rce_w_7" then specs := specs.push (off, 7, true)
+    else if name == "rce_w_11" then specs := specs.push (off, 11, true)
     else if name == "rce_w_15" then specs := specs.push (off, 15, true)
     else if name == "rce_w_23" then specs := specs.push (off, 23, true)
     else if name == "rce_w_31" then specs := specs.push (off, 31, true)
     else if name == "rce_w_39" then specs := specs.push (off, 39, true)
+    else if name == "rce_w_47" then specs := specs.push (off, 47, true)
+    else if name == "rce_w_55" then specs := specs.push (off, 55, true)
+    else if name == "rce_w_63" then specs := specs.push (off, 63, true)
+    else if name == "rce_w_71" then specs := specs.push (off, 71, true)
+    else if name == "rce_w_87" then specs := specs.push (off, 87, true)
   return { h with rceSpecHelpers := specs }
 
 /-- Check whether a decoded `callRel32` target matches an expected helper offset

@@ -1268,8 +1268,24 @@ fn verify_and_report(label: &str, name: &str) {
             ),
         }
     }
+    let lazy_code_bytes: usize = lazy_engine
+        .prog_order
+        .iter()
+        .map(|k| lazy_engine.programs[k].compiled.machine_code_length())
+        .sum();
+    let lz_p = &lazy_engine.profile;
     println!(
-        "  [LAZY ARENA VERIFIED] {label}: {lazy_cu} CU (delta 0 vs Agave), {checked} accounts bit-exact, {lazy_batches} lazy batches"
+        "  [LAZY ARENA VERIFIED] {label}: {lazy_cu} CU (delta 0 vs Agave), {checked} accounts bit-exact, {lazy_batches} lazy batches, {} B code | dyn_x64={} ({:.3}/CU) jcc(t={},nt={}) jmp={} calls={} rets={} lines={} pages={}",
+        lazy_code_bytes,
+        lz_p.total_insns,
+        lz_p.total_insns as f64 / lazy_cu.max(1) as f64,
+        lz_p.taken_jcc,
+        lz_p.not_taken_jcc,
+        lz_p.uncond_jmp,
+        lz_p.total_calls,
+        lz_p.total_rets,
+        lz_p.unique_cl64.len(),
+        lz_p.unique_pg4k.len(),
     );
 
     let p = &engine.profile;
@@ -1308,15 +1324,27 @@ fn verify_and_report(label: &str, name: &str) {
         "RCE_RESOLVE_R",
         "RCE_RESOLVE_W",
         "RCE_R_7",
+        "RCE_R_11",
         "RCE_R_15",
         "RCE_R_23",
         "RCE_R_31",
         "RCE_R_39",
+        "RCE_R_47",
+        "RCE_R_55",
+        "RCE_R_63",
+        "RCE_R_71",
+        "RCE_R_87",
         "RCE_W_7",
+        "RCE_W_11",
         "RCE_W_15",
         "RCE_W_23",
         "RCE_W_31",
         "RCE_W_39",
+        "RCE_W_47",
+        "RCE_W_55",
+        "RCE_W_63",
+        "RCE_W_71",
+        "RCE_W_87",
     ];
     let loop_res_insns: u64 = rce_names
         .iter()

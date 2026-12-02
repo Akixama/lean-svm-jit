@@ -685,4 +685,46 @@ theorem step1_strict_trip_count_sub_exact (iv bound : UInt64)
   have hB : bound.toNat < 2 ^ 64 := bound.toBitVec.isLt
   rw [Nat.add_sub_cancel' (Nat.le_of_lt hLt), Nat.mod_eq_of_lt hB]
 
+/-- **Round 18 Theorem 1 (`r18_signed_step1_sub_jle_exact`):**
+    For any `SignedUpperLt` `step = 1` loop preheader, once `test iv, iv; js slow` proves
+    `0 ≤ iv.toInt`, executing `mov rax, bound; sub rax, iv; jle slow` (Pass 18B, eliminating
+    `test rax, rax; js slow` and replacing `jbe` with signed `jle`) rejects ALL `bound ≤s iv`
+    (including ALL negative `bound < 0 ≤ iv`!) and leaves the exact wrap-free positive trip
+    count `N = bound - iv ∈ [1, 2^63 - 1]` in `rax`! -/
+theorem r18_signed_step1_sub_jle_exact (iv bound : UInt64)
+    (hIvNonNeg : 0 ≤ iv.toBitVec.toInt)
+    (hNotLe : ¬ (bound.toBitVec.toInt ≤ iv.toBitVec.toInt)) :
+    0 < bound.toBitVec.toInt ∧
+    iv.toNat < bound.toNat ∧
+    bound.toNat < 2 ^ 63 ∧
+    (bound - iv).toNat = bound.toNat - iv.toNat ∧
+    1 ≤ (bound - iv).toNat ∧
+    (bound - iv).toNat < 2 ^ 63 := by
+  have hIvLt : iv.toNat < 2 ^ 64 := iv.toBitVec.isLt
+  have hBdLt : bound.toNat < 2 ^ 64 := bound.toBitVec.isLt
+  have hIvInt : iv.toBitVec.toInt =
+      if 2 * iv.toNat < 2 ^ 64 then (iv.toNat : Int) else (iv.toNat : Int) - (2 ^ 64 : Nat) :=
+    BitVec.toInt_eq_toNat_cond iv.toBitVec
+  have hBdInt : bound.toBitVec.toInt =
+      if 2 * bound.toNat < 2 ^ 64 then (bound.toNat : Int) else (bound.toNat : Int) - (2 ^ 64 : Nat) :=
+    BitVec.toInt_eq_toNat_cond bound.toBitVec
+  have hIvNatLt : iv.toNat < 2 ^ 63 := by
+    by_cases h : 2 * iv.toNat < 2 ^ 64
+    · omega
+    · simp only [h, ↓reduceIte] at hIvInt; omega
+  have hIvEq : iv.toBitVec.toInt = (iv.toNat : Int) := by
+    have h2 : 2 * iv.toNat < 2 ^ 64 := by omega
+    simp only [h2, ↓reduceIte] at hIvInt; exact hIvInt
+  have hBdNatLt : bound.toNat < 2 ^ 63 := by
+    by_cases h : 2 * bound.toNat < 2 ^ 64
+    · omega
+    · simp only [h, ↓reduceIte] at hBdInt; omega
+  have hBdEq : bound.toBitVec.toInt = (bound.toNat : Int) := by
+    have h2 : 2 * bound.toNat < 2 ^ 64 := by omega
+    simp only [h2, ↓reduceIte] at hBdInt; exact hBdInt
+  have hLt : iv.toNat < bound.toNat := by omega
+  have hSub : (bound - iv).toNat = bound.toNat - iv.toNat := by
+    rw [UInt64.toNat_sub_of_le bound iv (UInt64.le_iff_toNat_le.mpr (Nat.le_of_lt hLt))]
+  refine ⟨by omega, hLt, hBdNatLt, hSub, by omega, by omega⟩
+
 end LeanSvmJit.Tier3LoopByteCopyProofs

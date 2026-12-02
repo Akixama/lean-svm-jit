@@ -1276,12 +1276,14 @@ fn verify_and_report(label: &str, name: &str) {
         + *p.helper_insns.get("PUSH_R6ONLY").unwrap_or(&0)
         + *p.helper_insns.get("PUSH_NOR69").unwrap_or(&0)
         + *p.helper_insns.get("PUSH_R6STACK").unwrap_or(&0)
-        + *p.helper_insns.get("PUSH_R6R7").unwrap_or(&0);
+        + *p.helper_insns.get("PUSH_R6R7").unwrap_or(&0)
+        + *p.helper_insns.get("PUSH_R6R7R8").unwrap_or(&0);
     let push_leaf_calls = *p.helper_calls.get("PUSH_LEAF").unwrap_or(&0)
         + *p.helper_calls.get("PUSH_R6ONLY").unwrap_or(&0)
         + *p.helper_calls.get("PUSH_NOR69").unwrap_or(&0)
         + *p.helper_calls.get("PUSH_R6STACK").unwrap_or(&0)
-        + *p.helper_calls.get("PUSH_R6R7").unwrap_or(&0);
+        + *p.helper_calls.get("PUSH_R6R7").unwrap_or(&0)
+        + *p.helper_calls.get("PUSH_R6R7R8").unwrap_or(&0);
     let exit_insns = *p.helper_insns.get("EXIT_FRAME").unwrap_or(&0)
         + *p.helper_insns.get("EXIT_INTERNAL").unwrap_or(&0);
     let exit_calls = *p.helper_calls.get("EXIT_FRAME").unwrap_or(&0)

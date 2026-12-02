@@ -723,4 +723,20 @@ theorem mem_b1_sub_no_jb_sound (va vaddr len : UInt64)
     · intro h; omega
     · intro ⟨h1, _⟩; omega
 
+/-- **Round 18 Theorem 2 (`r18_dead_rce_addr_alu_elision_exact`):**
+    Inside a verified active RCE window (where every in-span access is provably non-faulting
+    and served directly from `[hostPtr + disp]` without reading guest register `d`), eliding
+    a pure address-computing `lea d, ...` immediately before a self-overwriting RCE load
+    `ldx* d, [d + off]` produces the bit-exact same register file! -/
+theorem r18_dead_rce_addr_alu_elision_exact {α : Type} [DecidableEq α]
+    (regs : α → UInt64) (d : α) (deadAddr loadedVal : UInt64) :
+    let regsAfterLea := fun k => if k = d then deadAddr else regs k
+    let regsWithLea  := fun k => if k = d then loadedVal else regsAfterLea k
+    let regsElided   := fun k => if k = d then loadedVal else regs k
+    regsWithLea = regsElided := by
+  funext k
+  by_cases hk : k = d
+  · subst hk; simp
+  · simp [hk]
+
 end LeanSvmJit.Tier2RceLeafProofs

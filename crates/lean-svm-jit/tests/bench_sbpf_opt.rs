@@ -6824,3 +6824,319 @@ fn adversarial_round17_shl_stack_const_bool_wrapper_stl_exact() {
         }
     }
 }
+
+/// Round 18 adversarial Eager ≡ LazyArena differential & boundary test:
+/// - Pass 18A + 18F: `CalleeFrameKind::R6R7R8` shrink-wrapping + `Jcc` jumping over cold panic block
+///   (verifies caller `r6..r10` preservation on hot return AND exact `LBL_MATERIALIZE_R6R7R8` on panic!)
+/// - Pass 18B: `SignedUpperLt` `step == 1` `SubRR64 + Jcc(Le)` + 2-stream `out_in_rax` across
+///   positive `[0, 12)`, negative `iv`, negative `bound`, `bound == i64::MIN` signed-overflow edge,
+///   and `iv == bound`
+/// - Pass 18C: Dead RCE address-ALU elision before self-overwriting RCE load (`mov+add+ldx d, [d+0]`)
+/// - Pass 18D: `0b-ii` `post_pc` dead-imm sinking into taken diamond stub (both taken & fallthrough,
+///   positive & negative imm32, exact CU)
+/// - Pass 18E: Redundant `mov64 dst, src` VN & constant elision across superblocks!
+#[test]
+fn adversarial_round18_r6r7r8_loop_rce_diamond_vn_exact() {
+    use lean_svm_jit::sbpf::Version;
+    use lean_svm_jit::sbpf_jit::{
+        tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+    };
+    use lean_svm_jit::syscalls::SYSCALL_HASHES;
+
+    unsafe extern "C" fn abort_tramp(ctx_ptr: u64) -> u32 {
+        let c = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+        c.exit_code = SbpfExitCode::SyscallError as u32;
+        1
+    }
+    unsafe extern "C" fn fail_tramp(_ctx_ptr: u64) -> u32 {
+        1
+    }
+
+    let insn = |opc: u8, dst: u8, src: u8, off: i16, imm: i32| -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = opc;
+        b[1] = (dst & 0x0f) | ((src & 0x0f) << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    };
+    let prog_bytes = |insns: &[[u8; 8]]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(insns.len() * 8);
+        for i in insns {
+            v.extend_from_slice(i);
+        }
+        v
+    };
+    let cfg_v0 = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        stack_frame_size: 4096,
+        max_call_depth: 64,
+        validate_on_compile: false,
+    };
+
+    // ---- 1. Pass 18A + 18F: R6R7R8 callee with Jcc jumping over cold `call abort` block ----
+    {
+        let abort_h = SYSCALL_HASHES.abort;
+        let callee_h = 0x18A0_18F0u32;
+        // Caller (pc 0..9): sets r6..r9 = distinct sentinels, calls callee (pc=10), combines r0+r6+r7+r8+r9, exits
+        // Callee (pc 10..21): writes r6, r7, r8 (NOT r9!), uses [r10-8], Jcc r1 != 0 jumps over cold `call abort`!
+        let text = prog_bytes(&[
+            insn(0xb7, 6, 0, 0, 0x1111),             // 0: r6 = 0x1111
+            insn(0xb7, 7, 0, 0, 0x2222),             // 1: r7 = 0x2222
+            insn(0xb7, 8, 0, 0, 0x3333),             // 2: r8 = 0x3333
+            insn(0xb7, 9, 0, 0, 0x4444),             // 3: r9 = 0x4444
+            insn(0x85, 0, 0, 0, callee_h as i32),    // 4: call callee (pc=10)
+            insn(0x0f, 0, 6, 0, 0),                  // 5: r0 += r6
+            insn(0x0f, 0, 7, 0, 0),                  // 6: r0 += r7
+            insn(0x0f, 0, 8, 0, 0),                  // 7: r0 += r8
+            insn(0x0f, 0, 9, 0, 0),                  // 8: r0 += r9
+            insn(0x95, 0, 0, 0, 0),                  // 9: exit
+            // Callee at pc=10 (R6R7R8 + Jcc over cold abort block!):
+            insn(0x55, 1, 0, 1, 0),                  // 10: jne r1, 0, +1 -> pc=12 (jumps over cold abort!)
+            insn(0x85, 0, 0, 0, abort_h as i32),     // 11: call abort (cold block!)
+            insn(0xbf, 6, 1, 0, 0),                  // 12: r6 = r1
+            insn(0xbf, 7, 1, 0, 0),                  // 13: r7 = r1
+            insn(0x07, 7, 0, 0, 10),                 // 14: r7 += 10
+            insn(0xbf, 8, 7, 0, 0),                  // 15: r8 = r7
+            insn(0x07, 8, 0, 0, 20),                 // 16: r8 += 20
+            insn(0x7b, 10, 8, -8, 0),                // 17: [r10-8] = r8
+            insn(0x79, 0, 10, -8, 0),                // 18: r0 = [r10-8]
+            insn(0x0f, 0, 6, 0, 0),                  // 19: r0 += r6
+            insn(0x0f, 0, 7, 0, 0),                  // 20: r0 += r7
+            insn(0x95, 0, 0, 0, 0),                  // 21: exit (inline R6R7R8!)
+        ]);
+        let is_sys = |h: u32| h == abort_h;
+        let lookup = |h: u32| if h == callee_h { Some(10) } else { None };
+
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(
+            cfg_v0, &text, 0, true, &is_sys, &lookup,
+        )
+        .unwrap();
+        let mut stack = vec![0u8; 64 * 4096];
+
+        // 1a. Hot return path (`r1 = 7`): callee returns 7 + 17 + 37 = 61; caller adds 0x1111+0x2222+0x3333+0x4444
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[1] = 7;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(1000, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, abort_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "18A/F {tag} ok");
+            let exp_r0 = (7 + 17 + 37) + 0x1111 + 0x2222 + 0x3333 + 0x4444;
+            assert_eq!(ctx.regs[0], exp_r0, "18A/F {tag} r0");
+            assert_eq!(ctx.regs[9], 0x4444, "18A/F {tag} r9 preserved");
+            assert_eq!(ctx.cu_remaining, 1000 - 21, "18A/F {tag} exact cu");
+        }
+
+        // 1b. Cold abort path (`r1 = 0`): must materialize canonical R6R7R8 frame before `call abort`!
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[1] = 0;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(1000, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, abort_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::SyscallError, "18A/F cold abort {tag}");
+            assert_eq!(ctx.call_depth, 1, "18A/F cold abort {tag} call_depth");
+            assert_eq!(ctx.frames[0].saved_r9, 0x4444, "18A/F cold abort {tag} materialized saved_r9");
+            assert_eq!(ctx.frames[0].return_pc, 5, "18A/F cold abort {tag} materialized return_pc");
+        }
+    }
+
+    // ---- 2. Pass 18B: SignedUpperLt step=1 (`SubRR64 + Jcc(Le)`) + 2-stream `out_in_rax` ----
+    {
+        // Loop: r1 = iv, r2 = src, r3 = bound, r6 = dst. Copies bytes [r2+r1] -> [r6+r1] while r1 <s r3.
+        let text = prog_bytes(&[
+            insn(0x7d, 1, 3, 7, 0),  // 0: jsge r1, r3, +7 -> exit (pc=8)
+            // Loop header at pc=1:
+            insn(0xbf, 4, 2, 0, 0),  // 1: r4 = r2
+            insn(0x0f, 4, 1, 0, 0),  // 2: r4 += r1
+            insn(0x71, 5, 4, 0, 0),  // 3: r5 = *(u8*)r4
+            insn(0xbf, 4, 6, 0, 0),  // 4: r4 = r6
+            insn(0x0f, 4, 1, 0, 0),  // 5: r4 += r1
+            insn(0x73, 4, 5, 0, 0),  // 6: *(u8*)r4 = r5
+            insn(0x07, 1, 0, 0, 1),  // 7: r1 += 1
+            insn(0xcd, 1, 3, -8, 0), // 8: jslt r1, r3, -8 -> pc=1
+            insn(0xbf, 0, 1, 0, 0),  // 9: r0 = r1
+            insn(0x95, 0, 0, 0, 0),  // 10: exit
+        ]);
+        // Wait: pc=0 jumps +8 to pc=9 (not +7 to pc=8)! Let's use off=8.
+        let mut text = text;
+        text[2..4].copy_from_slice(&8i16.to_le_bytes());
+
+        let is_sys = |_: u32| false;
+        let lookup = |_: u32| None;
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(
+            cfg_v0, &text, 0, true, &is_sys, &lookup,
+        )
+        .unwrap();
+        const SRC_VA: u64 = 0x4_0010_0000;
+        const DST_VA: u64 = 0x4_0020_0000;
+        let mut src_buf = (0u8..64).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect::<Vec<_>>();
+        let mut stack = vec![0u8; 4096];
+
+        // Test: (iv, bound) covering normal fast path, negative iv, negative bound, i64::MIN overflow edge, equal!
+        for &(iv, bound) in &[
+            (0i64, 12i64),
+            (3i64, 15i64),
+            (5i64, 5i64),
+            (2i64, -5i64),
+            (0i64, i64::MIN),
+            (-4i64, 4i64),
+        ] {
+            // For negative iv = -4, shift src/dst base by +8 so [base + iv] stays inside buf!
+            let base_shift: u64 = if iv < 0 { 8 } else { 0 };
+            let mut dst_e = vec![0xAAu8; 64];
+            let mut dst_l = vec![0xAAu8; 64];
+            let mut run_one = |prog: &SbpfCompiledProgram, dst_buf: &mut [u8]| -> (SbpfExitCode, u64, i64) {
+                let mut regs = [0u64; 11];
+                regs[1] = iv as u64;
+                regs[2] = SRC_VA + base_shift;
+                regs[3] = bound as u64;
+                regs[6] = DST_VA + base_shift;
+                regs[10] = 0x2_0000_1000;
+                let mut ctx = SbpfJitContext::new_for_invoke(5000, 0, &regs);
+                ctx.fixed_regions[2] = TlbEntry {
+                    vaddr: 0x2_0000_0000,
+                    read_len: stack.len() as u64,
+                    write_len: stack.len() as u64,
+                    host_ptr: stack.as_mut_ptr() as u64,
+                };
+                ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+                ctx.tlb[tlb_bucket(SRC_VA)] = TlbEntry {
+                    vaddr: SRC_VA,
+                    read_len: src_buf.len() as u64,
+                    write_len: 0,
+                    host_ptr: src_buf.as_mut_ptr() as u64,
+                };
+                ctx.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                    vaddr: DST_VA,
+                    read_len: dst_buf.len() as u64,
+                    write_len: dst_buf.len() as u64,
+                    host_ptr: dst_buf.as_mut_ptr() as u64,
+                };
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, fail_tramp).unwrap()
+                };
+                (rc, ctx.regs[0], ctx.cu_remaining)
+            };
+            let (rc_e, r0_e, cu_e) = run_one(&prog_e, &mut dst_e);
+            let (rc_l, r0_l, cu_l) = run_one(&prog_l, &mut dst_l);
+            assert_eq!(rc_e, SbpfExitCode::Ok, "18B eager ({iv},{bound})");
+            assert_eq!(rc_l, SbpfExitCode::Ok, "18B lazy ({iv},{bound})");
+            assert_eq!(r0_e, r0_l, "18B r0 eager==lazy ({iv},{bound})");
+            assert_eq!(cu_e, cu_l, "18B cu eager==lazy ({iv},{bound})");
+            assert_eq!(dst_e, dst_l, "18B mem eager==lazy ({iv},{bound})");
+            let exp_iters = if iv < bound { (bound - iv) as u64 } else { 0 };
+            assert_eq!(r0_e, (iv as u64).wrapping_add(exp_iters), "18B final iv ({iv},{bound})");
+        }
+    }
+
+    // ---- 3. Pass 18C + 18D + 18E: Dead RCE addr-ALU elision + 0b-ii post_pc sink + VN mov elision ----
+    {
+        // Superblock combining:
+        // - Pass 18C: 3-byte RCE on `r9 + r2..r2+2` where last load is `mov r1, r9; add r1, r3; ldxb r1, [r1+0]`
+        // - Pass 18D: `mov r5, 1; jgt r7, r8, +1; mov r5, 0; mov r6, -7; jne r5, 0, +1; mov r6, r7`
+        // - Pass 18E: `mov r4, r6; mov r6, r4` (redundant VN mov after internal branch!)
+        let text = prog_bytes(&[
+            insn(0xbf, 1, 2, 0, 0),    // 0: r1 = r2
+            insn(0x07, 1, 0, 0, 1),    // 1: r1 = r2 + 1
+            insn(0xbf, 3, 1, 0, 0),    // 2: r3 = r1
+            insn(0x07, 3, 0, 0, 1),    // 3: r3 = r2 + 2
+            insn(0xbf, 4, 9, 0, 0),    // 4: r4 = r9 + r2
+            insn(0x0f, 4, 2, 0, 0),    // 5:
+            insn(0x71, 2, 4, 0, 0),    // 6: r2 = *(u8*)[r9+r2]  (RCE base!)
+            insn(0xbf, 4, 9, 0, 0),    // 7: r4 = r9 + r1
+            insn(0x0f, 4, 1, 0, 0),    // 8:
+            insn(0x71, 0, 4, 0, 0),    // 9: r0 = *(u8*)[r9+r2+1]
+            insn(0xbf, 1, 9, 0, 0),    // 10: r1 = r9 + r3       (Pass 18C: dead RCE addr-ALU!)
+            insn(0x0f, 1, 3, 0, 0),    // 11:
+            insn(0x71, 1, 1, 0, 0),    // 12: r1 = *(u8*)[r1+0]  (self-overwriting RCE load!)
+            insn(0x0f, 0, 2, 0, 0),    // 13: r0 += r2
+            insn(0x0f, 0, 1, 0, 0),    // 14: r0 += r1
+            // Pass 18D: 0b-ii with negative `post_pc` imm32 `-7` sunk into taken stub!
+            insn(0xb7, 5, 0, 0, 1),    // 15: r5 = 1
+            insn(0x2d, 7, 8, 1, 0),    // 16: jgt r7, r8, +1
+            insn(0xb7, 5, 0, 0, 0),    // 17: r5 = 0
+            insn(0xb7, 6, 0, 0, -7),   // 18: r6 = -7 (sunk into taken stub!)
+            insn(0x55, 5, 0, 1, 0),    // 19: jne r5, 0, +1
+            insn(0xbf, 6, 7, 0, 0),    // 20: r6 = r7
+            // Pass 18E: redundant VN mov `mov r4, r6; mov r6, r4` after internal branch!
+            insn(0xbf, 4, 6, 0, 0),    // 21: r4 = r6
+            insn(0xbf, 6, 4, 0, 0),    // 22: r6 = r4 (elided!)
+            insn(0x0f, 0, 6, 0, 0),    // 23: r0 += r6
+            insn(0x95, 0, 0, 0, 0),    // 24: exit
+        ]);
+        let is_sys = |_: u32| false;
+        let lookup = |_: u32| None;
+        let prog_e = SbpfCompiledProgram::compile(cfg_v0, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l = SbpfCompiledProgram::compile_with_mode(
+            cfg_v0, &text, 0, true, &is_sys, &lookup,
+        )
+        .unwrap();
+        const DATA_VA: u64 = 0x4_0030_0000;
+        let mut data = vec![10u8, 20u8, 30u8, 40u8, 50u8, 60u8];
+        let mut stack = vec![0u8; 4096];
+
+        for &(r7, r8, exp_r6, exp_r5, exp_cu_cost) in &[
+            (100u64, 200u64, 100u64, 0u64, 25i64),       // fallthrough: r7 <= r8 -> r6 = 100, r5 = 0, full 25 CU
+            (300u64, 200u64, (-7i64) as u64, 1u64, 23i64), // taken: r7 > r8 -> r6 = -7, r5 = 1, skips 2 insns -> 23 CU
+        ] {
+            for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+                let mut regs = [0u64; 11];
+                regs[2] = 1;
+                regs[7] = r7;
+                regs[8] = r8;
+                regs[9] = DATA_VA;
+                regs[10] = 0x2_0000_1000;
+                let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+                ctx.fixed_regions[2] = TlbEntry {
+                    vaddr: 0x2_0000_0000,
+                    read_len: stack.len() as u64,
+                    write_len: stack.len() as u64,
+                    host_ptr: stack.as_mut_ptr() as u64,
+                };
+                ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+                ctx.tlb[tlb_bucket(DATA_VA)] = TlbEntry {
+                    vaddr: DATA_VA,
+                    read_len: data.len() as u64,
+                    write_len: 0,
+                    host_ptr: data.as_mut_ptr() as u64,
+                };
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, fail_tramp).unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "18C/D/E {tag} ({r7},{r8})");
+                assert_eq!(ctx.regs[5], exp_r5, "18C/D/E {tag} r5 ({r7},{r8})");
+                assert_eq!(ctx.regs[6], exp_r6, "18C/D/E {tag} r6 ({r7},{r8})");
+                assert_eq!(ctx.regs[1], 40, "18C/D/E {tag} r1 loaded byte");
+                assert_eq!(
+                    ctx.regs[0],
+                    (20u64 + 30 + 40).wrapping_add(exp_r6),
+                    "18C/D/E {tag} r0 ({r7},{r8})"
+                );
+                assert_eq!(ctx.cu_remaining, 500 - exp_cu_cost, "18C/D/E {tag} exact cu ({r7},{r8})");
+            }
+        }
+    }
+}

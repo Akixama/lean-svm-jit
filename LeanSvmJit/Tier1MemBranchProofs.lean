@@ -1141,4 +1141,32 @@ theorem r17_static_stack_stl_forward_exact {α : Type} [DecidableEq α]
     exact r17_redundant_const_elision_exact regs rD (mem off) hSlot.symm
   · simp only [hEq, ↓reduceIte, hSlot]
 
+/-- **Round 18 Theorem 3 (`r18_diamond_post_imm_sink_sound`):**
+    In a `0b-ii` `Jcc +1` diamond bool-branch fusion with an interleaved independent
+    `mov64 rP, imm` (`rP ≠ rX`) followed by a skipped pure instruction that unconditionally
+    overwrites `rP ← skipVal` without reading `rP`, sinking `mov rP, imm` into the taken
+    diamond stub (Pass 18D) preserves exact `(rX', rP', cu)` on BOTH taken and fallthrough paths! -/
+theorem r18_diamond_post_imm_sink_sound
+    (cond1 isJeqZero : Bool) (immVal skipVal : UInt64) (cuTotal patLen : Int) :
+    let rxRef : UInt64 := if cond1 then 1 else 0
+    let takenRef : Bool := if isJeqZero then (rxRef == 0) else (rxRef != 0)
+    let rpRef : UInt64 := if takenRef then immVal else skipVal
+    let cuRef : Int := cuTotal - (patLen + 1) + (if cond1 then 1 else 0) + (if takenRef then 1 else 0)
+    let takenJit : Bool := if isJeqZero then !cond1 else cond1
+    let rxJit : UInt64 := if takenJit then (if isJeqZero then 0 else 1) else (if isJeqZero then 1 else 0)
+    let rpJit : UInt64 := if takenJit then immVal else skipVal
+    let cuJit : Int :=
+      cuTotal - (patLen + 1) + (if takenJit then (if isJeqZero then 1 else 2) else (if isJeqZero then 1 else 0))
+    takenJit = takenRef ∧ rxJit = rxRef ∧ rpJit = rpRef ∧ cuJit = cuRef := by
+  cases cond1 <;> cases isJeqZero <;> simp <;> omega
+
+/-- **Round 18 Theorem 4 (`r18_redundant_mov_vn_elision_exact`):**
+    When symbolic value numbering (non-saturated `vn_id < 0xFFFE`) or constant propagation
+    proves `regs dst = regs src`, eliding `mov64 dst, src` (Pass 18E) emits 0 instructions
+    and leaves the entire register file bit-exact! -/
+theorem r18_redundant_mov_vn_elision_exact {α : Type} [DecidableEq α]
+    (regs : α → UInt64) (dst src : α) (hEq : regs dst = regs src) :
+    (fun k => if k = dst then regs src else regs k) = regs :=
+  r17_redundant_const_elision_exact regs dst (regs src) hEq
+
 end LeanSvmJit.Tier1MemBranchProofs

@@ -512,7 +512,7 @@ def CTX_FRAMES_PTR_OFF    : Int32 := 3376
 def HOST_R10_RBP_OFF      : Int32 := -48
 def FRAME_STRIDE          : Int32 := 48
 
-/-- All 6 shrink-wrapped callee frame protocols emitted by `sbpf_jit.rs`. -/
+/-- All 7 shrink-wrapped callee frame protocols emitted by `sbpf_jit.rs`. -/
 inductive FrameProtocol where
   | pureLeafZeroPush
   | pureLeaf
@@ -520,6 +520,7 @@ inductive FrameProtocol where
   | noR69
   | r6Stack
   | r6r7
+  | r6r7r8
   | fullInternal
   | fullRootCheck
   deriving Repr, BEq, DecidableEq
@@ -580,6 +581,9 @@ def execHostExit (ver : Sbpf.Version) (stackFrameSize : Nat)
     | .r6r7 =>
       .inr { st with r6 := top.savedR6, r7 := top.savedR7, r10 := st.r10 - bump,
                      frames := st.frames.pop, pc := top.returnPc }
+    | .r6r7r8 =>
+      .inr { st with r6 := top.savedR6, r7 := top.savedR7, r8 := top.savedR8,
+                     r10 := st.r10 - bump, frames := st.frames.pop, pc := top.returnPc }
     | .fullInternal | .fullRootCheck =>
       .inr { st with r6 := top.savedR6, r7 := top.savedR7, r8 := top.savedR8,
                      r9 := top.savedR9, r10 := top.savedR10,
@@ -606,6 +610,8 @@ def ShrinkWrapCalleeInv (ver : Sbpf.Version) (stackFrameSize : Nat)
     st.r7 = top.savedR7 ∧ st.r8 = top.savedR8 ∧ st.r9 = top.savedR9 ∧ st.r10 = top.savedR10 + bump
   | .r6r7 =>
     st.r8 = top.savedR8 ∧ st.r9 = top.savedR9 ∧ st.r10 = top.savedR10 + bump
+  | .r6r7r8 =>
+    st.r9 = top.savedR9 ∧ st.r10 = top.savedR10 + bump
   | .fullInternal | .fullRootCheck => True
 
 /-- **Theorem (`internalCall_preserves_rbp_and_depth`):**
@@ -669,6 +675,7 @@ theorem exit_epilogue_protocol_sound (ver : Sbpf.Version) (stackFrameSize : Nat)
     · rcases hI with ⟨h6, h7, h8, h9, h10⟩; simp [h6, h7, h8, h9, h10]
     · rcases hI with ⟨h7, h8, h9, h10⟩; simp [h7, h8, h9, h10]
     · rcases hI with ⟨h8, h9, h10⟩; simp [h8, h9, h10]
+    · rcases hI with ⟨h9, h10⟩; simp [h9, h10]
     · rfl
     · rfl
 
@@ -801,6 +808,7 @@ structure ExtHelperOffsets where
   pushNoR69       : Nat := 0
   pushR6Stack     : Nat := 0
   pushR6R7        : Nat := 0
+  pushR6R7R8      : Nat := 0
   trapUnsupported : Nat := 0
   trapCallOutside : Nat := 0
   deriving Repr, BEq, DecidableEq, Inhabited
@@ -821,6 +829,7 @@ def parseExtHelpers (helpers : Array (String × Nat)) : ExtHelperOffsets := Id.r
     else if name == "push_nor69" then h := { h with pushNoR69 := off }
     else if name == "push_r6stack" then h := { h with pushR6Stack := off }
     else if name == "push_r6r7" then h := { h with pushR6R7 := off }
+    else if name == "push_r6r7r8" then h := { h with pushR6R7R8 := off }
     else if name == "trap_unsupported" then h := { h with trapUnsupported := off }
     else if name == "trap_call_outside" then h := { h with trapCallOutside := off }
   return h
@@ -831,12 +840,12 @@ def callTargetsHelper (ioff ilen : Nat) (rel : Int32) (helperOff : Nat) : Bool :
   let tgt : Int := (ioff + ilen : Int) + rel.toInt
   if helperOff == 0 then tgt > 0 else tgt == (helperOff : Int)
 
-/-- Check whether `callRel32` targets ANY of the 6 `LBL_PUSH_*` frame-push helpers. -/
+/-- Check whether `callRel32` targets ANY of the 7 `LBL_PUSH_*` frame-push helpers. -/
 def callTargetsAnyPushHelper (ioff ilen : Nat) (rel : Int32) (eh : ExtHelperOffsets) : Bool :=
   let tgt : Int := (ioff + ilen : Int) + rel.toInt
   let anyRecorded :=
     eh.pushFrame != 0 || eh.pushLeaf != 0 || eh.pushR6Only != 0 ||
-    eh.pushNoR69 != 0 || eh.pushR6Stack != 0 || eh.pushR6R7 != 0
+    eh.pushNoR69 != 0 || eh.pushR6Stack != 0 || eh.pushR6R7 != 0 || eh.pushR6R7R8 != 0
   if !anyRecorded then tgt > 0
   else
     (eh.pushFrame != 0 && tgt == (eh.pushFrame : Int)) ||
@@ -844,7 +853,8 @@ def callTargetsAnyPushHelper (ioff ilen : Nat) (rel : Int32) (eh : ExtHelperOffs
     (eh.pushR6Only != 0 && tgt == (eh.pushR6Only : Int)) ||
     (eh.pushNoR69 != 0 && tgt == (eh.pushNoR69 : Int)) ||
     (eh.pushR6Stack != 0 && tgt == (eh.pushR6Stack : Int)) ||
-    (eh.pushR6R7 != 0 && tgt == (eh.pushR6R7 : Int))
+    (eh.pushR6R7 != 0 && tgt == (eh.pushR6R7 : Int)) ||
+    (eh.pushR6R7R8 != 0 && tgt == (eh.pushR6R7R8 : Int))
 
 /-- Map sBPF guest register `0..9` to its pinned x86-64 register (`r10` is `[rbp-48]`;
     `rax`, `rcx`, `rdx` are pure scratch registers). Matches `sbpf_jit.rs::map_reg`. -/
@@ -1487,6 +1497,7 @@ def validateExitEpilogue (blkIdx bo sp lastPc stackFrameSize : Nat) (ver : Sbpf.
   | .ret =>
     let mut k := endIdx - 1
     let mut hasR10Sub := false
+    let mut hasR13Load := false
     let mut hasR12Load := false
     let mut hasRbxLoad := false
     let mut hasFpSub := false
@@ -1497,6 +1508,8 @@ def validateExitEpilogue (blkIdx bo sp lastPc stackFrameSize : Nat) (ver : Sbpf.
         if !ver.manualStackFrameBump && fs.toInt == (stackFrameSize : Int) then
           hasR10Sub := true; k := k - 1
       | _ => pure ()
+    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .r13 .rcx (-32) then
+      hasR13Load := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .r12 .rcx (-40) then
       hasR12Load := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .rbx .rcx (-48) then
@@ -1506,13 +1519,14 @@ def validateExitEpilogue (blkIdx bo sp lastPc stackFrameSize : Nat) (ver : Sbpf.
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .rcx .r15 3376 then
       hasFpLoad := true; k := k - 1
     let proto : FrameProtocol :=
-      if hasR12Load then .r6r7
+      if hasR13Load then .r6r7r8
+      else if hasR12Load then .r6r7
       else if hasRbxLoad && hasR10Sub then .r6Stack
       else if hasRbxLoad then .r6Only
       else if hasR10Sub then .noR69
       else if hasFpSub then .pureLeaf
       else .pureLeafZeroPush
-    if (hasR12Load || hasRbxLoad) && !(hasFpSub && hasFpLoad) then
+    if (hasR13Load || hasR12Load || hasRbxLoad) && !(hasFpSub && hasFpLoad) then
       throw s!"ERR_EXIT_EPILOGUE: block[{blkIdx}] bo={bo} sp={sp} off={eOff} callee-saved restore missing frames_ptr pop"
     return some (k, proto)
   | .jmpRel32 rel =>

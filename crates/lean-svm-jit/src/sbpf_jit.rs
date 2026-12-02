@@ -763,6 +763,12 @@ fn reset_zero_u64(v: &mut Vec<u64>, len: usize) {
     }
 }
 
+/// Sentinel stored in `pc_offsets[pc]` for `LDDW` second slots (strictly outside both compiled
+/// offsets `> 0` and lazy intrusive pending heads `0x8000_0000..0xFFFF_FFFE`). Checked in
+/// `LBL_CALL_REG_HELPER` BEFORE `LBL_PUSH_FRAME_HELPER` so `callx` targeting an `LDDW` second
+/// slot traps with `CallOutsideTextSegment` without pushing a frame!
+const LDDW_SECOND_SLOT_SENTINEL: u32 = u32::MAX;
+
 static LAZY_ARENA_POOL: Mutex<Vec<LazySbpfArena>> = Mutex::new(Vec::new());
 
 fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfCompileError> {
@@ -807,7 +813,9 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         num_slots,
         pc_offsets,
         dirty_pcs: Vec::with_capacity(512),
+        lddw_dirty_pcs: Vec::new(),
         block_entries: Vec::with_capacity(512),
+        fault_sites: Vec::with_capacity(512),
         batch_spans: Vec::with_capacity(64),
         pending_nodes: Vec::with_capacity(1024),
         sym_cache: [SymCacheEntry::EMPTY; 256],
@@ -821,8 +829,13 @@ fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     for &pc in &a.dirty_pcs {
         a.pc_offsets[pc].store(0, std::sync::atomic::Ordering::Relaxed);
     }
+    for &pc in &a.lddw_dirty_pcs {
+        a.pc_offsets[pc].store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     a.dirty_pcs.clear();
+    a.lddw_dirty_pcs.clear();
     a.block_entries.clear();
+    a.fault_sites.clear();
     a.batch_spans.clear();
     a.pending_nodes.clear();
     a.sym_cache.fill(SymCacheEntry::EMPTY);
@@ -880,6 +893,7 @@ thread_local! {
 /// emitted at offset 0 so helper calls resolve backward in place with 0 fixups.
 /// In Lazy trace mode, `cold` holds only 10-byte `LBL_DISPATCH_PC` side-exit stubs for uncompiled
 /// branches/calls (directly backpatched via dual-mapped RW alias in 2 ns once compiled).
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct ColdRceEntry {
     cold_start: u32,
@@ -1036,9 +1050,22 @@ struct FastEmitter {
     /// `LBL_EXIT_HELPER` with `call_depth == 0` check; non-root `Full` blocks jump straight to
     /// `LBL_EXIT_INTERNAL_HELPER` with 0 `mov eax, pc` and 0 `root_exit` branch!).
     is_root_block: bool,
-    /// Specialized callee entry PCs to zero out in `pc_offsets` AFTER static fixups resolve (so
-    /// adversarial `CALL_REG` to a shrink-wrapped entry safely falls back to `Adhoc`!).
+    /// Specialized callee entry & interior PCs to zero out in `pc_offsets` AFTER static fixups
+    /// resolve (so adversarial `CALL_REG` or `ResolveMemFault` resume safely falls back to `Adhoc`!).
     leaf_clear_pcs: Vec<usize>,
+    /// `LDDW` second-slot PCs to mark with `LDDW_SECOND_SLOT_SENTINEL` in `pc_offsets` AFTER
+    /// static fixups resolve so `LBL_CALL_REG_HELPER` rejects them before pushing a frame!
+    lddw_sentinel_pcs: Vec<usize>,
+    /// Exact `(ret_off, fault_pc, step_idx, block_ic)` recorded at emission time for every
+    /// `call LBL_MEM_*` / `call LBL_TRAP_DIV_*_RIP` in `hot` (eliminates `find_fault_pc_in_block` desync!).
+    fault_sites_hot: Vec<(u32, u32, u16, u16)>,
+    /// Same as `fault_sites_hot` for calls emitted while `cold_emit_mode == true` (rebased by `hot_len`).
+    fault_sites_cold: Vec<(u32, u32, u16, u16)>,
+    fault_mark_hot: usize,
+    fault_mark_cold: usize,
+    cur_fault_pc: u32,
+    cur_fault_step: u16,
+    cur_fault_step_bias: u16,
     num_slots: usize,
 }
 
@@ -1213,6 +1240,14 @@ impl FastEmitter {
             callee_body_kind: CalleeFrameKind::Full,
             is_root_block: true,
             leaf_clear_pcs: Vec::new(),
+            lddw_sentinel_pcs: Vec::new(),
+            fault_sites_hot: Vec::with_capacity((num_slots / 8).min(65_536) + 16),
+            fault_sites_cold: Vec::new(),
+            fault_mark_hot: 0,
+            fault_mark_cold: 0,
+            cur_fault_pc: 0,
+            cur_fault_step: 0,
+            cur_fault_step_bias: 0,
             num_slots,
         }
     }
@@ -1307,6 +1342,14 @@ impl FastEmitter {
             callee_body_kind: CalleeFrameKind::Full,
             is_root_block: true,
             leaf_clear_pcs: Vec::new(),
+            lddw_sentinel_pcs: Vec::new(),
+            fault_sites_hot: Vec::with_capacity(8),
+            fault_sites_cold: Vec::new(),
+            fault_mark_hot: 0,
+            fault_mark_cold: 0,
+            cur_fault_pc: 0,
+            cur_fault_step: 0,
+            cur_fault_step_bias: 0,
             num_slots,
         }
     }
@@ -1401,6 +1444,14 @@ impl FastEmitter {
             callee_body_kind: CalleeFrameKind::Full,
             is_root_block: true,
             leaf_clear_pcs: Vec::new(),
+            lddw_sentinel_pcs: Vec::new(),
+            fault_sites_hot: Vec::with_capacity(128),
+            fault_sites_cold: Vec::new(),
+            fault_mark_hot: 0,
+            fault_mark_cold: 0,
+            cur_fault_pc: 0,
+            cur_fault_step: 0,
+            cur_fault_step_bias: 0,
             num_slots: 0,
         }
     }
@@ -1500,7 +1551,53 @@ impl FastEmitter {
         self.callee_body_kind = CalleeFrameKind::Full;
         self.is_root_block = true;
         self.leaf_clear_pcs.clear();
+        self.lddw_sentinel_pcs.clear();
+        self.fault_sites_hot.clear();
+        self.fault_sites_cold.clear();
+        self.fault_mark_hot = 0;
+        self.fault_mark_cold = 0;
+        self.cur_fault_pc = 0;
+        self.cur_fault_step = 0;
+        self.cur_fault_step_bias = 0;
         self.num_slots = num_slots;
+    }
+
+    #[inline(always)]
+    fn begin_fault_block(&mut self) {
+        self.fault_mark_hot = self.fault_sites_hot.len();
+        self.fault_mark_cold = self.fault_sites_cold.len();
+    }
+
+    #[inline(always)]
+    fn record_fault_site(&mut self) {
+        let entry = (
+            self.hot.len() as u32,
+            self.cur_fault_pc,
+            self.cur_fault_step.wrapping_add(self.cur_fault_step_bias),
+            0u16,
+        );
+        if self.cold_emit_mode {
+            self.fault_sites_cold.push(entry);
+        } else {
+            self.fault_sites_hot.push(entry);
+        }
+    }
+
+    #[inline(always)]
+    fn finish_fault_block(&mut self, ic: u32) {
+        let ic16 = ic as u16;
+        for entry in &mut self.fault_sites_hot[self.fault_mark_hot..] {
+            if entry.3 == 0 {
+                entry.3 = ic16;
+            }
+        }
+        for entry in &mut self.fault_sites_cold[self.fault_mark_cold..] {
+            if entry.3 == 0 {
+                entry.3 = ic16;
+            }
+        }
+        self.fault_mark_hot = self.fault_sites_hot.len();
+        self.fault_mark_cold = self.fault_sites_cold.len();
     }
 
     #[inline(always)]
@@ -2805,14 +2902,33 @@ impl FastEmitter {
             self.hot.extend_from_slice(&self.cold);
         }
 
-        // Hide pure-leaf entry PCs from dynamic `pc_offsets` dispatch (`CALL_REG`) AFTER all
-        // static `CALL_IMM` fixups have been resolved, so any adversarial `CALL_REG` targeting a
-        // pure-leaf entry cleanly falls back to `Adhoc` with full `LBL_EXIT_HELPER`!
+        // Hide shrink-wrapped callee entry & interior PCs from dynamic `pc_offsets` dispatch
+        // (`CALL_REG` and `ResolveMemFault` resume) AFTER all static fixups have resolved, so any
+        // dynamic entry into a shrink-wrapped body cleanly runs in `Adhoc` with full canonical frames!
+        // Preserve the pre-clear `(pc, off)` pairs in `hidden_entries` solely for offline Lean
+        // translation validation so hoisted-loop & wrapper block boundaries remain visible.
+        let mut hidden_entries: Vec<(u32, u32)> = Vec::new();
         for &pc in &self.leaf_clear_pcs {
             if pc < self.pc_offsets.len() {
+                let off = self.pc_offsets[pc];
+                if (off as i32) > 0 {
+                    hidden_entries.push((pc as u32, off));
+                }
                 self.pc_offsets[pc] = 0;
             }
         }
+        // Mark `LDDW` second slots with `LDDW_SECOND_SLOT_SENTINEL` AFTER static fixups so
+        // `LBL_CALL_REG_HELPER` rejects `callx` into an `LDDW` upper slot BEFORE pushing a frame!
+        for &pc in &self.lddw_sentinel_pcs {
+            if pc < self.pc_offsets.len() {
+                self.pc_offsets[pc] = LDDW_SECOND_SLOT_SENTINEL;
+            }
+        }
+        for &(cold_off, fpc, st, ic) in &self.fault_sites_cold {
+            self.fault_sites_hot
+                .push((hot_len_u32 + cold_off, fpc, st, ic));
+        }
+        self.fault_sites_hot.sort_unstable_by_key(|x| x.0);
 
         #[cfg(all(target_arch = "x86_64", unix))]
         {
@@ -2822,8 +2938,10 @@ impl FastEmitter {
                 native,
                 hot_len: hot_len_u32,
                 pc_offsets: self.pc_offsets,
+                hidden_entries,
                 block_entries: self.block_entries,
                 cold_rce_entries: self.cold_rce_entries,
+                fault_sites: self.fault_sites_hot,
                 global_offs: self.global_offs,
                 root_reachable: Vec::new(),
                 num_slots: self.num_slots,
@@ -2845,8 +2963,10 @@ impl FastEmitter {
                 bytes,
                 hot_len: hot_len_u32,
                 pc_offsets: self.pc_offsets,
+                hidden_entries,
                 block_entries: self.block_entries,
                 cold_rce_entries: self.cold_rce_entries,
+                fault_sites: self.fault_sites_hot,
                 global_offs: self.global_offs,
                 root_reachable: Vec::new(),
                 num_slots: self.num_slots,
@@ -4051,10 +4171,19 @@ fn detect_callee_frame_kinds(
             }
             // Mark ONLY hot (non-cold) blocks inside `[fs, fe)` with `kind`; in-function cold
             // panic blocks stay `CalleeFrameKind::Full` and materialize on side-exit!
+            // CRITICAL-4: Clear `pc_offsets` for EVERY hot block leader `bs` inside `PureLeaf`
+            // and `R6Only` callees (which omit `r10` frame bump/unbump!) so NEITHER adversarial
+            // `callx` NOR `ResolveMemFault` resume can enter an interior block with a `Full`
+            // bumped-`r10` frame (which would corrupt caller `r10` or double-materialize!).
+            // (`NoR69`, `R6Stack`, `R6R7`, `R6R7R8` save/bump/unbump `r10` canonically and never
+            // modify unsaved `r6..r9`, so they are 100% ABI-compatible with `Full` frames.)
             let mut bi = all_blocks.partition_point(|&(bs, _, _)| bs < fs);
             while bi < all_blocks.len() && all_blocks[bi].0 < fe {
                 let (bs, be, _) = all_blocks[bi];
                 if !get_bit(cold_bits, bs) {
+                    if matches!(kind, CalleeFrameKind::PureLeaf | CalleeFrameKind::R6Only) {
+                        clear_pcs.push(bs);
+                    }
                     for p in bs.max(fs)..be.min(fe) {
                         set_kind4(body_kind_bits, p, kind);
                     }
@@ -5523,22 +5652,58 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
 
     // CallReg helper (expects Rax = return_pc = pc + 1; called via native `call LBL_CALL_REG_HELPER`;
     // tail-jumps to target so callee's `ret` returns directly via hardware RSB to caller!).
+    // HIGH-1: Validate `vaddr >= text_vaddr`, 8-byte alignment `(vaddr - text_vaddr) & 7 == 0`,
+    // `target_pc < num_slots`, AND non-`LDDW` second slot (`pc_offsets[target_pc] != 0xFFFF_FFFF`)
+    // strictly BEFORE `LBL_PUSH_FRAME_HELPER` (matching `SvmStepEquiv.lean:1142-1158` exact trap
+    // priority and clean pre-call state on `CallOutsideTextSegment`!).
     {
+        let trap_outside = e.fresh_local();
+        let skip_lddw_chk = e.fresh_local();
         e.define_hot(LBL_CALL_REG_HELPER);
         e.emit_hot_all(&[
             X64Insn::LeaDisp64(Reg::Rcx, Reg::Rax, -1),
             X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_NEXT_PC_OFF),
-        ]);
-        e.call_hot(LBL_PUSH_FRAME_HELPER);
-        e.emit_hot_all(&[
             X64Insn::Load64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_ADDR_OFF),
             X64Insn::MovImm64(Reg::Rcx, cfg.text_vaddr),
             X64Insn::SubRR64(Reg::Rax, Reg::Rcx),
+        ]);
+        e.jcc_hot(Cond::B, trap_outside);
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::AndImm64(Reg::Rdx, 7),
+        ]);
+        e.jcc_hot(Cond::Ne, trap_outside);
+        e.emit_hot_all(&[
             X64Insn::ShrImm64(Reg::Rax, 3),
             X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_NUM_SLOTS_OFF),
             X64Insn::CmpRR64(Reg::Rax, Reg::Rcx),
         ]);
-        e.jcc_hot(Cond::B, LBL_DISPATCH_PC);
+        e.jcc_hot(Cond::Ae, trap_outside);
+        if direct_dispatch {
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_CALLX_TBL_OFF),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, skip_lddw_chk);
+            e.emit_hot_all(&[
+                X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+                X64Insn::ShlImm64(Reg::Rdx, 2),
+                X64Insn::AddRR64(Reg::Rcx, Reg::Rdx),
+                X64Insn::Load32(Reg::Rdx, Reg::Rcx, 0),
+                X64Insn::CmpImm32(Reg::Rdx, -1),
+            ]);
+            e.jcc_hot(Cond::E, trap_outside);
+        }
+        e.define_hot(skip_lddw_chk);
+        e.emit_hot_all(&[
+            X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_ADDR_OFF),
+            X64Insn::Load64(Reg::Rax, Reg::R15, CTX_NEXT_PC_OFF),
+            X64Insn::AddImm64(Reg::Rax, 1),
+        ]);
+        e.call_hot(LBL_PUSH_FRAME_HELPER);
+        e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_ADDR_OFF));
+        e.jmp_hot(LBL_DISPATCH_PC);
+        e.define_hot(trap_outside);
         e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, CTX_NEXT_PC_OFF));
         e.jmp_hot(LBL_TRAP_CALL_OUTSIDE);
     }
@@ -5663,6 +5828,7 @@ fn emit_udiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5);
     }
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
+    e.record_fault_site();
     unsafe {
         e.fast_mov64_rr(Reg::Rax, dst);
         e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx); // xor edx, edx
@@ -5679,6 +5845,7 @@ fn emit_udiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5);
     }
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
+    e.record_fault_site();
     unsafe {
         e.fast_mov32_rr(Reg::Rax, dst);
         e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx); // xor edx, edx
@@ -5695,6 +5862,7 @@ fn emit_sdiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5);
     }
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
+    e.record_fault_site();
     unsafe {
         e.fast_imm32(1, 0x81, 7, Reg::Rcx, -1); // cmp rcx, -1 (4B via 0x83)
         e.fast_jcc_rel8(Cond::Ne, 20); // skip 10 + 3 + 2 + 5 = 20B
@@ -5703,6 +5871,7 @@ fn emit_sdiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5); // 2B
     }
     e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP); // 5B
+    e.record_fault_site();
     unsafe {
         e.fast_mov64_rr(Reg::Rax, dst);
         e.put2(0x48, 0x99); // cqo
@@ -5719,6 +5888,7 @@ fn emit_sdiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5);
     }
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
+    e.record_fault_site();
     unsafe {
         e.fast_imm32(0, 0x81, 7, Reg::Rcx, -1); // cmp ecx, -1 (4B via 0x83)
         e.fast_jcc_rel8(Cond::Ne, 14); // skip 7 + 2 + 5 = 14B
@@ -5726,6 +5896,7 @@ fn emit_sdiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
         e.fast_jcc_rel8(Cond::Ne, 5); // 2B
     }
     e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP); // 5B
+    e.record_fault_site();
     unsafe {
         e.fast_mov32_rr(Reg::Rax, dst);
         e.put1(0x99); // cdq
@@ -6144,6 +6315,7 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     let rax_disp = 1 - (w.bytes() as i32);
     e.call_hot(mem_resolve_lbl(w, false));
+    e.record_fault_site();
     // Pass 19B: `LBL_MEM_R_*` preserves `Rcx` (`host_r10`), returning `host_ptr + (W - 1)` in `Rax`!
     e.zf_reg = None;
     unsafe {
@@ -6250,6 +6422,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     }
     let rax_disp = 1 - (w.bytes() as i32);
     e.call_hot(mem_resolve_lbl(w, true));
+    e.record_fault_site();
     // Pass 19B: `LBL_MEM_W_*` preserves `Rcx` (`host_r10`), only clobbered if `src == 10` materializes VM r10 in `Rcx`!
     if src == 10 && host_r10 {
         e.rcx_is_host_r10 = false;
@@ -6331,6 +6504,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     }
     let rax_disp = 1 - (w.bytes() as i32);
     e.call_hot(mem_resolve_lbl(w, true));
+    e.record_fault_site();
     // Pass 19B: `LBL_MEM_W_*` preserves `Rcx` (`host_r10`)!
     e.zf_reg = None;
     unsafe {
@@ -6738,6 +6912,7 @@ fn emit_sbpf_insn(
     sym_cache: Option<&mut [SymCacheEntry; 256]>,
     e: &mut FastEmitter,
 ) -> (usize, bool) {
+    e.cur_fault_pc = pc as u32;
     let ver = cfg.version;
     let off = pc * 8;
     let raw = unsafe { std::ptr::read_unaligned(text.as_ptr().add(off) as *const u64).to_le() };
@@ -8266,6 +8441,7 @@ fn begin_streaming_block_ex(
     e.rcx_is_host_r10 = false;
     e.zf_reg = None;
     e.saw_internal_branch = false;
+    e.begin_fault_block();
     let block_hot_off = e.hot.len() as u32;
     e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
     e.reserve_hot(24);
@@ -8339,6 +8515,7 @@ fn finish_streaming_block_ex(
             );
         }
     }
+    e.finish_fault_block(insn_count);
     if e.cold_emit_mode {
         e.cold_block_entries.push((block_hot_off, start_pc as u32, insn_count));
     } else {
@@ -8930,6 +9107,13 @@ fn try_emit_lea_fusion(
                         unsafe {
                             e.fast_lea_sib64(map_reg(d), map_reg(a), map_reg(s1), 0, disp);
                         }
+                    } else {
+                        // CRITICAL-3: `lea` was elided so `map_reg(d)` retains its prior value!
+                        // Invalidate `vn_reg`/`const_reg_val`/`stack_reg_off` so Pass 18E/17C
+                        // never falsely elide the subsequent overwriting write to `d`!
+                        e.vn_kill(d);
+                        e.const_reg_val[d as usize] = None;
+                        e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
                     }
                     if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
                         e.last_mem_rax = None;
@@ -8957,6 +9141,10 @@ fn try_emit_lea_fusion(
             unsafe {
                 e.fast_lea_sib64(map_reg(d), map_reg(a), map_reg(s1), 0, 0);
             }
+        } else {
+            e.vn_kill(d);
+            e.const_reg_val[d as usize] = None;
+            e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
         }
         if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
             e.last_mem_rax = None;
@@ -9008,6 +9196,13 @@ fn try_emit_lea_fusion(
             unsafe {
                 e.fast_lea_disp64(map_reg(d), map_reg(a), disp);
             }
+        } else {
+            // CRITICAL-3: `lea` was elided (keep `rce_alias0/1[d]` for the dead RCE uses only,
+            // and invalidate `vn_reg`/`const_reg_val`/`stack_reg_off` so the overwriting write
+            // to `d` is NEVER elided by Pass 18E `mov` or Pass 17C `const` elision!).
+            e.vn_kill(d);
+            e.const_reg_val[d as usize] = None;
+            e.stack_reg_off[d as usize] = STACK_OFF_UNKNOWN;
         }
         if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == d) {
             e.last_mem_rax = None;
@@ -9571,7 +9766,10 @@ fn find_rce_window(
                 bypass_snap_dc = num_dirty_checks;
                 bypass_cnt += 1;
                 if is_st {
-                    vn_stack_mark_dirty_arr(&mut vn_stack);
+                    // CRITICAL-2: Bypassed stores are NOT guarded by `emit_rce_stack_disjoint` and
+                    // run AFTER preheader `dirty_checks`. Completely invalidate `vn_stack` so no
+                    // post-store stack load can alias via a stale preheader `dirty_checks`!
+                    vn_stack = [(0, VN_NONE, 0, false); 8];
                 }
                 if is_ld && (ld_dst as usize) < 10 {
                     stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -9990,6 +10188,7 @@ fn emit_block_body(
         if let Some(jcc_po) = e.pending_diamond_jcc.take() {
             let d_skip = unsafe { *text_ptr.add(cur * 8 + 1) } & 0x0F;
             let next_ft = if cur + 1 == limit { fallthrough_pc } else { None };
+            e.cur_fault_step = step_idx as u16;
             let before = e.hot.len() as u32;
             let (slots, is_term) = emit_sbpf_insn(
                 cfg,
@@ -10304,6 +10503,7 @@ fn emit_block_body(
         //     `mov64 rX, 1; [0..=2 r10-stack ops;] Jcc +1; mov64 rX, 0; [and64 rX, 1; [0..=1 r10-stack op;]] jne/jeq rX, 0, target`
         //     -> `[stack ops;] cmp/test; jcc taken_stub; [xor/mov rXd (elided if rX is dead on fallthrough!)]`
         if opc0 == 0xb7
+            && e.eager
             && e.superblock_total_k > 0
             && !e.cold_emit_mode
             && e.rce_base_reg == 0xFF
@@ -10543,12 +10743,7 @@ fn emit_block_body(
                         } else {
                             None
                         };
-                        if !e.eager {
-                            e.reserve_hot(8);
-                            unsafe {
-                                e.put2_u32(0x0F, xcc.opcode(), 0);
-                            }
-                        } else if !e.pure_leaf_zero_push
+                        if !e.pure_leaf_zero_push
                             && materialize_lbl.is_none()
                             && t_exit >= 0
                             && (t_exit as usize) < e.num_slots
@@ -11483,6 +11678,7 @@ fn emit_block_body(
                 let mut f_step = step_idx;
                 while p < win.end_pc_excl {
                     e.superblock_cur_step = f_step;
+                    e.cur_fault_step = f_step as u16;
                     if let Some(jcc_po) = e.pending_diamond_jcc.take() {
                         let d_skip = unsafe { *text_ptr.add(p * 8 + 1) } & 0x0F;
                         let (slots, _) = emit_sbpf_insn(
@@ -11903,6 +12099,7 @@ fn emit_block_body(
                     let mut s_step = step_idx;
                     while sp < win.end_pc_excl {
                         e.superblock_cur_step = s_step;
+                        e.cur_fault_step = s_step as u16;
                         if let Some(jcc_po) = e.pending_diamond_jcc.take() {
                             let d_skip = unsafe { *text_ptr.add(sp * 8 + 1) } & 0x0F;
                             let before = (e.hot.len() as u32) - slow0_cold_off;
@@ -12062,6 +12259,7 @@ fn emit_block_body(
                 let mut s_step = step_idx;
                 while sp < win.end_pc_excl {
                     e.superblock_cur_step = s_step;
+                    e.cur_fault_step = s_step as u16;
                     if let Some(jcc_po) = e.pending_diamond_jcc.take() {
                         let d_skip = unsafe { *text_ptr.add(sp * 8 + 1) } & 0x0F;
                         let before = e.hot.len() as u32;
@@ -12424,6 +12622,7 @@ fn emit_block_body(
                                     e.fast_mov_imm64(map_reg(d_ld), full_u64);
                                 }
                             }
+                            e.cur_fault_step = mem_step as u16;
                             let before = (e.hot.len() as u32) - slow_cold_off;
                             let _ = emit_sbpf_insn(
                                 cfg,
@@ -12814,6 +13013,7 @@ fn emit_block_body(
                                 && mid_ok
                                 && t_exit >= 0
                                 && (t_exit as usize) < e.num_slots
+                                && (t_exit < (start_pc as isize) || t_exit >= (e.superblock_end_pc as isize))
                                 && taken_refund <= 127
                                 && reg_is_dead_in_sb(cfg, e.use_stack_fast, text, br_pc + 1, limit, rk)
                             {
@@ -12911,6 +13111,7 @@ fn emit_block_body(
 
         // 4. Standard single-instruction fused emit
         let next_ft = if cur + 1 == limit { fallthrough_pc } else { None };
+        e.cur_fault_step = step_idx as u16;
         let before = e.hot.len() as u32;
         let (slots, is_term) = emit_sbpf_insn(
             cfg,
@@ -16114,10 +16315,16 @@ struct AssembledUnit {
     /// Byte length of the L1i-hot section (cold OOC/RCE/loop fallbacks reside at `hot_len..code_len`).
     hot_len: u32,
     pc_offsets: Vec<u32>,
+    /// Pre-clear `(pc, off)` entries for shrink-wrapped callees hidden from runtime `pc_offsets`
+    /// dispatch (used only by offline translation validation to bound hoisted loops / wrappers).
+    hidden_entries: Vec<(u32, u32)>,
     /// `(hot_off, start_pc, insn_count)` sorted strictly ascending by `hot_off`.
     block_entries: Vec<(u32, u32, u32)>,
     /// Cold RCE slow fallback spans sorted strictly ascending by `cold_start`.
+    #[allow(dead_code)]
     cold_rce_entries: Vec<ColdRceEntry>,
+    /// Exact `(ret_off, fault_pc, step_idx, block_ic)` sorted ascending by `ret_off`.
+    fault_sites: Vec<(u32, u32, u16, u16)>,
     global_offs: [u32; NUM_GLOBAL_LBLS],
     /// 1-bit per slot for blocks reachable from `entry_pc` at `call_depth == 0` (empty for adhoc).
     root_reachable: Vec<u64>,
@@ -16312,8 +16519,12 @@ struct LazySbpfArena {
     /// threads reading via `LBL_DISPATCH_PC` never race with `Release`-ordered publishes.
     pc_offsets: Vec<std::sync::atomic::AtomicU32>,
     dirty_pcs: Vec<usize>,
+    /// `LDDW` second-slot PCs holding `LDDW_SECOND_SLOT_SENTINEL` in `pc_offsets` (cleared on pool release).
+    lddw_dirty_pcs: Vec<usize>,
     /// `(arena_rel_hot_off, start_pc, insn_count)` strictly increasing by `arena_rel_hot_off`.
     block_entries: Vec<(u32, u32, u32)>,
+    /// Exact `(arena_rel_ret_off, fault_pc, step_idx, block_ic)` recorded during lazy batch emission.
+    fault_sites: Vec<(u32, u32, u16, u16)>,
     /// Per-batch `(batch_start, batch_hot_end, batch_total_end)` arena-relative offsets (used by
     /// the Lean 4 translation validator to bound each batch's hot/cold regions cleanly).
     batch_spans: Vec<(u32, u32, u32)>,
@@ -16352,6 +16563,21 @@ impl LazySbpfArena {
             }
             this.preamble_cfg = None;
             this.preamble_len = 0;
+        }
+        // HIGH-1(c): Mark every `LDDW` second slot with `LDDW_SECOND_SLOT_SENTINEL` so
+        // `LBL_CALL_REG_HELPER` rejects `callx` into an `LDDW` upper slot BEFORE pushing a frame!
+        if !cfg.version.disable_lddw() {
+            let mut p = 0usize;
+            while p < num_slots {
+                if text[p * 8] == 0x18 && p + 1 < num_slots {
+                    this.pc_offsets[p + 1]
+                        .store(LDDW_SECOND_SLOT_SENTINEL, std::sync::atomic::Ordering::Relaxed);
+                    this.lddw_dirty_pcs.push(p + 1);
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
         }
         match this.compile_region_batch(
             cfg,
@@ -17163,6 +17389,14 @@ impl LazySbpfArena {
                 self.block_entries
                     .push((batch_base_off + local_off, b_start, insn_cnt));
             }
+            for &(local_off, fpc, st, ic) in &e.fault_sites_hot {
+                self.fault_sites
+                    .push((batch_base_off + local_off, fpc, st, ic));
+            }
+            for &(local_off, fpc, st, ic) in &e.fault_sites_cold {
+                self.fault_sites
+                    .push((batch_hot_end + local_off, fpc, st, ic));
+            }
             for (idx, &b_start) in leaders.iter().enumerate() {
                 let abs_off = batch_base_off + block_hot_offs[idx];
                 let prev = load_pc_off(&self.pc_offsets, b_start);
@@ -17176,7 +17410,7 @@ impl LazySbpfArena {
             if dual_mapped {
                 for &(hot_patch_off, target_pc) in &e.lazy_batch_pending_edges {
                     let cur = load_pc_off(&self.pc_offsets, target_pc);
-                    if (cur as i32) <= 0 {
+                    if cur != LDDW_SECOND_SLOT_SENTINEL && (cur as i32) <= 0 {
                         let node_idx = self.pending_nodes.len() as u32;
                         if node_idx < PENDING_MASK {
                             let arena_rel_off = batch_base_off + hot_patch_off;
@@ -17216,6 +17450,7 @@ impl LazySbpfArena {
                 }
                 self.dirty_pcs.clear();
                 self.block_entries.clear();
+                self.fault_sites.clear();
                 self.batch_spans.clear();
                 self.pending_nodes.clear();
                 self.compile_region_batch(
@@ -17257,6 +17492,9 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
         return 0;
     };
     let existing = lazy.pc_offsets[pc].load(std::sync::atomic::Ordering::Acquire);
+    if existing == LDDW_SECOND_SLOT_SENTINEL {
+        return 0;
+    }
     if (existing as i32) > 0 {
         return lazy.arena.base_addr() + (existing as u64);
     }
@@ -17282,6 +17520,8 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
 pub struct SbpfCompiledProgram {
     cfg: SbpfCompileConfig,
     num_slots: usize,
+    /// 1-bit per instruction slot marking `LDDW` second slots (empty when `disable_lddw()`).
+    lddw_second_slots: Vec<u64>,
     owned_text: Option<Box<[u8]>>,
     eager_unit: Option<AssembledUnit>,
     lazy_arena: Mutex<Option<LazySbpfArena>>,
@@ -17370,6 +17610,14 @@ impl SbpfCompiledProgram {
     /// returns `Some(target_u64)` (e.g. direct 64-bit `BuiltinFunction` pointer) baked directly
     /// into emitted `movabs rax, target_u64` at every syscall site, eliminating per-call runtime
     /// `FunctionRegistry::lookup_by_key` overhead!
+    #[inline(always)]
+    fn is_lddw_second_slot(&self, pc: usize) -> bool {
+        if self.lddw_second_slots.is_empty() {
+            return false;
+        }
+        get_bit(&self.lddw_second_slots, pc)
+    }
+
     pub fn compile_borrowed_with_resolved_syscalls(
         cfg: SbpfCompileConfig,
         text: &[u8],
@@ -17379,10 +17627,28 @@ impl SbpfCompiledProgram {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
+        let lddw_second_slots = if !cfg.version.disable_lddw() && num_slots > 0 {
+            let mut bits = vec![0u64; (num_slots + 63) / 64];
+            let mut has_any = false;
+            let mut p = 0usize;
+            while p < num_slots {
+                if text[p * 8] == 0x18 && p + 1 < num_slots {
+                    set_bit(&mut bits, p + 1);
+                    has_any = true;
+                    p += 2;
+                } else {
+                    p += 1;
+                }
+            }
+            if has_any { bits } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
         if lazy || num_slots == 0 {
             return Ok(Self {
                 cfg,
                 num_slots,
+                lddw_second_slots,
                 owned_text: None,
                 eager_unit: None,
                 lazy_arena: Mutex::new(None),
@@ -17393,7 +17659,7 @@ impl SbpfCompiledProgram {
 
         let mut sym_cache = [SymCacheEntry::EMPTY; 256];
         let mut sc = EAGER_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
-        let has_callx = scan_leaders(
+        let _has_callx = scan_leaders(
             cfg.version,
             text,
             num_slots,
@@ -17643,7 +17909,7 @@ impl SbpfCompiledProgram {
             X64Insn::Load32(Reg::Rdx, Reg::Rcx, 0),
             X64Insn::TestRR32(Reg::Rdx, Reg::Rdx),
         ]);
-        e.jcc_hot(Cond::E, miss);
+        e.jcc_hot(Cond::Le, miss);
         e.lea_code_base_hot(Reg::Rax);
         e.emit_hot_all(&[
             X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
@@ -17669,16 +17935,14 @@ impl SbpfCompiledProgram {
         e.mem_wrappers_ptr = sc.mem_wrappers.as_ptr();
         e.mem_wrappers_len = sc.mem_wrappers.len();
         e.leaf_clear_pcs.extend_from_slice(&sc.clear_pcs);
+        e.lddw_sentinel_pcs.extend_from_slice(&sc.lddw_second_slots);
         let mut hi = 0usize;
         let mut prev_ft_end: Option<usize> = None;
         let mut prev_zero_mask: u16 = 0;
-        let mut prev_ft_rcx_r10: bool = false;
         while hi < sc.hot_blocks.len() {
-            let (cur_prev_ft_end, cur_prev_zero_mask, cur_prev_rcx_r10) =
-                (prev_ft_end, prev_zero_mask, prev_ft_rcx_r10);
+            let (_cur_prev_ft_end, _cur_prev_zero_mask) = (prev_ft_end, prev_zero_mask);
             prev_ft_end = None;
             prev_zero_mask = 0;
-            prev_ft_rcx_r10 = false;
             let (start_pc, blk_end, blk_insns) = sc.hot_blocks[hi];
             // Wrapper-side fast path for detected `memcpy`/`memmove`/`memset`/`memcmp` wrappers:
             // emits ONE 0-push/pop entry in `e.hot` + cold OOC/depth slow body in `e.cold`
@@ -18097,6 +18361,7 @@ impl SbpfCompiledProgram {
                             e.pure_leaf_zero_push = true;
                             e.superblock_end_pc = sb_end;
                             e.superblock_total_k = sb_k as u32;
+                            e.begin_fault_block();
                             let (_, step_h, _) = emit_block_body(
                                 cfg,
                                 text,
@@ -18121,12 +18386,14 @@ impl SbpfCompiledProgram {
                             e.pure_leaf_zero_push = false;
                             e.superblock_end_pc = 0;
                             e.superblock_total_k = 0;
+                            e.finish_fault_block(sb_k as u32);
                             // Push `block_entries` AFTER `emit_block_body` so `1b` ColdRceEntry indices match!
                             e.block_entries.push((wrap_hot_off, start_pc as u32, sb_k as u32));
 
                             // Cold exact-OOC & CallDepthExceeded slow superblock emitted ONCE in `e.cold`:
                             let slow_k_body = if fallthrough_exit { sb_k - 1 } else { sb_k };
                             e.begin_cold_emit();
+                            e.begin_fault_block();
                             let heap_cold_off = e.hot.len() as u32;
                             if !e.pure_leaf_ooc_patches.is_empty() {
                                 e.emit_hot_all(&[
@@ -18242,6 +18509,8 @@ impl SbpfCompiledProgram {
                             e.pure_leaf_thunk_exit_pc = Some(exit_blk_pc);
                             e.superblock_end_pc = sb_end;
                             e.superblock_total_k = (sb_k as u32) + 1;
+                            e.begin_fault_block();
+                            e.cur_fault_step_bias = 1;
                             let (_, step_h, _) = emit_block_body(
                                 cfg,
                                 text,
@@ -18267,10 +18536,13 @@ impl SbpfCompiledProgram {
                             e.pure_leaf_zero_push = false;
                             e.superblock_end_pc = 0;
                             e.superblock_total_k = 0;
+                            e.cur_fault_step_bias = 0;
+                            e.finish_fault_block(total_k as u32);
                             e.block_entries.push((wrap_hot_off, start_pc as u32, total_k as u32));
 
                             // Cold exact-OOC & CallDepthExceeded slow thunk emitted ONCE in `e.cold`:
                             e.begin_cold_emit();
+                            e.begin_fault_block();
                             let heap_cold_off = e.hot.len() as u32;
                             if !e.pure_leaf_ooc_patches.is_empty() {
                                 e.emit_hot_all(&[
@@ -18422,16 +18694,11 @@ impl SbpfCompiledProgram {
                 } else {
                     false
                 };
-                let preheader_zero_mask: u16 = if !has_callx
-                    && !get_bit(&sc.multi_branch_targets, start_pc)
-                    && !get_bit(&sc.call_targets, start_pc)
-                    && start_pc != entry_pc
-                    && cur_prev_ft_end == Some(start_pc)
-                {
-                    cur_prev_zero_mask
-                } else {
-                    0
-                };
+                // CRITICAL-1: Disable `preheader_zero_mask` completely. Assuming `iv == 0` at a
+                // loop header `start_pc` is unsound both when `blk2_hot_entry` routes external
+                // callers into `start_pc` via the backedge AND when `ResolveMemFault` + `Adhoc`
+                // re-enters `pc_offsets[start_pc]` on iteration >= 1 with `iv != 0`!
+                let preheader_zero_mask: u16 = 0;
                 e.callee_body_kind = blk_kind;
                 emit_loop_optimized_block(
                     cfg,
@@ -18635,19 +18902,9 @@ impl SbpfCompiledProgram {
             let use_imm8 = total_sb_insns <= 127;
             let (block_hot_off, k_patch_pos, blk_imm8) =
                 begin_streaming_block_ex(&mut e, start_pc, true, use_imm8);
-            // Pass 20C: Single-predecessor fallthrough `Rcx = host_r10` propagation.
-            // When `start_pc` is strictly unreachable via any branch, call, `callx`, or entry
-            // and immediately follows a non-terminated block that left `Rcx == host_r10`,
-            // `begin_streaming_block_ex` (`sub [r15], k; js`) preserves `Rcx`, so skip `[rbp-48]`!
-            if !has_callx
-                && !get_bit(&sc.branch_targets, start_pc)
-                && !get_bit(&sc.call_targets, start_pc)
-                && start_pc != entry_pc
-                && cur_prev_ft_end == Some(start_pc)
-                && cur_prev_rcx_r10
-            {
-                e.rcx_is_host_r10 = true;
-            }
+            // MEDIUM-2B: Pass 20C (`cur_prev_rcx_r10` propagation across block boundaries) is
+            // permanently disabled because dynamic Eager entry via `execute_at_start` enters
+            // with `Rcx = &pc_offsets[start_pc]` (host heap pointer), never `host_r10`!
             let ft = sc.hot_blocks.get(sb_hi_end + 1).map(|&(s, _, _)| s);
             if sb_hi_end > hi {
                 e.superblock_total_k = total_sb_insns;
@@ -18679,6 +18936,7 @@ impl SbpfCompiledProgram {
                 // Folded `Ja` itself costs 1 CU (`s1 + 1`), followed directly by `[ep_tgt .. ep_end)`!
                 e.superblock_total_k = 0;
                 e.superblock_end_pc = 0;
+                e.cur_fault_step_bias = (s1 + 1) as u16;
                 let (c2, s2, t2) = emit_block_body(
                     cfg,
                     text,
@@ -18693,6 +18951,7 @@ impl SbpfCompiledProgram {
                     &mut e,
                     None,
                 );
+                e.cur_fault_step_bias = 0;
                 (c2, s1 + 1 + s2, t2)
             } else {
                 emit_block_body(
@@ -18764,7 +19023,6 @@ impl SbpfCompiledProgram {
                 }
                 prev_ft_end = Some(cur);
                 prev_zero_mask = zm;
-                prev_ft_rcx_r10 = e.rcx_is_host_r10;
             }
             hi = sb_hi_end + 1;
         }
@@ -18878,6 +19136,7 @@ impl SbpfCompiledProgram {
         let prog = Self {
             cfg,
             num_slots,
+            lddw_second_slots,
             owned_text: None,
             eager_unit: Some(eager_unit),
             lazy_arena: Mutex::new(None),
@@ -19284,6 +19543,23 @@ impl SbpfCompiledProgram {
             if live_frames_ptr {
                 Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, true);
             }
+            // MEDIUM-1: Unbias `fr.saved_r10` back to VM-space when `use_host_r10` was active!
+            let stack_fast_ok = self.cfg.version.manual_stack_frame_bump()
+                || (ctx.stack_bias != 0 && ctx.call_depth == 0);
+            if use_host_r10(self.cfg, true) && ctx.call_depth > 0 {
+                let depth = ctx.call_depth as usize;
+                let frames_slice: &mut [JitCallFrame] = if extra_frames.is_empty() {
+                    let len = depth.min(ctx.frames.len());
+                    &mut ctx.frames[..len]
+                } else {
+                    let len = depth.min(extra_frames.len());
+                    &mut extra_frames[..len]
+                };
+                for fr in frames_slice {
+                    fr.saved_r10 = fr.saved_r10.wrapping_sub(ctx.stack_bias);
+                }
+            }
+            let _ = stack_fast_ok;
             let steps = res?;
             total_steps = total_steps.saturating_add(steps);
             let code = SbpfExitCode::from_u32(ctx.exit_code);
@@ -19536,6 +19812,13 @@ impl SbpfCompiledProgram {
                 ctx.exit_code = SbpfExitCode::ExecutionOverrun as u32;
                 return Ok(SbpfExitCode::ExecutionOverrun);
             }
+            // HIGH-1(c): Reject dispatch into an `LDDW` second slot even in Adhoc/deopt!
+            if self.is_lddw_second_slot(cur_pc) {
+                ctx.next_pc = cur_pc as u64;
+                ctx.exit_code = SbpfExitCode::CallOutsideTextSegment as u32;
+                convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
+                return Ok(SbpfExitCode::CallOutsideTextSegment);
+            }
 
             ctx.next_pc = cur_pc as u64;
 
@@ -19544,10 +19827,14 @@ impl SbpfCompiledProgram {
                 && eager_entry_ok
                 && self.eager_unit.as_ref().is_some_and(|u| {
                     (ctx.call_depth > 0 || u.is_root_reachable(cur_pc))
-                        && u.pc_offsets.get(cur_pc).copied().is_some_and(|off| off != 0)
+                        && u.pc_offsets
+                            .get(cur_pc)
+                            .copied()
+                            .is_some_and(|off| (off as i32) > 0)
                 });
 
             let active_src: ActiveSource;
+            let mut active_adhoc_unit: Option<Arc<AssembledUnit>> = None;
             // Held across BOTH execution AND post-execution fault resolution (`lookup_entry` /
             // `detect_header_mode`) so no concurrent thread can wrap/reset `lazy_arena` underneath!
             let mut _lazy_depth_guard: Option<LazyDepthGuard<'_>> = None;
@@ -19734,6 +20021,7 @@ impl SbpfCompiledProgram {
                         .first()
                         .copied()
                         .unwrap_or((0, cur_pc as u32, 1));
+                    active_adhoc_unit = Some(unit);
                     active_src = ActiveSource::Adhoc {
                         block_hot_off: b_off,
                         start_pc: b_pc,
@@ -19800,59 +20088,67 @@ impl SbpfCompiledProgram {
             };
 
             let resolve_fault_in_active = |ret_hot_off: u32| -> (usize, u32, u32) {
-                // Check cold RCE slow fallback first (Eager mode, `ret_hot_off >= unit.hot_len`).
-                if matches!(active_src, ActiveSource::Eager) {
-                    let unit = self.eager_unit.as_ref().unwrap();
-                    if ret_hot_off >= unit.hot_len && !unit.cold_rce_entries.is_empty() {
-                        let ridx = unit
-                            .cold_rce_entries
-                            .partition_point(|r| r.cold_start <= ret_hot_off)
-                            .saturating_sub(1);
-                        if let Some(rce) = unit.cold_rce_entries.get(ridx) {
-                            if ret_hot_off >= rce.cold_start && ret_hot_off <= rce.cold_end {
-                                let (bo, sp, ic) = unit.block_entries[rce.block_entry_idx as usize];
-                                let hmode = detect_header_mode(bo);
-                                let (fpc, sidx) = find_fault_pc_in_block(
-                                    self.cfg,
-                                    text,
-                                    num_slots,
-                                    sp as usize,
-                                    ic,
-                                    ret_hot_off.saturating_sub(rce.cold_start),
-                                    hmode,
-                                    true,
-                                    Some(rce.win_start_pc as usize),
-                                    true,
-                                    resolve_syscall,
-                                    lookup_internal,
-                                );
-                                return (fpc, sidx, ic);
+                if single_step_mode {
+                    return (cur_pc, 0, 1);
+                }
+                // CRITICAL-5: O(log N) exact lookup in compile-time recorded `fault_sites`!
+                // Eliminates the entire `find_fault_pc_in_block` re-compilation desync bug class
+                // across Eager, Lazy, Adhoc, `PureLeafSuperblock`, `PureLeafThunk`, `folded_exit`,
+                // cold RCE fallbacks, and div/mod traps!
+                let lookup_exact =
+                    |sites: &[(u32, u32, u16, u16)], off: u32| -> Option<(usize, u32, u32)> {
+                        let idx = sites.partition_point(|&(ro, _, _, _)| ro < off);
+                        if idx < sites.len() && sites[idx].0 == off {
+                            let (_, fpc, st, ic) = sites[idx];
+                            Some((fpc as usize, st as u32, ic as u32))
+                        } else {
+                            None
+                        }
+                    };
+                match active_src {
+                    ActiveSource::Eager => {
+                        if let Some(hit) = lookup_exact(
+                            &self.eager_unit.as_ref().unwrap().fault_sites,
+                            ret_hot_off,
+                        ) {
+                            return hit;
+                        }
+                    }
+                    ActiveSource::LazyArena => {
+                        let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(hit) =
+                            lookup_exact(&guard.as_ref().unwrap().fault_sites, ret_hot_off)
+                        {
+                            return hit;
+                        }
+                    }
+                    ActiveSource::Adhoc { .. } => {
+                        if let Some(ref u) = active_adhoc_unit {
+                            if let Some(hit) = lookup_exact(&u.fault_sites, ret_hot_off) {
+                                return hit;
                             }
                         }
                     }
                 }
+                // Fallback (unreachable for any emitted `LBL_MEM_*` / `LBL_TRAP_DIV_*` site):
                 let (bo, sp, ic, sf) = lookup_entry(ret_hot_off);
-                let (fpc, sidx) = if single_step_mode {
-                    (cur_pc, 0)
-                } else {
-                    let hmode = detect_header_mode(bo);
-                    let use_cold_rce = matches!(active_src, ActiveSource::Eager)
-                        && ret_hot_off < self.eager_unit.as_ref().unwrap().hot_len;
-                    find_fault_pc_in_block(
-                        self.cfg,
-                        text,
-                        num_slots,
-                        sp as usize,
-                        ic,
-                        ret_hot_off.saturating_sub(bo),
-                        hmode,
-                        use_cold_rce,
-                        None,
-                        sf,
-                        resolve_syscall,
-                        lookup_internal,
-                    )
-                };
+                let hmode = detect_header_mode(bo);
+                let use_cold_rce = matches!(active_src, ActiveSource::Eager)
+                    && ret_hot_off < self.eager_unit.as_ref().unwrap().hot_len;
+                let (fpc, sidx) = find_fault_pc_in_block(
+                    self.cfg,
+                    text,
+                    num_slots,
+                    sp as usize,
+                    ic,
+                    ret_hot_off.saturating_sub(bo),
+                    hmode,
+                    use_cold_rce,
+                    None,
+                    sf,
+                    resolve_syscall,
+                    lookup_internal,
+                );
                 (fpc, sidx, ic)
             };
 
@@ -20030,7 +20326,12 @@ impl SbpfCompiledProgram {
                 let _ = writeln!(out, "block={bo},{sp},{ic}");
             }
             for (pc, &off) in unit.pc_offsets.iter().enumerate() {
-                if off != 0 {
+                if (off as i32) > 0 {
+                    let _ = writeln!(out, "pc_off={pc},{off}");
+                }
+            }
+            for &(pc, off) in &unit.hidden_entries {
+                if unit.pc_offsets.get(pc as usize).copied().unwrap_or(0) == 0 {
                     let _ = writeln!(out, "pc_off={pc},{off}");
                 }
             }

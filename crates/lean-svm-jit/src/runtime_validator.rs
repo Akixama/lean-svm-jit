@@ -651,7 +651,7 @@ pub fn validate_eager_code(
     let pc_pairs: Vec<(u32, u32)> = pc_offsets
         .iter()
         .enumerate()
-        .filter_map(|(pc, &off)| (off > 0).then_some((pc as u32, off)))
+        .filter_map(|(pc, &off)| ((off as i32) > 0).then_some((pc as u32, off)))
         .collect();
     validate_blocks_core(
         "eager",

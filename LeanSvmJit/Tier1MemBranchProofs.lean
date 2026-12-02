@@ -1004,4 +1004,23 @@ theorem witness_tier1_zf_reuse :
     validateJccSequence false .gt 0 none 0 [] .a false true = false := by
   decide
 
+/-- **Round 14 Theorem 2 (`diamond_bool_branch_fusion_sound`):**
+    Fusing a `Jcc +1` diamond bool-branch (`mov rX, 1; Jcc +1; mov rX, 0; [and rX, 1]; jne/je rX, 0, +1;
+    skip_insn`) into a single conditional jump to a diamond stub produces the **exact** same branch
+    decision (`skipIt`), final `rX` value (`0` or `1`), and exact CU consumption (accounting for
+    `+2`/`0` refund on `jne +1` and `+1`/`+1` refund on `jeq +1`) across all `(cond1, isJeqZero)`! -/
+theorem diamond_bool_branch_fusion_sound (cond1 isJeqZero : Bool) (cuTotal : Int) (hasAnd : Bool) :
+    let rxRef : UInt64 := if cond1 then 1 else 0
+    let cu1 : Int := if cond1 then 1 else 0 -- skipped `mov rX, 0`
+    let skipItRef : Bool := if isJeqZero then (rxRef == 0) else (rxRef != 0)
+    let cu2 : Int := if skipItRef then 1 else 0 -- skipped `skip_insn`
+    let cuRef : Int := cuTotal - (if hasAnd then 5 else 4) + cu1 - (if skipItRef then 0 else 1)
+    let branchTaken : Bool := if isJeqZero then !cond1 else cond1
+    let takenRefund : Int := if isJeqZero then 1 else 2
+    let ftRefund : Int := if isJeqZero then 1 else 0
+    let rxFused : UInt64 := if branchTaken then (if isJeqZero then 0 else 1) else (if isJeqZero then 1 else 0)
+    let cuFused : Int := cuTotal - (if hasAnd then 6 else 5) + (if branchTaken then takenRefund else ftRefund)
+    branchTaken = skipItRef ∧ rxFused = rxRef ∧ cuFused = cuRef := by
+  cases cond1 <;> cases isJeqZero <;> cases hasAnd <;> simp <;> omega
+
 end LeanSvmJit.Tier1MemBranchProofs

@@ -917,13 +917,16 @@ struct FastEmitter {
     vn_next: u16,
     vn_reg: [(u16, i32); 10],
     vn_sum: [(u16, u16, i32); 10],
-    /// Pass 13C: 8-entry stack-spill value-number cache `(rbp_off, vid, delta)` (`vid == VN_NONE` empty)
-    /// so Anchor/Borsh pointer spills `[r10 - 160] = r3 + 47; ...; r9 = [r10 - 160]` stay in 1 RCE!
-    vn_stack: [(i32, u16, i32); 8],
+    /// Pass 13C / 14A: 8-entry stack-spill value-number cache `(rbp_off, vid, delta, dirty)`
+    /// (`vid == VN_NONE` empty; `dirty = true` if any non-stack store occurred since spill,
+    /// requiring a preheader runtime `cmp [host_r10 + rbp_off], base + delta` check!).
+    vn_stack: [(i32, u16, i32, bool); 8],
     rce_v0: (u16, i32),
     rce_v1: (u16, i32),
     rce_stack_alias_min: i32,
     rce_stack_alias_max: i32,
+    rce_dirty_offs: [i32; 6],
+    rce_dirty_len: u8,
     rce_sum0: (u16, u16, i32),
     rce_sum1: (u16, u16, i32),
     /// Per-block compile-time known 64-bit constant values (e.g. `LDDW 0x3_0000_0000` BumpAllocator / rodata).
@@ -950,7 +953,7 @@ struct FastEmitter {
     pending_diamond_jcc: Option<u32>,
     /// Per-function warm `Jcc +1` diamond refund stubs `(jcc_patch_off, merge_hot_off)`:
     /// `add qword [r15], 1; jmp merge_hot_off`, flushed into the same per-function warm pool.
-    pending_diamond_stubs: Vec<(u32, u32)>,
+    pending_diamond_stubs: Vec<(u32, u32, u8, Option<(u8, u8)>)>,
     /// Per-function warm fused bool-branch taken stubs `(jcc_patch_off, reg_idx, taken_val, rem_k, target_pc)`:
     /// `mov/xor rXd, taken_val; add qword [r15], rem_k; jmp target_pc`, flushed into the same warm pool.
     pending_bool_exits: Vec<(u32, u8, u8, u8, isize)>,
@@ -986,7 +989,7 @@ struct FastEmitter {
 }
 
 #[inline(always)]
-fn vn_stack_invalidate_arr(vn_stack: &mut [(i32, u16, i32); 8], off: i32, bytes: i32) {
+fn vn_stack_invalidate_arr(vn_stack: &mut [(i32, u16, i32, bool); 8], off: i32, bytes: i32) {
     let end = off + bytes;
     for slot in vn_stack.iter_mut() {
         if slot.1 != VN_NONE && slot.0 < end && off < slot.0 + 8 {
@@ -996,27 +999,36 @@ fn vn_stack_invalidate_arr(vn_stack: &mut [(i32, u16, i32); 8], off: i32, bytes:
 }
 
 #[inline(always)]
-fn vn_stack_store_arr(vn_stack: &mut [(i32, u16, i32); 8], off: i32, vid: u16, delta: i32) {
+fn vn_stack_mark_dirty_arr(vn_stack: &mut [(i32, u16, i32, bool); 8]) {
+    for slot in vn_stack.iter_mut() {
+        if slot.1 != VN_NONE {
+            slot.3 = true;
+        }
+    }
+}
+
+#[inline(always)]
+fn vn_stack_store_arr(vn_stack: &mut [(i32, u16, i32, bool); 8], off: i32, vid: u16, delta: i32) {
     vn_stack_invalidate_arr(vn_stack, off, 8);
     if vid == VN_NONE {
         return;
     }
     for slot in vn_stack.iter_mut() {
         if slot.1 == VN_NONE {
-            *slot = (off, vid, delta);
+            *slot = (off, vid, delta, false);
             return;
         }
     }
     // FIFO shift so most recent 8 spilled pointers stay live.
     vn_stack.rotate_left(1);
-    vn_stack[7] = (off, vid, delta);
+    vn_stack[7] = (off, vid, delta, false);
 }
 
 #[inline(always)]
-fn vn_stack_lookup_arr(vn_stack: &[(i32, u16, i32); 8], off: i32) -> Option<(u16, i32)> {
-    for &(so, vid, delta) in vn_stack {
+fn vn_stack_lookup_arr(vn_stack: &[(i32, u16, i32, bool); 8], off: i32) -> Option<(u16, i32, bool)> {
+    for &(so, vid, delta, dirty) in vn_stack {
         if vid != VN_NONE && so == off {
-            return Some((vid, delta));
+            return Some((vid, delta, dirty));
         }
     }
     None
@@ -1104,11 +1116,13 @@ impl FastEmitter {
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
-            vn_stack: [(0, VN_NONE, 0); 8],
+            vn_stack: [(0, VN_NONE, 0, false); 8],
             rce_v0: (VN_NONE, 0),
             rce_v1: (VN_NONE, 0),
             rce_stack_alias_min: 0,
             rce_stack_alias_max: 0,
+            rce_dirty_offs: [0; 6],
+            rce_dirty_len: 0,
             rce_sum0: (VN_NONE, VN_NONE, 0),
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
@@ -1188,11 +1202,13 @@ impl FastEmitter {
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
-            vn_stack: [(0, VN_NONE, 0); 8],
+            vn_stack: [(0, VN_NONE, 0, false); 8],
             rce_v0: (VN_NONE, 0),
             rce_v1: (VN_NONE, 0),
             rce_stack_alias_min: 0,
             rce_stack_alias_max: 0,
+            rce_dirty_offs: [0; 6],
+            rce_dirty_len: 0,
             rce_sum0: (VN_NONE, VN_NONE, 0),
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
@@ -1272,11 +1288,13 @@ impl FastEmitter {
             vn_next: 10,
             vn_reg: [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0)],
             vn_sum: [(VN_NONE, VN_NONE, 0); 10],
-            vn_stack: [(0, VN_NONE, 0); 8],
+            vn_stack: [(0, VN_NONE, 0, false); 8],
             rce_v0: (VN_NONE, 0),
             rce_v1: (VN_NONE, 0),
             rce_stack_alias_min: 0,
             rce_stack_alias_max: 0,
+            rce_dirty_offs: [0; 6],
+            rce_dirty_len: 0,
             rce_sum0: (VN_NONE, VN_NONE, 0),
             rce_sum1: (VN_NONE, VN_NONE, 0),
             const_reg_val: [None; 10],
@@ -1369,6 +1387,8 @@ impl FastEmitter {
         self.rce_v1 = (VN_NONE, 0);
         self.rce_stack_alias_min = 0;
         self.rce_stack_alias_max = 0;
+        self.rce_dirty_offs = [0; 6];
+        self.rce_dirty_len = 0;
         self.rce_sum0 = (VN_NONE, VN_NONE, 0);
         self.rce_sum1 = (VN_NONE, VN_NONE, 0);
         self.const_reg_val = [None; 10];
@@ -1498,7 +1518,7 @@ impl FastEmitter {
         }
         let nd = self.pending_diamond_stubs.len();
         for i in 0..nd {
-            let (jcc_po, merge_hot_off) = self.pending_diamond_stubs[i];
+            let (jcc_po, merge_hot_off, refund_cu, opt_set_reg) = self.pending_diamond_stubs[i];
             let stub_off = self.hot.len() as u32;
             let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
             unsafe {
@@ -1507,9 +1527,17 @@ impl FastEmitter {
                     (rel as u32).to_le(),
                 );
             }
+            if let Some((reg_idx, val)) = opt_set_reg {
+                if val == 0 {
+                    let xr = map_reg(reg_idx);
+                    self.emit_hot(X64Insn::XorRR32(xr, xr));
+                } else {
+                    self.emit_hot(X64Insn::MovImm32(map_reg(reg_idx), val as u32));
+                }
+            }
             self.reserve_hot(16);
             unsafe {
-                self.put4(0x49, 0x83, 0x07, 1); // add qword [r15], 1 (exact refund for skipped insn!)
+                self.put4(0x49, 0x83, 0x07, refund_cu); // add qword [r15], refund_cu
                 let jmp_po = (self.hot.len() + 1) as u32;
                 let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
                 self.put1_u32(0xE9, jmp_rel as u32);
@@ -1902,12 +1930,12 @@ impl FastEmitter {
             (5, 0), (6, 0), (7, 0), (8, 0), (9, 0),
         ];
         self.vn_sum = [(VN_NONE, VN_NONE, 0); 10];
-        self.vn_stack = [(0, VN_NONE, 0); 8];
+        self.vn_stack = [(0, VN_NONE, 0, false); 8];
     }
 
     #[inline(always)]
-    fn vn_stack_clear(&mut self) {
-        self.vn_stack = [(0, VN_NONE, 0); 8];
+    fn vn_stack_mark_dirty(&mut self) {
+        vn_stack_mark_dirty_arr(&mut self.vn_stack);
     }
 
     #[inline(always)]
@@ -5554,7 +5582,6 @@ fn static_stack_rbp_off(
     }
 }
 
-#[inline(always)]
 fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
     let xd = map_reg(dst);
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
@@ -5582,26 +5609,28 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
                     && rbp_off >= e.rce_stack_alias_min
                     && rbp_off + 8 <= e.rce_stack_alias_max
                 {
-                    if let Some((vid, voff)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
-                        if vid == e.rce_v0.0 {
-                            if let Some(d) = voff.checked_sub(e.rce_v0.1) {
-                                if (-32768..=32767).contains(&d) {
-                                    e.vn_reg[dst as usize] = (vid, voff);
-                                    e.rce_alias0[dst as usize] = d;
+                    if let Some((vid, voff, dirty)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
+                        if !dirty || e.rce_dirty_offs[..e.rce_dirty_len as usize].contains(&rbp_off) {
+                            if vid == e.rce_v0.0 {
+                                if let Some(d) = voff.checked_sub(e.rce_v0.1) {
+                                    if (-32768..=32767).contains(&d) {
+                                        e.vn_reg[dst as usize] = (vid, voff);
+                                        e.rce_alias0[dst as usize] = d;
+                                    }
                                 }
-                            }
-                        } else if e.rce_base_reg2 != 0xFF && vid == e.rce_v1.0 {
-                            if let Some(d) = voff.checked_sub(e.rce_v1.1) {
-                                if (-32768..=32767).contains(&d) {
-                                    e.vn_reg[dst as usize] = (vid, voff);
-                                    e.rce_alias1[dst as usize] = d;
+                            } else if e.rce_base_reg2 != 0xFF && vid == e.rce_v1.0 {
+                                if let Some(d) = voff.checked_sub(e.rce_v1.1) {
+                                    if (-32768..=32767).contains(&d) {
+                                        e.vn_reg[dst as usize] = (vid, voff);
+                                        e.rce_alias1[dst as usize] = d;
+                                    }
                                 }
                             }
                         }
                     }
                 }
             } else if e.loop_fast_streams == 0 && w == MemWidth::B8 {
-                if let Some((vid, voff)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
+                if let Some((vid, voff, false)) = vn_stack_lookup_arr(&e.vn_stack, rbp_off) {
                     e.vn_reg[dst as usize] = (vid, voff);
                 }
             }
@@ -5713,7 +5742,6 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     };
 }
 
-#[inline(always)]
 fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, src: u8, off: i16) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
@@ -5753,7 +5781,7 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.fast_store_rax(w, map_reg(src), (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off);
         }
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
-            e.vn_stack_clear();
+            e.vn_stack_mark_dirty();
         }
         return;
     }
@@ -5762,11 +5790,11 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             e.fast_store_rdx(w, map_reg(src), (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2);
         }
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
-            e.vn_stack_clear();
+            e.vn_stack_mark_dirty();
         }
         return;
     }
-    e.vn_stack_clear();
+    e.vn_stack_mark_dirty();
     if e.loop_fast_streams > 0 {
         let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
         let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
@@ -5805,7 +5833,6 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     e.last_mem_rax = Some((dst, off, w.bytes() as u8, true));
 }
 
-#[inline(always)]
 fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth, dst: u8, off: i16, imm: i32) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
@@ -5830,7 +5857,7 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
             e.fast_store_imm_rax(w, (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off, imm);
         }
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
-            e.vn_stack_clear();
+            e.vn_stack_mark_dirty();
         }
         return;
     }
@@ -5839,11 +5866,11 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
             e.fast_store_imm_rdx(w, (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2, imm);
         }
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
-            e.vn_stack_clear();
+            e.vn_stack_mark_dirty();
         }
         return;
     }
-    e.vn_stack_clear();
+    e.vn_stack_mark_dirty();
     if e.loop_fast_streams > 0 {
         let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
         let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
@@ -6225,7 +6252,7 @@ fn emit_jcc(
 
 /// Fused decode + emit of a single sBPF instruction at `pc`.
 /// Returns `(slots_consumed, is_terminator)`.
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_sbpf_insn(
     cfg: SbpfCompileConfig,
@@ -8159,10 +8186,13 @@ struct RceWindow {
     needs_write2: bool,
     /// True if 1-base window spans a bypassed single-access non-base memory op (e.g. Borsh cursor deref).
     has_bypass: bool,
-    /// Pass 13C: `[stack_alias_min, stack_alias_max)` r10-relative stack interval read for spilled
-    /// pointer aliases (`stack_alias_min < stack_alias_max` iff any spilled alias was reloaded).
+    /// Pass 13C / 14A: `[stack_alias_min, stack_alias_max)` r10-relative stack interval read for
+    /// spilled pointer aliases (`stack_alias_min < stack_alias_max` iff any spilled alias was reloaded),
+    /// plus up to 6 dirty-spill runtime verification entries `(rbp_off, base_idx 0|1, delta)`.
     stack_alias_min: i32,
     stack_alias_max: i32,
+    dirty_checks: [(i32, u8, i32); 6],
+    num_dirty_checks: u8,
     end_pc_excl: usize,
 }
 
@@ -8211,6 +8241,8 @@ fn find_rce_window(
     let mut vn_stack = e.vn_stack;
     let mut stack_alias_min = i32::MAX;
     let mut stack_alias_max = i32::MIN;
+    let mut dirty_checks = [(0i32, 0u8, 0i32); 6];
+    let mut num_dirty_checks = 0u8;
     let mut v1_id = VN_NONE;
     let mut v1_off = 0i32;
     let sum0 = vn_sum[base_r as usize];
@@ -8254,6 +8286,7 @@ fn find_rce_window(
     let mut bypass_snap_wr0 = needs_write;
     let mut bypass_snap_sa_min = stack_alias_min;
     let mut bypass_snap_sa_max = stack_alias_max;
+    let mut bypass_snap_dc = num_dirty_checks;
 
     let mut written_mask: u16 = 0;
     if is_ld0 && (ld_dst0 as usize) < 10 {
@@ -8276,6 +8309,7 @@ fn find_rce_window(
     let mut snap_wr0 = needs_write;
     let mut snap_sa_min = stack_alias_min;
     let mut snap_sa_max = stack_alias_max;
+    let mut snap_dc = num_dirty_checks;
 
     let win_cap = end_limit.min(start_pc.saturating_add(160));
     let mut non_mem_gap = 0u32;
@@ -8401,24 +8435,53 @@ fn find_rce_window(
                     vn_sum[ld_dst as usize] = (VN_NONE, VN_NONE, 0);
                     written_mask |= 1u16 << ld_dst;
                     if w == MemWidth::B8 {
-                        if let Some((vid, voff)) = vn_stack_lookup_arr(&vn_stack, tot) {
-                            if vid == v0_id {
-                                if let Some(d) = voff.checked_sub(v0_off) {
-                                    if (-32768..=32767).contains(&d) {
-                                        vn_reg[ld_dst as usize] = (vid, voff);
-                                        alias0[ld_dst as usize] = d;
-                                        stack_alias_min = stack_alias_min.min(tot);
-                                        stack_alias_max = stack_alias_max.max(tot + 8);
-                                    }
-                                }
+                        if let Some((vid, voff, dirty)) = vn_stack_lookup_arr(&vn_stack, tot) {
+                            let matched: Option<(u8, i32)> = if vid == v0_id {
+                                voff.checked_sub(v0_off)
+                                    .filter(|d| (-32768..=32767).contains(d))
+                                    .map(|d| (0u8, d))
                             } else if base_r2 != 0xFF && vid == v1_id {
-                                if let Some(d) = voff.checked_sub(v1_off) {
-                                    if (-32768..=32767).contains(&d) {
-                                        vn_reg[ld_dst as usize] = (vid, voff);
-                                        alias1[ld_dst as usize] = d;
-                                        stack_alias_min = stack_alias_min.min(tot);
-                                        stack_alias_max = stack_alias_max.max(tot + 8);
+                                voff.checked_sub(v1_off)
+                                    .filter(|d| (-32768..=32767).contains(d))
+                                    .map(|d| (1u8, d))
+                            } else {
+                                None
+                            };
+                            if let Some((b_idx, d)) = matched {
+                                let dirty_ok = if !dirty {
+                                    true
+                                } else {
+                                    let mut found = false;
+                                    let mut conflict = false;
+                                    for &(co, cb, cd) in &dirty_checks[..num_dirty_checks as usize] {
+                                        if co == tot {
+                                            if cb == b_idx && cd == d {
+                                                found = true;
+                                            } else {
+                                                conflict = true;
+                                            }
+                                            break;
+                                        }
                                     }
+                                    if found {
+                                        true
+                                    } else if !conflict && (num_dirty_checks as usize) < dirty_checks.len() {
+                                        dirty_checks[num_dirty_checks as usize] = (tot, b_idx, d);
+                                        num_dirty_checks += 1;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if dirty_ok {
+                                    vn_reg[ld_dst as usize] = (vid, voff);
+                                    if b_idx == 0 {
+                                        alias0[ld_dst as usize] = d;
+                                    } else {
+                                        alias1[ld_dst as usize] = d;
+                                    }
+                                    stack_alias_min = stack_alias_min.min(tot);
+                                    stack_alias_max = stack_alias_max.max(tot + 8);
                                 }
                             }
                         }
@@ -8499,6 +8562,7 @@ fn find_rce_window(
                 snap_wr0 = needs_write;
                 snap_sa_min = stack_alias_min;
                 snap_sa_max = stack_alias_max;
+                snap_dc = num_dirty_checks;
                 base_r2 = br;
                 sum1 = vn_sum[br as usize];
                 let (v1_i, v1_o) = vn_reg[br as usize];
@@ -8554,9 +8618,10 @@ fn find_rce_window(
                 bypass_snap_wr0 = needs_write;
                 bypass_snap_sa_min = stack_alias_min;
                 bypass_snap_sa_max = stack_alias_max;
+                bypass_snap_dc = num_dirty_checks;
                 bypass_cnt += 1;
                 if is_st {
-                    vn_stack = [(0, VN_NONE, 0); 8];
+                    vn_stack = [(0, VN_NONE, 0, false); 8];
                 }
                 if is_ld && (ld_dst as usize) < 10 {
                     stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -8718,6 +8783,7 @@ fn find_rce_window(
         needs_write = bypass_snap_wr0;
         stack_alias_min = bypass_snap_sa_min;
         stack_alias_max = bypass_snap_sa_max;
+        num_dirty_checks = bypass_snap_dc;
     }
 
     // If `base_r2` only had 1 access and did NOT bridge any later `base_r` access, drop `base_r2`
@@ -8730,6 +8796,7 @@ fn find_rce_window(
         needs_write = snap_wr0;
         stack_alias_min = snap_sa_min;
         stack_alias_max = snap_sa_max;
+        num_dirty_checks = snap_dc;
     }
 
     // Require `base_r` itself to have >= 2 accesses (otherwise let `start_pc` use a single
@@ -8774,6 +8841,8 @@ fn find_rce_window(
         has_bypass: bypass_cnt > 0,
         stack_alias_min,
         stack_alias_max,
+        dirty_checks,
+        num_dirty_checks,
         end_pc_excl: last_mem_end,
     })
 }
@@ -8845,8 +8914,48 @@ fn reg_is_dead_in_sb(ver: Version, text: &[u8], start_pc: usize, limit: usize, r
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_cmp_jcc_operands_zf(
+    e: &mut FastEmitter,
+    is_jmp32: bool,
+    is_reg: bool,
+    is_set: bool,
+    cond: JmpCond,
+    d: u8,
+    s: u8,
+    imm_s: i32,
+) {
+    let w_bit = if is_jmp32 { 0u8 } else { 1u8 };
+    let xd = map_reg(d);
+    e.reserve_hot(32);
+    unsafe {
+        if is_set {
+            if is_reg {
+                e.fast_rr(w_bit, 0x85, xd, map_reg(s));
+            } else {
+                e.fast_imm32(w_bit, 0xF7, 0, xd, imm_s);
+            }
+        } else if is_reg {
+            e.fast_rr(w_bit, 0x39, xd, map_reg(s));
+        } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
+            let zf_ready = matches!(cond, JmpCond::Eq | JmpCond::Ne)
+                && if is_jmp32 {
+                    e.zf_reg == Some((d, false))
+                } else {
+                    matches!(e.zf_reg, Some((zr, _)) if zr == d)
+                };
+            if !zf_ready {
+                e.fast_rr(w_bit, 0x85, xd, xd);
+            }
+        } else {
+            e.fast_imm32(w_bit, 0x81, 7, xd, imm_s);
+        }
+    }
+}
+
 ///
 /// Returns `(final_pc, steps_emitted, terminated)`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn emit_block_body(
     cfg: SbpfCompileConfig,
@@ -8925,7 +9034,7 @@ fn emit_block_body(
                 }
                 let _ = skip_po;
             } else {
-                e.pending_diamond_stubs.push((jcc_po, after));
+                e.pending_diamond_stubs.push((jcc_po, after, 1, None));
             }
             e.zf_reg = None;
             if (d_skip as usize) < 10 {
@@ -8943,6 +9052,158 @@ fn emit_block_body(
                 break;
             }
             continue;
+        }
+
+        // 0a. Pass 14D-1: `mov rD, rA; add rD, rB; mov rX, 1; jlt rD, rA, +1; mov rX, 0; and rX, 1;
+        //     jne rX, 0, target` immediately followed by `jeq/jne rD, 0` (e.g. Solana BumpAllocator!):
+        //     emit `mov rD, rA; add rD, rB; jb stub; [mov rXd, 0]` preserving BOTH `CF` (overflow)
+        //     AND `ZF` (`rD == 0`), eliminating BOTH `cmp rD, rA` AND `test rD, rD`!
+        if opc0 == 0xbf
+            && e.superblock_total_k > 0
+            && !e.cold_emit_mode
+            && e.rce_base_reg == 0xFF
+            && cur + 8 <= limit
+            && max_rem >= 8
+        {
+            let (_, rd, ra, _, _, _) = read_raw_insn(text, cur);
+            let (o1, d1, rb, _, _, _) = read_raw_insn(text, cur + 1);
+            let (o2, rx, _, _, _, imm2_s) = read_raw_insn(text, cur + 2);
+            let (o3, d3, s3, off3, _, _) = read_raw_insn(text, cur + 3);
+            let (o4, d4, _, _, _, imm4_s) = read_raw_insn(text, cur + 4);
+            let (o5, d5, _, _, _, imm5_s) = read_raw_insn(text, cur + 5);
+            let (o6, d6, _, off6, _, imm6_s) = read_raw_insn(text, cur + 6);
+            let (o7, d7, _, _, _, imm7_s) = read_raw_insn(text, cur + 7);
+            if rd < 10
+                && ra < 10
+                && rd != ra
+                && o1 == 0x0f
+                && d1 == rd
+                && rb < 10
+                && rb != rd
+                && o2 == 0xb7
+                && rx < 10
+                && rx != rd
+                && rx != ra
+                && rx != rb
+                && imm2_s == 1
+                && o3 == 0xad
+                && d3 == rd
+                && s3 == ra
+                && off3 == 1
+                && o4 == 0xb7
+                && d4 == rx
+                && imm4_s == 0
+                && o5 == 0x57
+                && d5 == rx
+                && imm5_s == 1
+                && o6 == 0x55
+                && d6 == rx
+                && imm6_s == 0
+                && (o7 == 0x15 || o7 == 0x55)
+                && d7 == rd
+                && imm7_s == 0
+            {
+                let t_exit = ((cur + 6) as isize) + 1 + (off6 as isize);
+                if t_exit < (start_pc as isize) || t_exit >= (e.superblock_end_pc as isize) {
+                    let taken_refund = e.superblock_total_k.saturating_sub(step_idx + 7) + 1;
+                    let xd = map_reg(rd);
+                    let xa = map_reg(ra);
+                    let xb = map_reg(rb);
+                    e.reserve_hot(32);
+                    unsafe {
+                        e.fast_mov64_rr(xd, xa);
+                        e.fast_rr(1, 0x01, xd, xb); // add rd, rb (sets CF = (rd <u ra) AND ZF = (rd == 0)!)
+                    }
+                    let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
+                        && (t_exit < 0
+                            || (t_exit as usize) >= e.num_slots
+                            || e.is_cold_target(t_exit as usize))
+                    {
+                        match e.callee_body_kind {
+                            CalleeFrameKind::PureLeaf => Some(LBL_MATERIALIZE_LEAF),
+                            CalleeFrameKind::R6Only => Some(LBL_MATERIALIZE_R6ONLY),
+                            CalleeFrameKind::NoR69 => Some(LBL_MATERIALIZE_NOR69),
+                            CalleeFrameKind::R6Stack => Some(LBL_MATERIALIZE_R6STACK),
+                            CalleeFrameKind::R6R7 => Some(LBL_MATERIALIZE_R6R7),
+                            CalleeFrameKind::Full => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if !e.pure_leaf_zero_push
+                        && materialize_lbl.is_none()
+                        && e.eager
+                        && t_exit >= 0
+                        && (t_exit as usize) < e.num_slots
+                        && !e.is_cold_target(t_exit as usize)
+                    {
+                        e.reserve_hot(8);
+                        let po = (e.hot.len() + 2) as u32;
+                        unsafe {
+                            e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                        }
+                        e.pending_bool_exits.push((po, rx, 1, taken_refund as u8, t_exit));
+                    } else {
+                        let cold_off = e.cold.len() as u32;
+                        e.emit_cold_all(&[X64Insn::MovImm32(map_reg(rx), 1)]);
+                        if taken_refund > 0 {
+                            e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
+                        }
+                        if e.pure_leaf_zero_push {
+                            if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                                e.emit_cold_all(&[
+                                    X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                                    X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                ]);
+                                e.call_cold(LBL_PUSH_NOR69_HELPER);
+                                e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                                e.call_cold(LBL_PUSH_LEAF_HELPER);
+                            } else {
+                                e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
+                            }
+                        }
+                        if let Some(mlbl) = materialize_lbl {
+                            e.call_cold(mlbl);
+                        }
+                        if t_exit >= 0 && (t_exit as usize) < e.num_slots {
+                            if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                                e.call_cold(LBL_BLOCK_BASE + (t_exit as u32));
+                                e.jmp_cold(LBL_BLOCK_BASE + (thunk_exit_pc as u32));
+                            } else {
+                                e.jmp_cold(LBL_BLOCK_BASE + (t_exit as u32));
+                            }
+                        } else {
+                            e.emit_cold_all(&[
+                                X64Insn::MovImm64(Reg::Rax, t_exit as i64 as u64),
+                                X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                                X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
+                            ]);
+                            e.jmp_cold(LBL_EPILOGUE);
+                        }
+                        e.jcc_hot_to_cold_off(Cond::B, cold_off);
+                    }
+                    let rx_dead = reg_is_dead_in_sb(cfg.version, text, cur + 7, limit, rx);
+                    if !rx_dead {
+                        // Flag-preserving `mov rXd, 0` (`X64Insn::MovImm32`, NOT `xor`!) keeps hardware `ZF = (rD == 0)` live!
+                        e.emit_hot(X64Insn::MovImm32(map_reg(rx), 0));
+                        e.const_reg_val[rx as usize] = Some(0);
+                    } else {
+                        e.const_reg_val[rx as usize] = None;
+                    }
+                    e.stack_reg_off[rd as usize] = STACK_OFF_UNKNOWN;
+                    e.const_reg_val[rd as usize] = None;
+                    e.vn_add_rr(rd, ra, rb, 0);
+                    e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                    e.vn_kill(rx);
+                    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rd || cb == rx) {
+                        e.last_mem_rax = None;
+                    }
+                    e.zf_reg = Some((rd, true));
+                    cur += 7;
+                    step_idx += 7;
+                    continue;
+                }
+            }
         }
 
         // 0b. 5-insn OR 4-insn Rust checked_add/overflow bool-branch fusion (with optional
@@ -9260,6 +9521,443 @@ fn emit_block_body(
                         continue;
                     }
                 }
+
+                // 0b-ii. Pass 14B: `Jcc +1` diamond bool-branch fusion (proved in
+                //        `Tier1MemBranchProofs.diamond_bool_branch_fusion_sound`):
+                //        `mov rX, 1; [0..=2 r10-stack]; Jcc +1; mov rX, 0; [and rX, 1]; jne/je rX, 0, +1; skip_insn`
+                //        -> `[stack]; cmp/test; jcc stub(+2/+1 CU, set rX); [set rX]; skip_insn`!
+                if is_cond1
+                    && off1 == 1
+                    && d1 < 10
+                    && d1 != rx
+                    && (!is_reg1 || (s1 < 10 && s1 != rx))
+                    && o2 == 0xb7
+                    && d2 == rx
+                    && imm2_s == 0
+                {
+                    let (o3, d3, _, off3, _, imm3_s) = read_raw_insn(text, jcc_pc + 2);
+                    let diamond_match: Option<(usize, usize, bool)> =
+                        if o3 == 0x57 && d3 == rx && imm3_s == 1 && jcc_pc + 5 <= limit && max_rem >= 6 + pre_n {
+                            let (o4, d4, _, off4, _, imm4_s) = read_raw_insn(text, jcc_pc + 3);
+                            if (o4 == 0x55 || o4 == 0x15)
+                                && d4 == rx
+                                && imm4_s == 0
+                                && off4 == 1
+                                && jcc_pc + 5 < e.superblock_end_pc
+                            {
+                                Some((5 + pre_n, jcc_pc + 4, o4 == 0x15))
+                            } else {
+                                None
+                            }
+                        } else if (o3 == 0x55 || o3 == 0x15)
+                            && d3 == rx
+                            && imm3_s == 0
+                            && off3 == 1
+                            && jcc_pc + 4 <= limit
+                            && jcc_pc + 4 < e.superblock_end_pc
+                            && max_rem >= 5 + pre_n
+                        {
+                            Some((4 + pre_n, jcc_pc + 3, o3 == 0x15))
+                        } else {
+                            None
+                        };
+                    if let Some((pat_len, skip_pc, is_jeq_zero)) = diamond_match {
+                        let (so, sd, ss, _, _, _) = read_raw_insn(text, skip_pc);
+                        let swap_sub = cfg.version.swap_sub_imm();
+                        let skip_ok = so != 0x18
+                            && mem_lut[so as usize] == 1
+                            && sd < 10
+                            && sd != rx
+                            && (!(swap_sub && (so == 0x17 || so == 0x14)))
+                            && ((so & 0x08) == 0 || (ss < 10 && ss != rx));
+                        if skip_ok {
+                            let (cond1, is_set1) = match o1 >> 4 {
+                                0x1 => (JmpCond::Eq, false),
+                                0x2 => (JmpCond::Gt, false),
+                                0x3 => (JmpCond::Ge, false),
+                                0x4 => (JmpCond::Set, true),
+                                0x5 => (JmpCond::Ne, false),
+                                0x6 => (JmpCond::Sgt, false),
+                                0x7 => (JmpCond::Sge, false),
+                                0xa => (JmpCond::Lt, false),
+                                0xb => (JmpCond::Le, false),
+                                0xc => (JmpCond::Slt, false),
+                                _ => (JmpCond::Sle, false),
+                            };
+                            let branch_cond_opt = if is_jeq_zero {
+                                if is_set1 { Some(JmpCond::Eq) } else { invert_jmp_cond(cond1) }
+                            } else {
+                                Some(cond1)
+                            };
+                            if let Some(branch_cond) = branch_cond_opt {
+                                for pi in 0..pre_n {
+                                    let _ = emit_sbpf_insn(
+                                        cfg,
+                                        text,
+                                        num_slots,
+                                        cur + 1 + pi,
+                                        None,
+                                        resolve_syscall,
+                                        lookup_internal,
+                                        sym_cache.as_deref_mut(),
+                                        e,
+                                    );
+                                }
+                                emit_cmp_jcc_operands_zf(e, is_jmp32, is_reg1, is_set1, cond1, d1, s1, imm1_s);
+                                let xcc = map_jmp_cond(branch_cond);
+                                e.reserve_hot(8);
+                                let po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, xcc.opcode(), 0);
+                                }
+                                if is_jeq_zero {
+                                    e.reserve_hot(8);
+                                    unsafe {
+                                        e.put4(0x49, 0x83, 0x07, 1);
+                                    }
+                                }
+                                let rx_dead = reg_is_dead_in_sb(cfg.version, text, skip_pc + 1, limit, rx);
+                                if !rx_dead {
+                                    let xrx = map_reg(rx);
+                                    e.reserve_hot(8);
+                                    unsafe {
+                                        if is_jeq_zero {
+                                            e.fast_mov_imm32(xrx, 1);
+                                        } else {
+                                            e.fast_rr(0, 0x31, xrx, xrx);
+                                        }
+                                    }
+                                }
+                                e.zf_reg = None;
+                                e.const_reg_val[rx as usize] = None;
+                                e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                                e.vn_kill(rx);
+                                let _ = emit_sbpf_insn(
+                                    cfg,
+                                    text,
+                                    num_slots,
+                                    skip_pc,
+                                    None,
+                                    resolve_syscall,
+                                    lookup_internal,
+                                    sym_cache.as_deref_mut(),
+                                    e,
+                                );
+                                let after = e.hot.len() as u32;
+                                let taken_refund: u8 = if is_jeq_zero { 1 } else { 2 };
+                                let taken_set = if rx_dead {
+                                    None
+                                } else {
+                                    Some((rx, if is_jeq_zero { 0 } else { 1 }))
+                                };
+                                e.pending_diamond_stubs.push((po, after, taken_refund, taken_set));
+                                e.zf_reg = None;
+                                e.const_reg_val[sd as usize] = None;
+                                e.stack_reg_off[sd as usize] = STACK_OFF_UNKNOWN;
+                                e.vn_kill(sd);
+                                if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rx || cb == sd) {
+                                    e.last_mem_rax = None;
+                                }
+                                cur += pat_len + 1;
+                                step_idx += (pat_len + 1) as u32;
+                                continue;
+                            }
+                        }
+                    }
+
+                    // 0b-iii. Pass 14C: `mov rX, 1; [0..=2 r10-stack]; Jcc +1; mov rX, 0` diamond sinking!
+                    //         Elides `mov rXd, 1` on the hot fallthrough path by sinking `mov rXd, 1`
+                    //         into the taken diamond stub (exact +1 CU refund & exact rX on both paths!).
+                    if jcc_pc + 2 <= limit && jcc_pc + 2 < e.superblock_end_pc {
+                        let (cond1, is_set1) = match o1 >> 4 {
+                            0x1 => (JmpCond::Eq, false),
+                            0x2 => (JmpCond::Gt, false),
+                            0x3 => (JmpCond::Ge, false),
+                            0x4 => (JmpCond::Set, true),
+                            0x5 => (JmpCond::Ne, false),
+                            0x6 => (JmpCond::Sgt, false),
+                            0x7 => (JmpCond::Sge, false),
+                            0xa => (JmpCond::Lt, false),
+                            0xb => (JmpCond::Le, false),
+                            0xc => (JmpCond::Slt, false),
+                            _ => (JmpCond::Sle, false),
+                        };
+                        for pi in 0..pre_n {
+                            let _ = emit_sbpf_insn(
+                                cfg,
+                                text,
+                                num_slots,
+                                cur + 1 + pi,
+                                None,
+                                resolve_syscall,
+                                lookup_internal,
+                                sym_cache.as_deref_mut(),
+                                e,
+                            );
+                        }
+                        emit_cmp_jcc_operands_zf(e, is_jmp32, is_reg1, is_set1, cond1, d1, s1, imm1_s);
+                        let xcc = map_jmp_cond(cond1);
+                        e.reserve_hot(16);
+                        let po = (e.hot.len() + 2) as u32;
+                        unsafe {
+                            e.put2_u32(0x0F, xcc.opcode(), 0);
+                            let xrx = map_reg(rx);
+                            e.fast_rr(0, 0x31, xrx, xrx); // xor rXd, rXd (mov rX, 0 on fallthrough!)
+                        }
+                        let after = e.hot.len() as u32;
+                        e.pending_diamond_stubs.push((po, after, 1, Some((rx, 1))));
+                        e.zf_reg = None;
+                        e.const_reg_val[rx as usize] = None;
+                        e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                        e.vn_kill(rx);
+                        if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rx) {
+                            e.last_mem_rax = None;
+                        }
+                        cur += 3 + pre_n;
+                        step_idx += (3 + pre_n) as u32;
+                        continue;
+                    }
+                }
+            } else if rx < 10 && imm0_s == 0 {
+                // 0b-iv. Pass 14D-2: `mov rD, 0; [0..=1 independent LDDW]; Jcc side_exit` dead-zero-init
+                //        sinking (e.g. Solana BumpAllocator OOM return `r0 = 0; lddw r1, end; jgt r2, r1, exit;
+                //        [const_fixed store]; mov r0, r3`!): sinks `xor rDd, rDd` into the side-exit stub!
+                let (has_lddw, br_pc, insns_cnt) = if !cfg.version.disable_lddw()
+                    && cur + 3 < limit
+                    && text[(cur + 1) * 8] == 0x18
+                {
+                    let (_, d_ld, _, _, _, _) = read_raw_insn(text, cur + 1);
+                    if d_ld < 10 && d_ld != rx {
+                        (true, cur + 3, 3u32)
+                    } else {
+                        (false, 0, 0)
+                    }
+                } else if cur + 2 <= limit {
+                    (false, cur + 1, 2u32)
+                } else {
+                    (false, 0, 0)
+                };
+                if insns_cnt > 0 && br_pc + 1 < e.superblock_end_pc && max_rem >= insns_cnt as usize {
+                    let (ob, db, sb, offb, _, immb_s) = read_raw_insn(text, br_pc);
+                    let cb = ob & 0x07;
+                    let is_j32 = cb == 0x06 && cfg.version.enable_jmp32();
+                    let is_condb = (cb == 0x05
+                        && ob != 0x05
+                        && ob != 0x85
+                        && ob != 0x8d
+                        && ob != 0x95
+                        && ob != 0x9d)
+                        || is_j32;
+                    let is_regb = (ob & 0x08) != 0;
+                    if is_condb && db < 10 && db != rx && (!is_regb || (sb < 10 && sb != rx)) {
+                        let t_exit = (br_pc as isize) + 1 + (offb as isize);
+                        if t_exit < (start_pc as isize) || t_exit >= (e.superblock_end_pc as isize) {
+                            // Verify `rx` is unconditionally overwritten on fallthrough before any read
+                            // of `rx`, branch, call, exit, or potentially-faulting memory op (allowing
+                            // already-verified `const_fixed_checked` stores/loads that don't touch `rx`!).
+                            let mut dead_on_ft = false;
+                            let mut sim_cval = e.const_reg_val;
+                            if has_lddw {
+                                let (_, d_ld, _, _, lo_u, _) = read_raw_insn(text, cur + 1);
+                                let hi_u = u32::from_le_bytes(
+                                    text[(cur + 2) * 8 + 4..(cur + 2) * 8 + 8].try_into().unwrap(),
+                                );
+                                sim_cval[d_ld as usize] = Some((lo_u as u64) | ((hi_u as u64) << 32));
+                            }
+                            let mut q = br_pc + 1;
+                            let mut qsteps = 0usize;
+                            while q < limit && qsteps < 8 {
+                                let (qo, qd, qs, qo16, qlo, _) = read_raw_insn(text, q);
+                                if qo == 0x18 {
+                                    if cfg.version.disable_lddw() || q + 1 >= limit {
+                                        break;
+                                    }
+                                    if qd == rx {
+                                        dead_on_ft = true;
+                                        break;
+                                    }
+                                    if (qd as usize) < 10 {
+                                        let qhi = u32::from_le_bytes(
+                                            text[(q + 1) * 8 + 4..(q + 1) * 8 + 8].try_into().unwrap(),
+                                        );
+                                        sim_cval[qd as usize] = Some((qlo as u64) | ((qhi as u64) << 32));
+                                    }
+                                    q += 2;
+                                    qsteps += 1;
+                                    continue;
+                                }
+                                let qc = qo & 0x07;
+                                if qc == 0x05 || qc == 0x06 {
+                                    break;
+                                }
+                                if let Some((is_ld, is_st, br, ld_dst, mo, w)) =
+                                    decode_mem_meta(cfg.version, qo, qd, qs, qo16)
+                                {
+                                    let is_stx = is_st
+                                        && ((qo & 0x07) == 0x03
+                                            || (cfg.version.move_mem_classes() && (qo & 0x0F) == 0x0F));
+                                    if br == rx || (is_stx && qs == rx) {
+                                        break;
+                                    }
+                                    let safe_nonfault = static_stack_rbp_off(cfg, e, br, mo, w).is_some()
+                                        || ((br as usize) < 10
+                                            && sim_cval[br as usize].is_some_and(|cv| {
+                                                let va = cv.wrapping_add(mo as i64 as u64);
+                                                let sl = va >> 32;
+                                                (1..=3).contains(&sl) && {
+                                                    let (cva, cw, cwr) = e.const_fixed_checked[sl as usize];
+                                                    cva == va && (w.bytes() as u32) <= cw && (!is_st || cwr)
+                                                }
+                                            }));
+                                    if !safe_nonfault {
+                                        break;
+                                    }
+                                    if is_ld && ld_dst == rx {
+                                        dead_on_ft = true;
+                                        break;
+                                    }
+                                    if is_ld && (ld_dst as usize) < 10 {
+                                        sim_cval[ld_dst as usize] = None;
+                                    }
+                                    q += 1;
+                                    qsteps += 1;
+                                    continue;
+                                }
+                                if qo == 0xb7 || qo == 0xb4 {
+                                    if qd == rx {
+                                        dead_on_ft = true;
+                                        break;
+                                    }
+                                } else if qo == 0xbf || qo == 0xbc {
+                                    if qs == rx {
+                                        break;
+                                    }
+                                    if qd == rx {
+                                        dead_on_ft = true;
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                                if (qd as usize) < 10 {
+                                    sim_cval[qd as usize] = None;
+                                }
+                                q += 1;
+                                qsteps += 1;
+                            }
+                            if dead_on_ft {
+                                if has_lddw {
+                                    let _ = emit_sbpf_insn(
+                                        cfg,
+                                        text,
+                                        num_slots,
+                                        cur + 1,
+                                        None,
+                                        resolve_syscall,
+                                        lookup_internal,
+                                        sym_cache.as_deref_mut(),
+                                        e,
+                                    );
+                                }
+                                let (condb, is_setb) = match ob >> 4 {
+                                    0x1 => (JmpCond::Eq, false),
+                                    0x2 => (JmpCond::Gt, false),
+                                    0x3 => (JmpCond::Ge, false),
+                                    0x4 => (JmpCond::Set, true),
+                                    0x5 => (JmpCond::Ne, false),
+                                    0x6 => (JmpCond::Sgt, false),
+                                    0x7 => (JmpCond::Sge, false),
+                                    0xa => (JmpCond::Lt, false),
+                                    0xb => (JmpCond::Le, false),
+                                    0xc => (JmpCond::Slt, false),
+                                    _ => (JmpCond::Sle, false),
+                                };
+                                emit_cmp_jcc_operands_zf(e, is_j32, is_regb, is_setb, condb, db, sb, immb_s);
+                                let xcc = map_jmp_cond(condb);
+                                let taken_refund = e.superblock_total_k.saturating_sub(step_idx + insns_cnt);
+                                let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
+                                    && (t_exit < 0
+                                        || (t_exit as usize) >= e.num_slots
+                                        || e.is_cold_target(t_exit as usize))
+                                {
+                                    match e.callee_body_kind {
+                                        CalleeFrameKind::PureLeaf => Some(LBL_MATERIALIZE_LEAF),
+                                        CalleeFrameKind::R6Only => Some(LBL_MATERIALIZE_R6ONLY),
+                                        CalleeFrameKind::NoR69 => Some(LBL_MATERIALIZE_NOR69),
+                                        CalleeFrameKind::R6Stack => Some(LBL_MATERIALIZE_R6STACK),
+                                        CalleeFrameKind::R6R7 => Some(LBL_MATERIALIZE_R6R7),
+                                        CalleeFrameKind::Full => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                if !e.pure_leaf_zero_push
+                                    && materialize_lbl.is_none()
+                                    && e.eager
+                                    && t_exit >= 0
+                                    && (t_exit as usize) < e.num_slots
+                                    && !e.is_cold_target(t_exit as usize)
+                                {
+                                    e.reserve_hot(8);
+                                    let po = (e.hot.len() + 2) as u32;
+                                    unsafe {
+                                        e.put2_u32(0x0F, xcc.opcode(), 0);
+                                    }
+                                    e.pending_bool_exits.push((po, rx, 0, taken_refund as u8, t_exit));
+                                } else {
+                                    let cold_off = e.cold.len() as u32;
+                                    let xrx = map_reg(rx);
+                                    e.emit_cold_all(&[X64Insn::XorRR32(xrx, xrx)]);
+                                    if taken_refund > 0 {
+                                        e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
+                                    }
+                                    if e.pure_leaf_zero_push {
+                                        if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                                            e.emit_cold_all(&[
+                                                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                                                X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                            ]);
+                                            e.call_cold(LBL_PUSH_NOR69_HELPER);
+                                            e.emit_cold_all(&[X64Insn::MovImm32(Reg::Rax, thunk_exit_pc as u32)]);
+                                            e.call_cold(LBL_PUSH_LEAF_HELPER);
+                                        } else {
+                                            e.call_cold(LBL_PUSH_LEAF_FROM_SLOT);
+                                        }
+                                    }
+                                    if let Some(mlbl) = materialize_lbl {
+                                        e.call_cold(mlbl);
+                                    }
+                                    if t_exit >= 0 && (t_exit as usize) < e.num_slots {
+                                        if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                                            e.call_cold(LBL_BLOCK_BASE + (t_exit as u32));
+                                            e.jmp_cold(LBL_BLOCK_BASE + (thunk_exit_pc as u32));
+                                        } else {
+                                            e.jmp_cold(LBL_BLOCK_BASE + (t_exit as u32));
+                                        }
+                                    } else {
+                                        e.emit_cold_all(&[
+                                            X64Insn::MovImm64(Reg::Rax, t_exit as i64 as u64),
+                                            X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+                                            X64Insn::StoreMemImm32(Reg::R15, CTX_EXIT_CODE_OFF, EXIT_CODE_CONTINUE),
+                                        ]);
+                                        e.jmp_cold(LBL_EPILOGUE);
+                                    }
+                                    e.jcc_hot_to_cold_off(xcc, cold_off);
+                                }
+                                e.zf_reg = None;
+                                e.const_reg_val[rx as usize] = None;
+                                e.stack_reg_off[rx as usize] = STACK_OFF_UNKNOWN;
+                                e.vn_kill(rx);
+                                if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rx) {
+                                    e.last_mem_rax = None;
+                                }
+                                cur = br_pc + 1;
+                                step_idx += insns_cnt;
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -9284,7 +9982,7 @@ fn emit_block_body(
             {
                 if let Some(win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
                 let const_span = (win.max_end - win.min_off) as u32;
-                let mut slow0_patches = [0u32; 8];
+                let mut slow0_patches = [0u32; 16];
                 let mut slow0_cnt = 0usize;
                 let mut slow1_patches = [0u32; 8];
                 let mut slow1_cnt = 0usize;
@@ -9294,6 +9992,31 @@ fn emit_block_body(
                 let saved_vn_reg = e.vn_reg;
                 let saved_vn_sum = e.vn_sum;
                 let saved_vn_stack = e.vn_stack;
+
+                // Pass 14A: Runtime verification for speculative dirty stack spills (proved in
+                // `Tier2RceLeafProofs.rce_dirty_stack_alias_runtime_check_sound`): emitted BEFORE
+                // `emit_rce_check` (stack depth 0) so `matchRceCheckPreamble` matches 100% unchanged!
+                if win.num_dirty_checks > 0 {
+                    e.emit_hot(X64Insn::Load64(Reg::Rdx, Reg::Rbp, HOST_R10_RBP_OFF));
+                    for &(rbp_off, base_idx, delta) in &win.dirty_checks[..win.num_dirty_checks as usize] {
+                        let br = if base_idx == 1 { win.base_r2 } else { win.base_r };
+                        let xbr = map_reg(br);
+                        let cmp_reg = if delta == 0 {
+                            xbr
+                        } else {
+                            e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, xbr, delta));
+                            Reg::Rcx
+                        };
+                        e.emit_hot(X64Insn::CmpMemRR64(Reg::Rdx, rbp_off, cmp_reg));
+                        e.reserve_hot(8);
+                        let po = (e.hot.len() + 2) as u32;
+                        unsafe {
+                            e.put2_u32(0x0F, Cond::Ne.opcode(), 0);
+                        }
+                        slow0_patches[slow0_cnt] = po;
+                        slow0_cnt += 1;
+                    }
+                }
 
                 // Pass 13C exact interval non-aliasing guard (proved in `exact_stack_slot_interval_disjoint`):
                 // Emitted BEFORE `emit_rce_check` so `matchRceCheckPreamble` matches 100% unchanged!
@@ -9306,7 +10029,7 @@ fn emit_block_body(
                                                span: u32,
                                                s_min: i32,
                                                s_max: i32,
-                                               patches: &mut [u32; 8],
+                                               patches: &mut [u32],
                                                cnt: &mut usize| {
                     e.reserve_hot(96);
                     unsafe {
@@ -9357,7 +10080,7 @@ fn emit_block_body(
                                       min_off: i64,
                                       span: u32,
                                       needs_write: bool,
-                                      patches: &mut [u32; 8],
+                                      patches: &mut [u32],
                                       cnt: &mut usize| {
                     e.reserve_hot(64);
                     unsafe {
@@ -9478,6 +10201,10 @@ fn emit_block_body(
                 e.rce_min_off2 = win.min_off2 as i32;
                 e.rce_stack_alias_min = win.stack_alias_min;
                 e.rce_stack_alias_max = win.stack_alias_max;
+                e.rce_dirty_len = win.num_dirty_checks;
+                for i in 0..(win.num_dirty_checks as usize) {
+                    e.rce_dirty_offs[i] = win.dirty_checks[i].0;
+                }
                 e.rce_alias0 = [STACK_OFF_UNKNOWN; 10];
                 e.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
                 e.rce_sum0 = e.vn_sum[win.base_r as usize];
@@ -9562,7 +10289,7 @@ fn emit_block_body(
                                 e.put4(0x49, 0x83, 0x07, 1);
                             }
                         } else {
-                            e.pending_diamond_stubs.push((jcc_po, after));
+                            e.pending_diamond_stubs.push((jcc_po, after, 1, None));
                         }
                         e.zf_reg = None;
                         if (d_skip as usize) < 10 {
@@ -9679,6 +10406,7 @@ fn emit_block_body(
                 e.rce_v1 = (VN_NONE, 0);
                 e.rce_stack_alias_min = 0;
                 e.rce_stack_alias_max = 0;
+                e.rce_dirty_len = 0;
                 e.rce_alias0 = [STACK_OFF_UNKNOWN; 10];
                 e.rce_alias1 = [STACK_OFF_UNKNOWN; 10];
                 e.rce_sum0 = (VN_NONE, VN_NONE, 0);
@@ -9689,11 +10417,10 @@ fn emit_block_body(
                 let saved_fast_vn_next = e.vn_next;
                 let saved_fast_vn_reg = e.vn_reg;
                 let saved_fast_vn_sum = e.vn_sum;
-                let saved_fast_vn_stack = if win.needs_write || win.needs_write2 || win.has_bypass {
-                    [(0, VN_NONE, 0); 8]
-                } else {
-                    e.vn_stack
-                };
+                let mut saved_fast_vn_stack = e.vn_stack;
+                if win.needs_write || win.needs_write2 || win.has_bypass {
+                    vn_stack_mark_dirty_arr(&mut saved_fast_vn_stack);
+                }
 
                 if e.use_cold_rce && !e.cold_emit_mode {
                     // Out-of-line cold RCE fallback: 0 `jmp done` in `e.hot`, 0 cold bytes in L1i!
@@ -9909,7 +10636,7 @@ fn emit_block_body(
                                 e.put4(0x49, 0x83, 0x07, 1);
                             }
                         } else {
-                            e.pending_diamond_stubs.push((jcc_po, after));
+                            e.pending_diamond_stubs.push((jcc_po, after, 1, None));
                         }
                         e.zf_reg = None;
                         if (d_skip as usize) < 10 {
@@ -10277,7 +11004,7 @@ fn emit_block_body(
                             e.vn_reg = saved_vn_reg;
                             e.vn_sum = saved_vn_sum;
                             if is_st {
-                                e.vn_stack_clear();
+                                e.vn_stack_mark_dirty();
                             }
                             if is_slot_base {
                                 e.const_fixed_checked[slot as usize] =

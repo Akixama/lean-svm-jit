@@ -5539,3 +5539,317 @@ fn adversarial_round13_rotated_blk2_early_exit_bound_vn_stack_rce_and_tail_diamo
         }
     }
 }
+
+#[test]
+fn adversarial_round14_dirty_vn_stack_rce_diamond_bool_sink_and_add_cf_zf() {
+    let enc = |opc: u8, dst: u8, src: u8, off: i16, imm: i32| -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = opc;
+        b[1] = (src << 4) | (dst & 0x0f);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    };
+    let enc_lddw = |dst: u8, val: u64| -> [[u8; 8]; 2] {
+        [
+            enc(0x18, dst, 0, 0, val as u32 as i32),
+            enc(0x00, 0, 0, 0, (val >> 32) as u32 as i32),
+        ]
+    };
+    let pack = |insns: &[[u8; 8]]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(insns.len() * 8);
+        for i in insns {
+            v.extend_from_slice(i);
+        }
+        v
+    };
+    let make_ctx = |cu: i64,
+                    regs: [u64; 11],
+                    stack: &mut [u8],
+                    a1: u64,
+                    b1: &mut [u8],
+                    a2: u64,
+                    b2: &mut [u8]|
+     -> SbpfJitContext {
+        const STACK_VA: u64 = 0x2_0000_0000;
+        let mut ctx = SbpfJitContext::default();
+        ctx.cu_remaining = cu;
+        ctx.regs = regs;
+        ctx.regs[10] = STACK_VA + 4096;
+        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(STACK_VA);
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: STACK_VA,
+            read_len: stack.len() as u64,
+            write_len: stack.len() as u64,
+            host_ptr: stack.as_mut_ptr() as u64,
+        };
+        if !b1.is_empty() {
+            let e1 = TlbEntry {
+                vaddr: a1,
+                read_len: b1.len() as u64,
+                write_len: b1.len() as u64,
+                host_ptr: b1.as_mut_ptr() as u64,
+            };
+            let idx1 = (((a1 >> 20) ^ (a1 >> 28)) & 63) as usize;
+            ctx.tlb[idx1] = e1;
+        }
+        if !b2.is_empty() {
+            let e2 = TlbEntry {
+                vaddr: a2,
+                read_len: b2.len() as u64,
+                write_len: b2.len() as u64,
+                host_ptr: b2.as_mut_ptr() as u64,
+            };
+            let idx2 = (((a2 >> 20) ^ (a2 >> 28)) & 63) as usize;
+            ctx.tlb[idx2] = e2;
+        }
+        ctx
+    };
+
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0020_0000;
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        validate_on_compile: false,
+    };
+    let mut stack = vec![0u8; 4096 * 4];
+
+    // 1. Pass 14A: Dirty-spill runtime-verified `vn_stack` RCE (`pump[0] pc=8290` shape!)
+    //    Spills `r3 + 32` to `[r10 - 160]`, performs an unrelated writable 2-store RCE on `r2`
+    //    (marking `vn_stack` dirty!), then starts a 2-base RCE on `r3` + `r6` reloading `[r10 - 160]`.
+    {
+        let text = pack(&[
+            enc(0xbf, 7, 3, 0, 0),     // 0: mov r7, r3
+            enc(0x07, 7, 0, 0, 32),    // 1: add r7, 32
+            enc(0x7b, 10, 7, -160, 0), // 2: stxdw [r10-160], r7
+            enc(0x7b, 2, 4, 8, 0),     // 3: stxdw [r2+8], r4   <-- RCE #1 (marks vn_stack dirty!)
+            enc(0x7b, 2, 4, 0, 0),     // 4: stxdw [r2+0], r4
+            enc(0x79, 8, 3, 0, 0),     // 5: ldxdw r8, [r3+0]   <-- RCE #2 (r3 + r6 w/ dirty_check[-160]!)
+            enc(0x7b, 6, 4, 0, 0),     // 6: stxdw [r6+0], r4
+            enc(0x7b, 6, 8, 8, 0),     // 7: stxdw [r6+8], r8
+            enc(0x79, 9, 10, -160, 0), // 8: ldxdw r9, [r10-160]
+            enc(0x79, 5, 9, 0, 0),     // 9: ldxdw r5, [r9+0]
+            enc(0x79, 0, 9, 8, 0),     // 10: ldxdw r0, [r9+8]
+            enc(0x0f, 0, 5, 0, 0),     // 11: add r0, r5
+            enc(0x95, 0, 0, 0, 0),     // 12: exit
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &text,
+            0,
+            true,
+            &|_| false,
+            &|_| None,
+        )
+        .unwrap();
+        verify_x64_and_fp("round14_dirty_vn_stack_rce", prog_eager.machine_code_bytes());
+
+        let mut buf_in = vec![0u8; 64];
+        buf_in[0..8].copy_from_slice(&111u64.to_le_bytes());
+        buf_in[32..40].copy_from_slice(&200u64.to_le_bytes());
+        buf_in[40..48].copy_from_slice(&300u64.to_le_bytes());
+        let mut buf_alt = vec![0u8; 64];
+        buf_alt[0..8].copy_from_slice(&7000u64.to_le_bytes());
+        buf_alt[8..16].copy_from_slice(&8000u64.to_le_bytes());
+
+        // 1a. Both `r2` and `r6` disjoint (runtime cmp passes -> fast RCE!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b1 = buf_in.clone();
+            let mut b2 = buf_alt.clone();
+            let mut regs = [0u64; 11];
+            regs[2] = A2 + 16;
+            regs[3] = A1;
+            regs[4] = A2;
+            regs[6] = A2 + 32;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok);
+            assert_eq!(ctx.regs[0], 500, "1a disjoint dirty-check fast RCE ({tag})");
+            assert_eq!(500 - ctx.cu_remaining, 13);
+        }
+
+        // 1b. ADVERSARIAL PRE-WINDOW OVERWRITE (`r2 = r10 - 160` overwrites `[r10-160]` with `A2`!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b1 = buf_in.clone();
+            let mut b2 = buf_alt.clone();
+            let mut regs = [0u64; 11];
+            regs[2] = 0x2_0000_0000 + 4096 - 160; // aliases `[r10-160]` in RCE #1!
+            regs[3] = A1;
+            regs[4] = A2;
+            regs[6] = A2 + 32;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok);
+            assert_eq!(
+                ctx.regs[0], 15000,
+                "1b pre-window overwrite MUST fail dirty runtime cmp and read A2[0..16] ({tag})"
+            );
+            assert_eq!(500 - ctx.cu_remaining, 13);
+        }
+
+        // 1c. ADVERSARIAL MID-WINDOW OVERWRITE (`r2` disjoint, `r6 = r10 - 160` overwrites mid-window!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b1 = buf_in.clone();
+            let mut b2 = buf_alt.clone();
+            let mut regs = [0u64; 11];
+            regs[2] = A2 + 16;
+            regs[3] = A1;
+            regs[4] = A2;
+            regs[6] = 0x2_0000_0000 + 4096 - 160; // aliases `[r10-160]` inside RCE #2!
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok);
+            assert_eq!(
+                ctx.regs[0], 15000,
+                "1c mid-window overwrite MUST fail disjoint guard and read A2[0..16] ({tag})"
+            );
+            assert_eq!(500 - ctx.cu_remaining, 13);
+        }
+    }
+
+    // 2. Pass 14B + 14C: `Jcc +1` diamond bool-branch fusion (`jne +1` & `jeq +1`) + diamond sinking!
+    //    pc 0: mov r4, 1
+    //    pc 1: jgt r1, r5, +1  (-> 3)
+    //    pc 2: mov r4, 0
+    //    pc 3: jne r4, 0, +1   (-> 5, diamond bool-branch! skips pc 4 when r1 > r5)
+    //    pc 4: mov r8, r1      (executed iff r1 <= r5)
+    //    pc 5: mov r2, 1       <-- Pass 14C diamond sinking (with interleaved r10 stack load!)
+    //    pc 6: stxdw [r10-16], r8
+    //    pc 7: jlt r1, r5, +1  (-> 9)
+    //    pc 8: mov r2, 0
+    //    pc 9: mov r0, r8
+    //    pc 10: add r0, r2
+    //    pc 11: add r0, r4     <-- keeps r4 live to verify exact r4 on BOTH paths!
+    //    pc 12: exit
+    {
+        let text = pack(&[
+            enc(0xb7, 4, 0, 0, 1),    // 0: mov r4, 1
+            enc(0x2d, 1, 5, 1, 0),    // 1: jgt r1, r5, +1 -> 3
+            enc(0xb7, 4, 0, 0, 0),    // 2: mov r4, 0
+            enc(0x55, 4, 0, 1, 0),    // 3: jne r4, 0, +1 -> 5
+            enc(0xbf, 8, 1, 0, 0),    // 4: mov r8, r1
+            enc(0xb7, 2, 0, 0, 1),    // 5: mov r2, 1
+            enc(0x7b, 10, 8, -16, 0), // 6: stxdw [r10-16], r8
+            enc(0xad, 1, 5, 1, 0),    // 7: jlt r1, r5, +1 -> 9
+            enc(0xb7, 2, 0, 0, 0),    // 8: mov r2, 0
+            enc(0xbf, 0, 8, 0, 0),    // 9: mov r0, r8
+            enc(0x0f, 0, 2, 0, 0),    // 10: add r0, r2
+            enc(0x0f, 0, 4, 0, 0),    // 11: add r0, r4
+            enc(0x95, 0, 0, 0, 0),    // 12: exit
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &text,
+            0,
+            true,
+            &|_| false,
+            &|_| None,
+        )
+        .unwrap();
+        verify_x64_and_fp("round14_diamond_bool_and_sink", prog_eager.machine_code_bytes());
+
+        // Cases: (r1, r5, r8_init, exp_r4, exp_r2, exp_r8, exp_cu)
+        for &(r1, r5, r8_in, er4, er2, er8, ecu) in &[
+            (10u64, 5u64, 77u64, 1u64, 0u64, 77u64, 11i64), // r1 > r5: skips pc2 & pc4 (-2 CU), runs pc8
+            (3u64, 5u64, 77u64, 0u64, 1u64, 3u64, 12i64),   // r1 < r5: runs pc2 & pc4, skips pc8 (-1 CU)
+            (5u64, 5u64, 77u64, 0u64, 0u64, 5u64, 13i64),   // r1 == r5: runs ALL 13 insns!
+        ] {
+            for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+                let mut b1 = vec![];
+                let mut b2 = vec![];
+                let mut regs = [0u64; 11];
+                regs[1] = r1;
+                regs[5] = r5;
+                regs[8] = r8_in;
+                let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok);
+                assert_eq!(ctx.regs[4], er4, "r1={r1} r5={r5} {tag} r4");
+                assert_eq!(ctx.regs[2], er2, "r1={r1} r5={r5} {tag} r2");
+                assert_eq!(ctx.regs[8], er8, "r1={r1} r5={r5} {tag} r8");
+                assert_eq!(ctx.regs[0], er8 + er2 + er4, "r1={r1} r5={r5} {tag} r0");
+                assert_eq!(500 - ctx.cu_remaining, ecu, "r1={r1} r5={r5} {tag} CU");
+            }
+        }
+    }
+
+    // 3. Pass 14D-1 + 14D-2: `mov+add+CF+ZF` fusion + `mov r0, 0; lddw; jgt` dead-zero-init sinking!
+    {
+        let ld_end = enc_lddw(1, 0x3_0004_0000);
+        let text = pack(&[
+            enc(0xbf, 3, 4, 0, 0),   // 0: mov r3, r4
+            enc(0x0f, 3, 2, 0, 0),   // 1: add r3, r2
+            enc(0xb7, 5, 0, 0, 1),   // 2: mov r5, 1
+            enc(0xad, 3, 4, 1, 0),   // 3: jlt r3, r4, +1 -> 5 (overflow!)
+            enc(0xb7, 5, 0, 0, 0),   // 4: mov r5, 0
+            enc(0x57, 5, 0, 0, 1),   // 5: and r5, 1
+            enc(0x55, 5, 0, 9, 0),   // 6: jne r5, 0, +9 -> 16 (overflow exit!)
+            enc(0x15, 3, 0, 10, 0),  // 7: jeq r3, 0, +10 -> 18 (zero exit!)
+            enc(0xb7, 0, 0, 0, 0),   // 8: mov r0, 0  <-- Pass 14D-2 dead-zero-init sinking!
+            ld_end[0],               // 9..10: lddw r1, 0x3_0004_0000
+            ld_end[1],
+            enc(0x2d, 3, 1, 3, 0),   // 11: jgt r3, r1, +3 -> 15 (OOM exit returning r0 = 0!)
+            enc(0x7b, 10, 3, -8, 0), // 12: stxdw [r10-8], r3 (non-faulting static stack store!)
+            enc(0xbf, 0, 3, 0, 0),   // 13: mov r0, r3 (unconditionally overwrites r0!)
+            enc(0x95, 0, 0, 0, 0),   // 14: exit
+            enc(0x95, 0, 0, 0, 0),   // 15: OOM exit (returns r0 = 0!)
+            enc(0xb7, 0, 0, 0, 99),  // 16: overflow exit (returns r0 = 99, r5 = 1)
+            enc(0x95, 0, 0, 0, 0),   // 17: exit
+            enc(0xb7, 0, 0, 0, 77),  // 18: zero exit (returns r0 = 77, r5 = 0)
+            enc(0x95, 0, 0, 0, 0),   // 19: exit
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &text,
+            0,
+            true,
+            &|_| false,
+            &|_| None,
+        )
+        .unwrap();
+        verify_x64_and_fp("round14_add_cf_zf_and_zero_sink", prog_eager.machine_code_bytes());
+
+        // (r4, r2, exp_r0, exp_r5, exp_cu)
+        for &(r4, r2, er0, er5, ecu) in &[
+            (100u64, 23u64, 123u64, 0u64, 14i64),            // normal hot path (14 insns: lddw = 1 insn)
+            (u64::MAX, 1u64, 99u64, 1u64, 8i64),             // overflow: skips pc4 -> 6 + 2 = 8 CU!
+            (0u64, 0u64, 77u64, 0u64, 10i64),                // zero sum: 8 + 2 = 10 CU!
+            (0x3_0004_0000u64, 1u64, 0u64, 0u64, 12i64),     // OOM: 11 + 1 = 12 CU, r0 = 0!
+        ] {
+            for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+                let mut b1 = vec![];
+                let mut b2 = vec![];
+                let mut regs = [0u64; 11];
+                regs[4] = r4;
+                regs[2] = r2;
+                let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok);
+                assert_eq!(ctx.regs[0], er0, "r4={r4:#x} r2={r2:#x} {tag} r0");
+                assert_eq!(ctx.regs[5], er5, "r4={r4:#x} r2={r2:#x} {tag} r5");
+                assert_eq!(500 - ctx.cu_remaining, ecu, "r4={r4:#x} r2={r2:#x} {tag} CU");
+            }
+        }
+    }
+}

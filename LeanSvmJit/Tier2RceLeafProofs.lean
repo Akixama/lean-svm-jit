@@ -604,4 +604,19 @@ theorem witness_pure_leaf_superblock_valid_and_mutations_rejected :
     validatePureLeafSuperblock 64 5 hdr (some (.addMemImm64 .r15 0 4)) = false := by
   decide
 
+/-- **Round 14 Theorem 1 (`rce_dirty_stack_alias_runtime_check_sound`):**
+    If a speculative dirty stack slot at VM address `[sLo, sLo + 8)` is runtime-verified at
+    RCE preheader entry to hold `base + delta` (`mem0 = base + delta`), and every subsequent
+    store in the window writes exclusively to addresses outside `[sLo, sLo + 8)` (so `mem1`
+    agrees with `mem0` on `[sLo, sLo + 8)`), then reloading the 8-byte slot inside the fast RCE
+    body yields exact `base + delta`! -/
+theorem rce_dirty_stack_alias_runtime_check_sound
+    (mem0 mem1 : Nat → UInt8) (sLo : Nat) (base delta : UInt64)
+    (hEntry : ∀ i, i < 8 → mem0 (sLo + i) = ((base + delta) >>> (UInt64.ofNat (8 * i))).toUInt8)
+    (hDisjoint : ∀ a, sLo ≤ a → a < sLo + 8 → mem1 a = mem0 a) :
+    ∀ i, i < 8 → mem1 (sLo + i) = ((base + delta) >>> (UInt64.ofNat (8 * i))).toUInt8 := by
+  intro i hi
+  rw [hDisjoint (sLo + i) (by omega) (by omega)]
+  exact hEntry i hi
+
 end LeanSvmJit.Tier2RceLeafProofs

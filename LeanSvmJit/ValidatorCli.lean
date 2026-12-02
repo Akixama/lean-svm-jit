@@ -39,7 +39,7 @@ def runValidateText (content : String) : IO UInt32 := do
       let totalPct : Nat :=
         if rep.blocksTotal == 0 then 100
         else (rep.anyTierVerifiedBlocks * 100) / rep.blocksTotal
-      IO.println s!"OK mode={rep.mode} version={rep.version} blocks={rep.blocksTotal} insns={rep.insnsTotal} pure_alu={rep.semanticVerifiedBlocks}/{rep.pureAluBlocks}({aluPct}%) t1_mem_br={rep.tier1MemBranchVerified}/{rep.tier1MemBranchEligible} t2_rce={rep.tier2RceVerified}/{rep.tier2RceBlocks} t2_leaf={rep.tier2PureLeafVerified}/{rep.tier2PureLeafBlocks} t3_loops={rep.tier3LoopsVerified}/{rep.tier3LoopsTotal} t3_bytecopy={rep.tier3ByteCopyVerified} total_semantic={rep.anyTierVerifiedBlocks}/{rep.blocksTotal}({totalPct}%)"
+      IO.println s!"OK mode={rep.mode} version={rep.version} blocks={rep.blocksTotal} insns={rep.insnsTotal} pure_alu={rep.semanticVerifiedBlocks}/{rep.pureAluBlocks}({aluPct}%) t1_mem_br={rep.tier1MemBranchVerified}/{rep.tier1MemBranchEligible} t2_rce={rep.tier2RceVerified}/{rep.tier2RceBlocks} t2_leaf={rep.tier2PureLeafVerified}/{rep.tier2PureLeafBlocks} t3_loops={rep.tier3LoopsVerified}/{rep.tier3LoopsTotal} t3_bytecopy={rep.tier3ByteCopyVerified} divmod={rep.divModVerifiedBlocks} calls={rep.callVerifiedBlocks} syscalls={rep.syscallVerifiedBlocks} callx={rep.callRegVerifiedBlocks} exits={rep.exitVerifiedBlocks} total_semantic={rep.anyTierVerifiedBlocks}/{rep.blocksTotal}({totalPct}%)"
       return 0
 
 def main (args : List String) : IO UInt32 := do

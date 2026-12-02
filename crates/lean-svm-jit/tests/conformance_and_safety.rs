@@ -446,6 +446,7 @@ fn prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
 
     // Backing buffers with distinct recognizable patterns:

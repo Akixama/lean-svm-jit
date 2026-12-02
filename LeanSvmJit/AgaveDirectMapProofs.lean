@@ -1129,7 +1129,8 @@ theorem hoisted_loop_and_host_r10_eq_agave (handler : AgaveViolationHandler)
             rw [UInt64.toNat_sub_of_le]; exact hLoNat
           have hSub3 : (va - r.vaddr).toNat = va.toNat - r.vaddr.toNat := by
             rw [UInt64.toNat_sub_of_le]; change r.vaddr.toNat ≤ va.toNat; omega
-          have hBiasComm : va + (r.hostPtr - r.vaddr) = r.hostPtr + (va - r.vaddr) := by bv_decide
+          have hBiasComm : va + (r.hostPtr - r.vaddr) = r.hostPtr + (va - r.vaddr) :=
+            DirectMapProofs.u64_add_comm_bias va r.vaddr r.hostPtr
           have hVmVa : r.vmToHost va w.bytes = some (va + (r.hostPtr - r.vaddr)) :=
             (agave_region_vmToHost_iff r va w.bytes _).mpr ⟨by omega, by omega, by omega, hBiasComm⟩
           have hPrVa : r.toTlbEntry.probe access.isStore va w.bytes = some (va + (r.hostPtr - r.vaddr)) :=

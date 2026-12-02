@@ -223,12 +223,46 @@ pub struct SbpfCompileConfig {
     pub text_vaddr: u64,
     pub max_call_depth: usize,
     pub stack_frame_size: usize,
+    /// When `true` (or when env `LEAN_SVM_JIT_VALIDATE=1`), runs the fail-closed translation
+    /// validator on all emitted x86-64 machine code before sealing/publishing (Eager, Lazy, and
+    /// Ad-hoc exact-OOC units). Zero execution overhead when `false`.
+    pub validate_on_compile: bool,
+}
+
+impl Default for SbpfCompileConfig {
+    fn default() -> Self {
+        Self {
+            version: Version::V0,
+            text_vaddr: 0x1_0000_0000,
+            max_call_depth: 64,
+            stack_frame_size: 4096,
+            validate_on_compile: false,
+        }
+    }
+}
+
+impl SbpfCompileConfig {
+    /// Builder helper to toggle compile-time fail-closed translation validation.
+    #[inline]
+    pub const fn with_validation(mut self, enabled: bool) -> Self {
+        self.validate_on_compile = enabled;
+        self
+    }
+
+    #[inline]
+    const fn same_preamble_params(self, other: Self) -> bool {
+        (self.version as u8) == (other.version as u8)
+            && self.text_vaddr == other.text_vaddr
+            && self.max_call_depth == other.max_call_depth
+            && self.stack_frame_size == other.stack_frame_size
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SbpfCompileError {
     UnsupportedInstruction,
     AllocationFailed(&'static str),
+    ValidationFailed(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -12499,8 +12533,11 @@ impl LazySbpfArena {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<(Self, u64), SbpfCompileError> {
         let mut this = acquire_pooled_lazy_arena(num_slots)?;
-        let reuse_preamble =
-            this.preamble_cfg == Some(cfg) && this.preamble_len > 0 && this.arena.is_dual_mapped();
+        let reuse_preamble = this
+            .preamble_cfg
+            .is_some_and(|p| p.same_preamble_params(cfg))
+            && this.preamble_len > 0
+            && this.arena.is_dual_mapped();
         if !reuse_preamble && this.preamble_len > 0 {
             if let Err(err) = this.arena.reset() {
                 release_pooled_lazy_arena(this);
@@ -13266,6 +13303,26 @@ impl LazySbpfArena {
                         }
                     }
                 }
+            }
+
+            if crate::runtime_validator::runtime_validation_enabled(cfg.validate_on_compile) {
+                let batch_base_off = (dst_rx - arena_base) as usize;
+                let batch_pc_pairs: Vec<(u32, u32)> = leaders
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &pc)| (pc as u32, block_hot_offs[idx]))
+                    .collect();
+                crate::runtime_validator::validate_lazy_batch(
+                    cfg.version,
+                    n,
+                    text,
+                    &e.hot,
+                    &e.cold,
+                    batch_base_off,
+                    &e.block_entries,
+                    &batch_pc_pairs,
+                )
+                .map_err(|err| SbpfCompileError::ValidationFailed(err.to_string()))?;
             }
 
             let (dst_addr, wrapped) = self
@@ -14801,7 +14858,7 @@ impl SbpfCompiledProgram {
             }
         });
 
-        Ok(Self {
+        let prog = Self {
             cfg,
             num_slots,
             owned_text: None,
@@ -14809,7 +14866,54 @@ impl SbpfCompiledProgram {
             lazy_arena: Mutex::new(None),
             lazy_active_depth: std::sync::atomic::AtomicUsize::new(0),
             adhoc_cache: Mutex::new(HashMap::new()),
-        })
+        };
+        if crate::runtime_validator::runtime_validation_enabled(cfg.validate_on_compile) {
+            if let Some(unit) = prog.eager_unit.as_ref() {
+                crate::runtime_validator::validate_eager_code(
+                    cfg.version,
+                    num_slots,
+                    text,
+                    unit.code_bytes(),
+                    unit.hot_len as usize,
+                    &unit.block_entries,
+                    &unit.pc_offsets,
+                )
+                .map_err(|err| SbpfCompileError::ValidationFailed(err.to_string()))?;
+                if crate::runtime_validator::lean_cli_validation_enabled() {
+                    let art = prog.export_validation_artifact(text).ok_or_else(|| {
+                        SbpfCompileError::ValidationFailed(
+                            "ERR_LEAN_VALIDATOR: failed to export eager validation artifact".into(),
+                        )
+                    })?;
+                    crate::runtime_validator::validate_with_lean_cli(&art)
+                        .map_err(|err| SbpfCompileError::ValidationFailed(err.to_string()))?;
+                }
+            }
+        }
+        Ok(prog)
+    }
+
+    /// Run the in-process runtime validator on an already-compiled Eager program and return the
+    /// detailed [`crate::runtime_validator::RuntimeValidationReport`].
+    pub fn validate_eager_report(
+        &self,
+        text: &[u8],
+    ) -> Option<
+        Result<
+            crate::runtime_validator::RuntimeValidationReport,
+            crate::runtime_validator::RuntimeValidationError,
+        >,
+    > {
+        let unit = self.eager_unit.as_ref()?;
+        Some(crate::runtime_validator::validate_eager_code(
+            self.cfg.version,
+            self.num_slots,
+            text,
+            unit.code_bytes(),
+            unit.hot_len as usize,
+            &unit.block_entries,
+            &unit.pc_offsets,
+        ))
     }
 
     pub fn machine_code_length(&self) -> usize {
@@ -14973,6 +15077,18 @@ impl SbpfCompiledProgram {
         }
         finish_streaming_block(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos);
         let (unit, _, _, _, _, _, _) = e.finalize_into_unit()?;
+        if crate::runtime_validator::runtime_validation_enabled(self.cfg.validate_on_compile) {
+            crate::runtime_validator::validate_eager_code(
+                self.cfg.version,
+                self.num_slots,
+                text,
+                unit.code_bytes(),
+                unit.hot_len as usize,
+                &unit.block_entries,
+                &unit.pc_offsets,
+            )
+            .map_err(|err| SbpfCompileError::ValidationFailed(err.to_string()))?;
+        }
         Ok(unit)
     }
 
@@ -15832,6 +15948,24 @@ impl SbpfCompiledProgram {
                 h[LBL_RCE_RESOLVE_R as usize],
                 h[LBL_RCE_RESOLVE_W as usize],
             );
+            for &(name, lbl) in &[
+                ("div_zero", LBL_TRAP_DIV_ZERO_RIP),
+                ("div_overflow", LBL_TRAP_DIV_OVERFLOW_RIP),
+                ("syscall", LBL_SYSCALL_HELPER),
+                ("call_reg", LBL_CALL_REG_HELPER),
+                ("exit", LBL_EXIT_HELPER),
+                ("exit_internal", LBL_EXIT_INTERNAL_HELPER),
+                ("push_frame", LBL_PUSH_FRAME_HELPER),
+                ("push_leaf", LBL_PUSH_LEAF_HELPER),
+                ("push_r6only", LBL_PUSH_R6ONLY_HELPER),
+                ("push_nor69", LBL_PUSH_NOR69_HELPER),
+                ("push_r6stack", LBL_PUSH_R6STACK_HELPER),
+                ("push_r6r7", LBL_PUSH_R6R7_HELPER),
+                ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
+                ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+            ] {
+                let _ = writeln!(out, "helper={name},{}", h[lbl as usize]);
+            }
             out.push_str("sbpf_hex=");
             push_hex(&mut out, text);
             out.push('\n');
@@ -15880,6 +16014,24 @@ impl SbpfCompiledProgram {
             rel_h(LBL_RCE_RESOLVE_R),
             rel_h(LBL_RCE_RESOLVE_W),
         );
+        for &(name, lbl) in &[
+            ("div_zero", LBL_TRAP_DIV_ZERO_RIP),
+            ("div_overflow", LBL_TRAP_DIV_OVERFLOW_RIP),
+            ("syscall", LBL_SYSCALL_HELPER),
+            ("call_reg", LBL_CALL_REG_HELPER),
+            ("exit", LBL_EXIT_HELPER),
+            ("exit_internal", LBL_EXIT_INTERNAL_HELPER),
+            ("push_frame", LBL_PUSH_FRAME_HELPER),
+            ("push_leaf", LBL_PUSH_LEAF_HELPER),
+            ("push_r6only", LBL_PUSH_R6ONLY_HELPER),
+            ("push_nor69", LBL_PUSH_NOR69_HELPER),
+            ("push_r6stack", LBL_PUSH_R6STACK_HELPER),
+            ("push_r6r7", LBL_PUSH_R6R7_HELPER),
+            ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
+            ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+        ] {
+            let _ = writeln!(out, "helper={name},{}", rel_h(lbl));
+        }
         out.push_str("sbpf_hex=");
         push_hex(&mut out, text);
         out.push('\n');
@@ -16063,6 +16215,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
         let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
         let bytes = prog.machine_code_bytes();
@@ -16107,6 +16260,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
 
         // 1. UpperLt strided RMW loop (power-of-2 stride 64, matches 10x1MiB sequential pattern)
@@ -16267,6 +16421,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
         let prog = SbpfCompiledProgram::compile_borrowed_with_resolved_syscalls(
             cfg,
@@ -16336,6 +16491,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
         let prog = SbpfCompiledProgram::compile(
             cfg,
@@ -16534,6 +16690,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
         let prog_v2 = SbpfCompiledProgram::compile(cfg_v2, &text_v2, 0, &|_| false, &|_| None).unwrap();
         verify_all_bytes_decode(prog_v2.machine_code_bytes());
@@ -16576,6 +16733,7 @@ mod tests {
             text_vaddr: 0x1_0000_0000,
             max_call_depth: 64,
             stack_frame_size: 4096,
+            validate_on_compile: false,
         };
         let prog_v3 = SbpfCompiledProgram::compile(cfg_v3, &text_v3, 0, &|_| false, &|_| None).unwrap();
         verify_all_bytes_decode(prog_v3.machine_code_bytes());

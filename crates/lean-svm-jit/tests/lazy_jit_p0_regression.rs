@@ -152,6 +152,7 @@ fn repro_p0_bug1_lazy_2block_early_exit_loop_slow_fallback() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     // 2-block early_exit `memcmp` loop:
     // pc 0: mov r4, 0
@@ -250,6 +251,7 @@ fn repro_p0_bug2_lazy_byte_copy_short_and_overlap() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     // 1-byte `memcpy` loop triggering `ByteCopyPlan`:
     // pc 0: mov r4, 0
@@ -341,6 +343,7 @@ fn repro_p0_bug3_lazy_multi_batch_resolve_mem_fault_and_div_trap() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     // Dispatch via `callx` (`0x8d`) to 16 separate cold functions so `LazySbpfArena` compiles
     // 16+ separate batches (creating >160 bytes of 16B inter-batch padding so `bo + 8 > code_bytes()`!).
@@ -463,6 +466,7 @@ fn repro_p0_bug4_multithreaded_16_threads_shared_lazy_program() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     // Build a multi-function program with 24 `callx`-dispatched functions:
     // - even functions: 1-byte `ByteCopyPlan` copy + checksum
@@ -604,6 +608,7 @@ fn repro_p0_bug5_v3_return_0x9d_and_inline_rce_slow_fallback() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     let text_v3 = pack(&[
         enc(0xb7, 0, 0, 0, 42),
@@ -629,6 +634,7 @@ fn repro_p0_bug5_v3_return_0x9d_and_inline_rce_slow_fallback() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     let text_rce = pack(&[
         enc(0x79, 2, 1, 0, 0),  // ldxdw r2, [r1+0]
@@ -691,6 +697,7 @@ fn diff_fuzz_10000_programs_lazy_vs_eager() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
     let mut stack_e = vec![0u8; stack_len(cfg)];

@@ -54,7 +54,6 @@
   `tests/conformance_and_safety.rs::prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance`.
 -/
 
-import Std.Tactic.BVDecide
 import LeanSvmJit.X64
 import LeanSvmJit.X64Proofs
 import LeanSvmJit.Jit
@@ -76,14 +75,29 @@ open LeanSvmJit.DirectMapJit
 /-! ### 1. Generic Raw-Byte Fetch-Decode-Execute (`execCode`) Infrastructure -/
 
 private theorem u64_add_sub_cancel_left (a b : UInt64) : (a + b) - a = b := by
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  have ha : a.toNat < 2 ^ 64 := a.toFin.isLt
+  have hb : b.toNat < 2 ^ 64 := b.toFin.isLt
+  change ((a + b) - a).toNat = b.toNat
+  simp only [UInt64.toNat_sub, UInt64.toNat_add]
+  omega
 
 private theorem u64_sub_add_cancel (a b : UInt64) : (a - b) + b = a := by
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; simp
 
-private theorem u64_add_comm_bias (va vaddr hostPtr : UInt64) :
+theorem u64_add_comm_bias (va vaddr hostPtr : UInt64) :
     va + (hostPtr - vaddr) = hostPtr + (va - vaddr) := by
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  have h1 : va.toNat < 2 ^ 64 := va.toFin.isLt
+  have h2 : vaddr.toNat < 2 ^ 64 := vaddr.toFin.isLt
+  have h3 : hostPtr.toNat < 2 ^ 64 := hostPtr.toFin.isLt
+  change (va + (hostPtr - vaddr)).toNat = (hostPtr + (va - vaddr)).toNat
+  simp only [UInt64.toNat_add, UInt64.toNat_sub]; omega
+
+private theorem u64_and_63_le (x : UInt64) : (x &&& 63).toNat ≤ 63 := by
+  change (x.toBitVec &&& (63 : UInt64).toBitVec).toNat ≤ 63
+  rw [BitVec.toNat_and]
+  exact Nat.and_le_right
 
 private theorem u64_ofNat_toNat_eq (n : Nat) (h : n < 2 ^ 64) :
     (UInt64.ofNat n).toNat = n := by
@@ -511,18 +525,17 @@ private theorem valid_tlb_entry_hit_sound_nat
 /-! ### 4. Bit-Level Arithmetic Lemmas Matching x86-64 Helper Addressing -/
 
 private theorem u64_add_comm3 (a b c : UInt64) : a + b + c = b + (c + a) := by
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  have h1 := a.toBitVec.isLt; have h2 := b.toBitVec.isLt; have h3 := c.toBitVec.isLt
+  simp [BitVec.toNat_add]; omega
 
 private theorem u64_shl5_eq_mul32 (x : UInt64) (hLt : x.toNat < 64) :
     (x <<< 5) = UInt64.ofNat (32 * x.toNat) := by
-  have hMul : x <<< 5 = x * 32 := by
-    have hLe : x < 64 := hLt
-    revert hLe; bv_decide
-  rw [hMul]
   apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
-  change (x * 32).toNat = (UInt64.ofNat (32 * x.toNat)).toNat
-  rw [UInt64.toNat_mul, u64_ofNat_toNat_eq _ (by omega)]
-  change (x.toNat * 32) % 2 ^ 64 = 32 * x.toNat
+  change (x <<< 5).toNat = (UInt64.ofNat (32 * x.toNat)).toNat
+  rw [UInt64.toNat_shiftLeft, u64_ofNat_toNat_eq _ (by omega)]
+  have hm : (5 : UInt64).toNat % 64 = 5 := rfl
+  rw [hm, Nat.shiftLeft_eq]
   omega
 
 private theorem fixed_slot_addr (ctxPtr vmAddr : UInt64) (hLt : vmAddr >>> 32 < 4) :
@@ -542,9 +555,7 @@ private theorem l1_slot_addr (ctxPtr vmAddr : UInt64) :
   have hSext : Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt) = 3384 := by decide
   rw [hSext]
   let idx := ((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63
-  have hLt : idx.toNat < 64 := by
-    have : idx ≤ 63 := by bv_decide
-    change idx.toNat ≤ 63 at this; omega
+  have hLt : idx.toNat < 64 := Nat.lt_succ_of_le (u64_and_63_le _)
   change (idx <<< 5) + ctxPtr + 3384 = ctxPtr + UInt64.ofNat (3384 + 32 * idx.toNat)
   rw [u64_shl5_eq_mul32 idx hLt, u64_add_comm3]
   congr 1
@@ -557,9 +568,7 @@ private theorem l2_slot_addr (ctxPtr vmAddr : UInt64) :
   have hSext : Int64.toUInt64 (Int64.ofInt CTX_SMALL_TLB_OFF.toInt) = 5432 := by decide
   rw [hSext]
   let idx := ((vmAddr >>> 7) ^^^ (vmAddr >>> 13)) &&& 63
-  have hLt : idx.toNat < 64 := by
-    have : idx ≤ 63 := by bv_decide
-    change idx.toNat ≤ 63 at this; omega
+  have hLt : idx.toNat < 64 := Nat.lt_succ_of_le (u64_and_63_le _)
   change (idx <<< 5) + ctxPtr + 5432 = ctxPtr + UInt64.ofNat (5432 + 32 * idx.toNat)
   rw [u64_shl5_eq_mul32 idx hLt, u64_add_comm3]
   congr 1
@@ -586,9 +595,8 @@ private theorem evalCond_sub64_ae (a b : UInt64) :
   simp [evalCond, subFlags64]
 
 private theorem evalCond_sub64_a (a b : UInt64) :
-    evalCond (subFlags64 a b) .a = decide (a > b) := by
-  simp only [evalCond, subFlags64]
-  bv_decide
+    evalCond (subFlags64 a b) .a = decide (a > b) :=
+  jit_jcc64_refines_sbpf .gt a b
 
 private theorem memWidth_sext_eq (w : MemWidth) :
     Int64.toUInt64 (Int64.ofInt (memWidthI32 w).toInt) = w.bytes := by
@@ -889,7 +897,7 @@ private theorem execCode_mem_resolve_stage
           cases isStore <;> rfl
         have hDropPre : code.drop (off + 52) = encodeInsns p_hit_pre ++ (X64.encodeInsn .ret ++ rest) := by
           rw [hDropHit, hHitSplit, List.append_assoc]
-        have hAddComm : (vmAddr - e.vaddr) + e.hostPtr = e.hostPtr + (vmAddr - e.vaddr) := by bv_decide
+        have hAddComm : (vmAddr - e.vaddr) + e.hostPtr = e.hostPtr + (vmAddr - e.vaddr) := UInt64.add_comm _ _
         cases isStore
         · -- `isStore = false`: loads `rdx = e.writeLen`, `rcx = e.hostPtr`, `rax = hostPtr + off`, `ret`
           let stPre : MachineState :=
@@ -1220,9 +1228,7 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
       simp only [List.append_assoc]
       exact List.drop_left
     have hL1IdxLt : tlbBucket vmAddr < 64 := by
-      unfold tlbBucket
-      have : (((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63) ≤ 63 := by bv_decide
-      change (((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63).toNat ≤ 63 at this; omega
+      unfold tlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
     have hL1Entry : TlbEntryAt stL1.mem (stL1.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt))
         (dm.tlb.l1 (tlbBucket vmAddr)) := by
       rw [hMemL1, hRcxL1, l1_slot_addr]
@@ -1320,9 +1326,7 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
         rw [drop_add_eq, hDropL2, ← hLenL2H, List.drop_left]
         simp only [List.append_assoc]
       have hL2IdxLt : smallTlbBucket vmAddr < 64 := by
-        unfold smallTlbBucket
-        have : (((vmAddr >>> 7) ^^^ (vmAddr >>> 13)) &&& 63) ≤ 63 := by bv_decide
-        change (((vmAddr >>> 7) ^^^ (vmAddr >>> 13)) &&& 63).toNat ≤ 63 at this; omega
+        unfold smallTlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
       have hL2Entry : TlbEntryAt stL2.mem (stL2.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_SMALL_TLB_OFF.toInt))
           (dm.tlb.l2 (smallTlbBucket vmAddr)) := by
         rw [hMemL2, hRcxL2, l2_slot_addr]
@@ -1800,7 +1804,7 @@ theorem emitted_rmw_cse_write_guard_exec_sound
   have hSext0 : Int64.toUInt64 (Int64.ofInt (0 : Int32).toInt) = 0 := by decide
   let stTest : MachineState :=
     { st with flags := logicFlags64 (wlen &&& wlen), rip := st.rip + ilen1 }
-  have hAndSelf : wlen &&& wlen = wlen := by bv_decide
+  have hAndSelf : wlen &&& wlen = wlen := by apply UInt64.eq_of_toBitVec_eq; simp
   have hCondIff : evalCond stTest.flags .ne = true ↔ wlen ≠ 0 := by
     simp only [stTest, evalCond, logicFlags64, hAndSelf, Bool.not_eq_true', beq_eq_false_iff_ne]
   refine ⟨stTest, by simp [X64.execInsn, hRdx, stTest], hCondIff, ?_⟩
@@ -2035,7 +2039,7 @@ private theorem execCode_loop_check_entry
       rw [this, drop_add_eq, hDropJ1]
       have hLenJ : (X64.encodeInsn (.jccRel32 .b 71)).length = 6 := rfl
       rw [← hLenJ, List.drop_left]; simp only [tailAfterP2, List.append_assoc]
-    have hAndSelf : needsWrite &&& needsWrite = needsWrite := by bv_decide
+    have hAndSelf : needsWrite &&& needsWrite = needsWrite := by apply UInt64.eq_of_toBitVec_eq; simp
     let stT : MachineState := { st2 with flags := logicFlags64 needsWrite, rip := st2.rip + 3 }
     have hSeqT : execSeq st2 p2_test = .ok stT := by
       have hL : (X64.encodeInsn (.testRR64 .r13 .r13)).length = 3 := rfl
@@ -2422,11 +2426,15 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
   -- Push 3 callee-saved registers (`rbx, r12, r13`) onto host stack
   rcases hStack.push3 (st.regs .rbx) (st.regs .r12) (st.regs .r13) with
     ⟨m1, m2, m3, hW1, hW2, hW3, hInv3, hR3, hR2, hR1, hRet3⟩
-  have hSub8_8 : (rsp0 - 8) - 8 = rsp0 - 16 := by bv_decide
-  have hSub16_8 : (rsp0 - 16) - 8 = rsp0 - 24 := by bv_decide
-  have hAdd24_8 : (rsp0 - 24) + 8 = rsp0 - 16 := by bv_decide
-  have hAdd16_8 : (rsp0 - 16) + 8 = rsp0 - 8 := by bv_decide
-  have hAdd8_8 : (rsp0 - 8) + 8 = rsp0 := by bv_decide
+  have hSub8_8 : (rsp0 - 8) - 8 = rsp0 - 16 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; have := rsp0.toBitVec.isLt; simp [BitVec.toNat_sub]; omega
+  have hSub16_8 : (rsp0 - 16) - 8 = rsp0 - 24 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; have := rsp0.toBitVec.isLt; simp [BitVec.toNat_sub]; omega
+  have hAdd24_8 : (rsp0 - 24) + 8 = rsp0 - 16 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; have := rsp0.toBitVec.isLt; simp [BitVec.toNat_add, BitVec.toNat_sub]; omega
+  have hAdd16_8 : (rsp0 - 16) + 8 = rsp0 - 8 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; have := rsp0.toBitVec.isLt; simp [BitVec.toNat_add, BitVec.toNat_sub]; omega
+  have hAdd8_8 : (rsp0 - 8) + 8 = rsp0 := u64_sub_add_cancel rsp0 8
 
   -- Concrete offsets inside `emitLoopResolveRegionHelper` (total 397 bytes!)
   -- prologue (15B): 0..15
@@ -2717,8 +2725,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       have : (163 : Nat) = 132 + 31 := rfl
       rw [this, drop_add_eq, hDrop132, ← hLenL1H, List.drop_left]
     have hL1IdxLt : tlbBucket loVm < 64 := by
-      unfold tlbBucket; have : (((loVm >>> 20) ^^^ (loVm >>> 28)) &&& 63) ≤ 63 := by bv_decide
-      change (((loVm >>> 20) ^^^ (loVm >>> 28)) &&& 63).toNat ≤ 63 at this; omega
+      unfold tlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
     have hL1Ent : TlbEntryAt st1.mem (st1.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt))
         (dm.tlb.l1 (tlbBucket loVm)) := by
       rw [hMem1, hRcx1, l1_slot_addr]; exact hInv3.l1Mem _ hL1IdxLt
@@ -2777,8 +2784,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
         have : (284 : Nat) = 253 + 31 := rfl
         rw [this, drop_add_eq, hDrop253, ← hLenL2H, List.drop_left]
       have hL2IdxLt : smallTlbBucket loVm < 64 := by
-        unfold smallTlbBucket; have : (((loVm >>> 7) ^^^ (loVm >>> 13)) &&& 63) ≤ 63 := by bv_decide
-        change (((loVm >>> 7) ^^^ (loVm >>> 13)) &&& 63).toNat ≤ 63 at this; omega
+        unfold smallTlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
       have hL2Ent : TlbEntryAt st3.mem (st3.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_SMALL_TLB_OFF.toInt))
           (dm.tlb.l2 (smallTlbBucket loVm)) := by
         rw [hMem3, hRcx3, l2_slot_addr]; exact hInv3.l2Mem _ hL2IdxLt
@@ -3258,7 +3264,12 @@ theorem emitted_direct_host_stack_access_exec_sound
   have hwSmall : w.bytes.toNat < 2 ^ 64 := by cases w <;> decide
   have hAddrEq : st.regs .rbp + Int64.toUInt64 (Int64.ofInt rbpOff.toInt) = hp := by
     rw [hRbp]; change stackReg.hostPtr + (r10Vm - stackReg.vaddr) + _ = stackReg.hostPtr + (r10Vm + _ - stackReg.vaddr)
-    bv_decide
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    have h1 := stackReg.hostPtr.toBitVec.isLt
+    have h2 := r10Vm.toBitVec.isLt
+    have h3 := stackReg.vaddr.toBitVec.isLt
+    have h4 := (Int64.toUInt64 (Int64.ofInt rbpOff.toInt)).toBitVec.isLt
+    simp [BitVec.toNat_add, BitVec.toNat_sub]; omega
   have hProbe : (TlbEntry.ofRegion stackReg).probe isStore vmAddr w.bytes = some hp := by
     unfold TlbEntry.probe TlbEntry.ofRegion
     have hLim : (if isStore then (if stackReg.writable then stackReg.len else 0) else stackReg.len) = stackReg.len := by

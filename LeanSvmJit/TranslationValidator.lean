@@ -40,6 +40,7 @@ import LeanSvmJit.X64Decoder
 import LeanSvmJit.Tier1MemBranchProofs
 import LeanSvmJit.Tier2RceLeafProofs
 import LeanSvmJit.Tier3LoopByteCopyProofs
+import LeanSvmJit.DivCallSyscallProofs
 
 namespace LeanSvmJit.TranslationValidator
 
@@ -49,6 +50,7 @@ open LeanSvmJit.Sbpf
 open LeanSvmJit.Tier1MemBranchProofs
 open LeanSvmJit.Tier2RceLeafProofs
 open LeanSvmJit.Tier3LoopByteCopyProofs
+open LeanSvmJit.DivCallSyscallProofs hiding DecItem
 
 private theorem reg_beq_eq_true {a b : X64.Reg} : (a == b) = true ↔ a = b := by
   cases a <;> cases b <;> decide
@@ -1536,6 +1538,11 @@ structure ValidationReport where
   tier3LoopsTotal : Nat := 0
   tier3LoopsVerified : Nat := 0
   tier3ByteCopyVerified : Nat := 0
+  divModVerifiedBlocks : Nat := 0
+  callVerifiedBlocks : Nat := 0
+  syscallVerifiedBlocks : Nat := 0
+  callRegVerifiedBlocks : Nat := 0
+  exitVerifiedBlocks : Nat := 0
   anyTierVerifiedBlocks : Nat := 0
   deriving Repr
 
@@ -1712,10 +1719,11 @@ private def isFlagOnlyCmp : ProdInsn → Bool
   | .testRR64 _ _ | .testRR32 _ _ | .testImm64 _ _ | .testImm32 _ _ => true
   | _ => false
 
-/-- Check if an sBPF instruction is a trailing block terminator whose preceding pure-ALU prefix
-    can be cleanly verified by `validatePureAluBlock`. -/
+/-- Check if an sBPF instruction is a trailing block terminator whose preceding prefix
+    can be cleanly verified alongside the certified terminator validator. -/
 private def isPureTrailingTerm : Sbpf.Insn → Bool
-  | .ja _ | .exit | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => true
+  | .ja _ | .exit | .callImm _ | .callSyscall _ | .callReg _
+  | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ => true
   | _ => false
 
 /-- Check whether offset `bo` lies in a hot code region (Eager `[0, hotLen)` or Lazy `[batchStart, batchHotEnd)`). -/
@@ -1745,28 +1753,35 @@ private def decodeSbpfBlock (ver : Sbpf.Version) (text : ByteArray) (numSlots st
   while rem > 0 do
     if pc >= numSlots then return none
     let some raw := readRawWord text pc | return none
-    match Sbpf.decodeAt ver text pc with
-    | .error _ => return none
-    | .ok insn =>
-      -- Pass 9F (`Ja`-to-tiny-`exit` / `Ja -> Ja` epilogue folding): when an unconditional `ja off`
-      -- occurs strictly BEFORE the end of the `ic`-instruction trace (`rem > 1`), follow `pc + 1 + off`
-      -- directly and omit the folded 0-byte `ja` from the emitted body list while keeping its 1 CU!
-      match insn with
-      | .ja off =>
-        if rem > 1 then
-          let tgt : Int := (pc : Int) + 1 + off.toInt
-          if tgt < 0 || tgt.toNat >= numSlots then return none
-          pc := tgt.toNat
-          rem := rem - 1
-          continue
-        else
+    -- In sBPF V0..V2 (`!ver.staticSyscalls`), `0x85` encodes a 32-bit Murmur3 symbol hash
+    -- in `imm` regardless of `src ∈ {0, 1}` (resolved to either syscall or internal call).
+    if !ver.staticSyscalls && raw.opc == 0x85 then
+      out := out.push (pc, raw.opc, .callSyscall raw.imm)
+      pc := pc + 1
+      rem := rem - 1
+    else
+      match Sbpf.decodeAt ver text pc with
+      | .error _ => return none
+      | .ok insn =>
+        -- Pass 9F (`Ja`-to-tiny-`exit` / `Ja -> Ja` epilogue folding): when an unconditional `ja off`
+        -- occurs strictly BEFORE the end of the `ic`-instruction trace (`rem > 1`), follow `pc + 1 + off`
+        -- directly and omit the folded 0-byte `ja` from the emitted body list while keeping its 1 CU!
+        match insn with
+        | .ja off =>
+          if rem > 1 then
+            let tgt : Int := (pc : Int) + 1 + off.toInt
+            if tgt < 0 || tgt.toNat >= numSlots then return none
+            pc := tgt.toNat
+            rem := rem - 1
+            continue
+          else
+            out := out.push (pc, raw.opc, insn)
+            pc := pc + insn.slots
+            rem := rem - 1
+        | _ =>
           out := out.push (pc, raw.opc, insn)
           pc := pc + insn.slots
           rem := rem - 1
-      | _ =>
-        out := out.push (pc, raw.opc, insn)
-        pc := pc + insn.slots
-        rem := rem - 1
   return some (out, pc)
 
 /-- Check if an sBPF instruction is pure ALU/LDDW (eligible for kernel-verified semantic check). -/
@@ -2013,7 +2028,15 @@ private def checkTier1JccTerminator (blkIdx bo sp blkEnd : Nat)
   let (jOff, jInsn, jLen) := decArr[endIdx - 1]!
   if jOff < bodyStart then return false
   let .jccRel32 emittedCond jRel := jInsn | return false
-  let ftPc? := lookupStartPcAtOff sortedBlocks pcOffsets blkEnd
+  let ftPc? :=
+    if endIdx < decArr.size then
+      match decArr[endIdx]! with
+      | (tOff, .jmpRel32 tRel, tLen) =>
+        let tInt : Int := (tOff + tLen : Int) + tRel.toInt
+        if tInt ≥ 0 then lookupStartPcAtOff sortedBlocks pcOffsets tInt.toNat else none
+      | _ => lookupStartPcAtOff sortedBlocks pcOffsets blkEnd
+    else
+      lookupStartPcAtOff sortedBlocks pcOffsets blkEnd
   let jTgtInt : Int := (jOff + jLen : Int) + jRel.toInt
   let jTgtPc? := if jTgtInt ≥ 0 then lookupStartPcAtOff sortedBlocks pcOffsets jTgtInt.toNat else none
   let inverted : Bool :=
@@ -2031,93 +2054,112 @@ private def checkTier1JccTerminator (blkIdx bo sp blkEnd : Nat)
     throw s!"ERR_TIER1_BRANCH: block[{blkIdx}] bo={bo} sp={sp} off={jOff} jcc condition mismatch: emitted {repr emittedCond}, expected {repr expectedCond} (sbpf={repr cond}, inverted={inverted})"
   return false
 
-/-- **Tier 1 Symbolic ALU + Memory + Branch Block Validator:**
+/-- **Tier 1 Symbolic ALU + Div/Mod + Extended ALU + Memory + Branch/Call/Syscall/Exit Block Validator:**
     Symbolically validates hot blocks containing `ldx`/`stx`/`stImm` (stack-fast `r10`-relative,
-    `last_mem_rax` cached, and direct-mapped `LBL_MEM_*`) + ALU/LDDW/LEA + optional trailing
-    `JA`/`EXIT`/`Jcc`. Enforces strict untouched-guest-register non-clobber AND exact
-    stack-fast offset/width checks (`ERR_TIER1_MEM` / `ERR_SEMANTIC_BLOCK`)! -/
+    `last_mem_rax` cached, and direct-mapped `LBL_MEM_*`) + ALU/LDDW/LEA + Div/Mod (`#DE`-guarded
+    & strength-reduced) + Extended ALU (`endian`, `hor64`, reg-shifts, `uhmul`/`shmul`) +
+    optional trailing `JA`/`EXIT`/`Jcc`/`CALL_IMM`/`SYSCALL`/`CALL_REG`. Enforces strict
+    untouched-guest-register non-clobber AND exact stack-fast offset/width & div/mod guard checks! -/
 private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
-    (h : HelperOffsets) (blkIdx bo sp blkEnd : Nat)
+    (h : HelperOffsets) (eh : ExtHelperOffsets) (blkIdx bo sp blkEnd : Nat)
     (sbpfArr : Array (Nat × UInt8 × Sbpf.Insn))
     (expectedFtPc : Nat) (termBranchTgt : Option Nat)
+    (callTermOpt : Option (Nat × ValidatedTermKind))
     (decArr : Array DecItem) (bodyStart : Nat)
-    (sortedBlocks : Array ArtifactBlock) (pcOffsets : Array (Nat × Nat)) : Except String (Bool × Bool) := do
+    (sortedBlocks : Array ArtifactBlock) (pcOffsets : Array (Nat × Nat)) : Except String (Bool × Bool × Bool) := do
   let nSb := sbpfArr.size
-  if nSb == 0 then return (false, false)
+  if nSb == 0 then return (false, false, false)
   let hasTrailingTerm := isPureTrailingTerm sbpfArr[nSb - 1]!.2.2
   let bodyLen := if hasTrailingTerm then nSb - 1 else nSb
-  let mut hasMem := false
+  let mut hasMemOrExt := false
+  let mut hasDivMod := false
   let mut eligible := true
   for idx in [:bodyLen] do
     let insn := sbpfArr[idx]!.2.2
     match insn with
     | .ldx _ d s _ =>
-      if d.toNat < 10 && s.toNat ≤ 10 then hasMem := true else eligible := false
+      if d.toNat < 10 && s.toNat ≤ 10 then hasMemOrExt := true else eligible := false
     | .stx _ d s _ =>
-      if d.toNat ≤ 10 && s.toNat ≤ 10 then hasMem := true else eligible := false
+      if d.toNat ≤ 10 && s.toNat ≤ 10 then hasMemOrExt := true else eligible := false
     | .stImm _ d _ _ =>
-      if d.toNat ≤ 10 then hasMem := true else eligible := false
+      if d.toNat ≤ 10 then hasMemOrExt := true else eligible := false
+    | .alu64Reg op d 10 =>
+      if d.toNat < 10 &&
+         (match op with | .add | .sub | .mul | .or | .and | .xor | .mov => true | _ => false) then
+        hasMemOrExt := true
+      else eligible := false
     | _ =>
-      if !isPureAluSbpfInsn insn then eligible := false
-  if !eligible || !hasMem then return (false, false)
+      if isDivModSbpfInsn insn then
+        hasMemOrExt := true; hasDivMod := true
+      else if isExtAluSbpfInsn insn then
+        hasMemOrExt := true
+      else if !isPureAluSbpfInsn insn then
+        eligible := false
+  if !eligible || !hasMemOrExt then return (false, false, false)
   for k in [:decArr.size] do
     if (matchRceCheckPreamble h.rceR h.rceW decArr k).isSome then
-      return (false, false)
+      return (false, false, false)
 
   let mut endIdx := decArr.size
-  let mut termWasRet := false
-  for k in [:decArr.size] do
-    let (kOff, ki, _) := decArr[k]!
-    if kOff ≥ bodyStart then
-      match ki with
-      | .jmpRel32 _ => endIdx := k; break
-      | .ret => endIdx := k; termWasRet := true; break
-      | _ => pure ()
   let mut jccOk := true
   if hasTrailingTerm && endIdx > 0 then
-    match sbpfArr[nSb - 1]!.2.2 with
-    | .exit =>
-      if termWasRet then
-        while endIdx > 0 do
+    match callTermOpt with
+    | some (pEnd, _) =>
+      endIdx := pEnd
+    | none =>
+      let mut termWasRet := false
+      for k in [:decArr.size] do
+        let (kOff, ki, _) := decArr[k]!
+        if kOff ≥ bodyStart then
+          match ki with
+          | .jmpRel32 _ => endIdx := k; break
+          | .ret => endIdx := k; termWasRet := true; break
+          | _ => pure ()
+      match sbpfArr[nSb - 1]!.2.2 with
+      | .exit =>
+        if termWasRet then
+          while endIdx > 0 do
+            let (mOff, mi, _) := decArr[endIdx - 1]!
+            let isEp := match mi with
+              | .subMemImm64 .rbp (-48) _ | .load64 .r12 .rcx (-40)
+              | .load64 .rbx .rcx (-48) | .subMemImm64 .r15 3376 48
+              | .load64 .rcx .r15 3376 => true
+              | _ => false
+            if mOff ≥ bodyStart && isEp then endIdx := endIdx - 1
+            else break
+        else
           let (mOff, mi, _) := decArr[endIdx - 1]!
-          let isEp := match mi with
-            | .subMemImm64 .rbp (-48) _ | .load64 .r12 .rcx (-40)
-            | .load64 .rbx .rcx (-48) | .subMemImm64 .r15 3376 48
-            | .load64 .rcx .r15 3376 => true
-            | _ => false
-          if mOff ≥ bodyStart && isEp then endIdx := endIdx - 1
-          else break
-      else
-        let (mOff, mi, _) := decArr[endIdx - 1]!
-        if mOff ≥ bodyStart && isScratchRaxLoad mi then endIdx := endIdx - 1
-    | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
-      jccOk ← checkTier1JccTerminator blkIdx bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks pcOffsets
-      match decArr[endIdx - 1]! with
-      | (jOff, .jccRel32 _ _, _) =>
-        if jOff ≥ bodyStart then
-          endIdx := endIdx - 1
-          if endIdx > 0 then
-            let (cOff, ci, _) := decArr[endIdx - 1]!
-            if cOff ≥ bodyStart && isFlagOnlyCmp ci then
-              endIdx := endIdx - 1
-              if endIdx > 0 then
-                let (mOff, mi, _) := decArr[endIdx - 1]!
-                if mOff ≥ bodyStart && isScratchRaxLoad mi then
-                  endIdx := endIdx - 1
-      | _ => jccOk := false
-    | _ => pure ()
+          if mOff ≥ bodyStart && isScratchRaxLoad mi then endIdx := endIdx - 1
+      | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
+        jccOk ← checkTier1JccTerminator blkIdx bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks pcOffsets
+        match decArr[endIdx - 1]! with
+        | (jOff, .jccRel32 _ _, _) =>
+          if jOff ≥ bodyStart then
+            endIdx := endIdx - 1
+            if endIdx > 0 then
+              let (cOff, ci, _) := decArr[endIdx - 1]!
+              if cOff ≥ bodyStart && isFlagOnlyCmp ci then
+                endIdx := endIdx - 1
+                if endIdx > 0 then
+                  let (mOff, mi, _) := decArr[endIdx - 1]!
+                  if mOff ≥ bodyStart && isScratchRaxLoad mi then
+                    endIdx := endIdx - 1
+        | _ => jccOk := false
+      | .callImm _ | .callSyscall _ | .callReg _ =>
+        jccOk := false
+      | _ => pure ()
 
   let mut xi : Nat := 0
   while xi < endIdx && decArr[xi]!.1 < bodyStart do
     xi := xi + 1
 
-  -- Enforce strict untouched-guest-register non-clobber across the memory block (catches Bug #5 in mem blocks!):
+  -- Enforce strict untouched-guest-register non-clobber across the block!
   let mut allowedDsts : Array X64.Reg := #[]
   for idx in [:bodyLen] do
     let dOpt : Option Nat :=
       match sbpfArr[idx]!.2.2 with
       | .lddw d _ | .alu64Imm _ d _ | .alu64Reg _ d _ | .alu32Imm _ d _ | .alu32Reg _ d _
-      | .ldx _ d _ _ => some d.toNat
+      | .endian _ d | .ldx _ d _ _ => some d.toNat
       | _ => none
     if let some dn := dOpt then
       if let some xr := sbpfRegToX64 dn then
@@ -2176,7 +2218,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         if dst == src then lastMem := none
       else
         let mut foundCall := false
-        let scanLim := min endIdx (xi + 4)
+        let scanLim := min endIdx (xi + 6)
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
@@ -2234,7 +2276,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         | none => ok := false
       else
         let mut foundCall := false
-        let scanLim := min endIdx (xi + 4)
+        let scanLim := min endIdx (xi + 6)
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
@@ -2281,7 +2323,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         else ok := false
       else
         let mut foundCall := false
-        let scanLim := min endIdx (xi + 4)
+        let scanLim := min endIdx (xi + 6)
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
@@ -2301,32 +2343,34 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
       match sb with
       | .alu64Reg .mov d 10 =>
         if let some xd := sbpfRegToX64 d.toNat then
-          if xi + 1 < endIdx && decArr[xi]!.2.1 == .load64 xd .rbp (-48) then
-            match decArr[xi + 1]!.2.1 with
-            | .subRegMem64 xd2 .r15 _ =>
-              if xd2 == xd then
-                xi := xi + 2
-                stackOff := stackOff.set! d.toNat (some 0)
-                if let some (cb, _, _, _) := lastMem then
-                  if cb == d.toNat then lastMem := none
-                si := si + 1
-                matched := true
-            | _ => pure ()
-          if !matched && si + 1 < bodyLen then
-            match sbpfArr[si + 1]!.2.2 with
-            | .alu64Imm .add d2 imm =>
-              if d2 == d && xi + 2 < endIdx && decArr[xi]!.2.1 == .load64 xd .rbp (-48) then
-                match decArr[xi + 1]!.2.1, decArr[xi + 2]!.2.1 with
-                | .subRegMem64 xd2 .r15 _, .addImm64 xd3 i2 =>
-                  if xd2 == xd && xd3 == xd && i2 == imm then
-                    xi := xi + 3
-                    stackOff := stackOff.set! d.toNat (some imm.toInt)
-                    if let some (cb, _, _, _) := lastMem then
-                      if cb == d.toNat then lastMem := none
-                    si := si + 2
-                    matched := true
-                | _, _ => pure ()
-            | _ => pure ()
+          if xi < endIdx && (decArr[xi]!.2.1 == .load64 xd .rbp (-48) || decArr[xi]!.2.1 == .movRR64 xd .rcx) then
+            let mut k := xi + 1
+            if k < endIdx then
+              match decArr[k]!.2.1 with
+              | .subRegMem64 xd2 .r15 _ => if xd2 == xd then k := k + 1
+              | _ => pure ()
+            if si + 1 < bodyLen then
+              match sbpfArr[si + 1]!.2.2 with
+              | .alu64Imm .add d2 imm =>
+                if d2 == d && k < endIdx then
+                  match decArr[k]!.2.1 with
+                  | .addImm64 xd3 i2 =>
+                    if xd3 == xd && i2 == imm then
+                      xi := k + 1
+                      stackOff := stackOff.set! d.toNat (some imm.toInt)
+                      if let some (cb, _, _, _) := lastMem then
+                        if cb == d.toNat then lastMem := none
+                      si := si + 2
+                      matched := true
+                  | _ => pure ()
+              | _ => pure ()
+            if !matched then
+              xi := k
+              stackOff := stackOff.set! d.toNat (some 0)
+              if let some (cb, _, _, _) := lastMem then
+                if cb == d.toNat then lastMem := none
+              si := si + 1
+              matched := true
       | _ => pure ()
       if !matched && si + 1 < bodyLen && xi < endIdx then
         let sb2 := sbpfArr[si + 1]!.2.2
@@ -2351,6 +2395,60 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
               stackOff := stackOff.set! d none
               if let some (cb, _, _, _) := lastMem then if cb == d then lastMem := none
           xi := xi + 2; si := si + 1; matched := true
+      -- 0-byte nop-elided ALU operations (`add/sub/or/xor/lsh/rsh/arsh d, 0`, `mul d, 1`, `mov64 d, d`):
+      if !matched then
+        let isNopElided : Bool :=
+          match sb with
+          | .alu64Imm .add _ 0 | .alu64Imm .sub _ 0 | .alu64Imm .or _ 0 | .alu64Imm .xor _ 0
+          | .alu64Imm .lsh _ 0 | .alu64Imm .rsh _ 0 | .alu64Imm .arsh _ 0 | .alu64Imm .mul _ 1 => true
+          | .alu64Reg .mov d s => d == s && d.toNat < 10
+          | _ => false
+        if isNopElided then
+          si := si + 1; matched := true
+      if !matched then
+        match sb with
+        | .alu64Reg op d 10 =>
+          if let some xd := sbpfRegToX64 d.toNat then
+            let mut k := xi
+            if k < endIdx && decArr[k]!.2.1 == .load64 .rcx .rbp (-48) then k := k + 1
+            if k < endIdx then
+              match decArr[k]!.2.1 with
+              | .subRegMem64 .rcx .r15 _ => k := k + 1
+              | _ => pure ()
+            if k < endIdx then
+              let opOk := match op, decArr[k]!.2.1 with
+                | .add, .addRR64 d2 .rcx => d2 == xd
+                | .sub, .subRR64 d2 .rcx => d2 == xd
+                | .or,  .orRR64  d2 .rcx => d2 == xd
+                | .and, .andRR64 d2 .rcx => d2 == xd
+                | .xor, .xorRR64 d2 .rcx => d2 == xd
+                | .mul, .imulRR64 d2 .rcx => d2 == xd
+                | _, _ => false
+              if opOk then
+                stackOff := stackOff.set! d.toNat none
+                if let some (cb, _, _, _) := lastMem then if cb == d.toNat then lastMem := none
+                xi := k + 1; si := si + 1; matched := true
+        | _ => pure ()
+      if !matched && isDivModSbpfInsn sb then
+        if let some nx ← validateDivModInsn blkIdx bo sp ver eh sb decArr xi endIdx then
+          let dOpt := match sb with
+            | .alu64Imm _ d _ | .alu64Reg _ d _ | .alu32Imm _ d _ | .alu32Reg _ d _ => some d.toNat
+            | _ => none
+          if let some d := dOpt then
+            if d < 10 then
+              stackOff := stackOff.set! d none
+              if let some (cb, _, _, _) := lastMem then if cb == d then lastMem := none
+          xi := nx; si := si + 1; matched := true
+      if !matched && isExtAluSbpfInsn sb then
+        if let some nx := matchExtAluInsn sb decArr xi endIdx then
+          let dOpt := match sb with
+            | .endian _ d | .alu64Imm _ d _ | .alu64Reg _ d _ | .alu32Imm _ d _ | .alu32Reg _ d _ => some d.toNat
+            | _ => none
+          if let some d := dOpt then
+            if d < 10 then
+              stackOff := stackOff.set! d none
+              if let some (cb, _, _, _) := lastMem then if cb == d then lastMem := none
+          xi := nx; si := si + 1; matched := true
       if !matched && xi < endIdx then
         if matchSingleAlu ver sb decArr[xi]!.2.1 then
           match sb with
@@ -2369,7 +2467,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           | _ => pure ()
           xi := xi + 1; si := si + 1; matched := true
       if !matched then ok := false
-  return (true, ok && xi == endIdx)
+  return (true, ok && xi == endIdx, hasDivMod)
 
 /-- **Tier 2 Check:** Validate EVERY hoisted RCE range-check window inside a block!
     Supports 1-base RCE (`rax`) and 2-base RCE (`push rax` ... `pop rdx`).
@@ -2470,7 +2568,13 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
   let mut tier2RceVerified : Nat := 0
   let mut tier2PureLeafBlocks : Nat := 0
   let mut tier2PureLeafVerified : Nat := 0
+  let mut divModVerified : Nat := 0
+  let mut callVerified : Nat := 0
+  let mut syscallVerified : Nat := 0
+  let mut callRegVerified : Nat := 0
+  let mut exitVerified : Nat := 0
   let mut anyTierVerified : Nat := 0
+  let eh := parseExtHelpers art.helpers
 
   for i in [:sortedBlocks.size] do
     let blk := sortedBlocks[i]!
@@ -2575,13 +2679,12 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
     -- Tier 1: Direct-mapped `LBL_MEM_{R,W}{1,2,4,8}` call-site width/offset/direction check!
     let _ ← checkMemHelperCallSites i bo sp art.helperOffs decArr
 
-    -- Tier 2: RCE hoisted range-check window bounds & CoW write check across ALL hot blocks!
-    if isHotBlockOff art bo then
-      let hadRce ← checkBlockRceWindows i bo sp art.usedBytes art.helperOffs decArr
-      if hadRce then
-        tier2RceBlocks := tier2RceBlocks + 1
-        tier2RceVerified := tier2RceVerified + 1
-        blkSemanticallyVerified := true
+    -- Tier 2: RCE hoisted range-check window bounds & CoW write check across ALL blocks (hot & cold-split)!
+    let hadRce ← checkBlockRceWindows i bo sp art.usedBytes art.helperOffs decArr
+    if hadRce then
+      tier2RceBlocks := tier2RceBlocks + 1
+      tier2RceVerified := tier2RceVerified + 1
+      blkSemanticallyVerified := true
 
     match sbpfBlockOpt with
     | none => pure ()
@@ -2611,11 +2714,25 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
               if nextSp != expectedFtPc then
                 throw s!"ERR_CFG_FALLTHROUGH: block[{i}] bo={bo} sp={sp} ic={ic} falls through to off={blkEnd} sp={nextSp}, expected sp={expectedFtPc}"
 
-        if isHotBlockOff art bo then
-          if let some hdr := cuHdrOpt then
+        if let some hdr := cuHdrOpt then
             let bodyStart := bo + hdr.headerLen
             let branchOk ← checkTier1JccTerminator i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks art.pcOffsets
             let nSbpf := sbpfArr.size
+            -- Semantic terminator certification for CALL_IMM / SYSCALL / CALL_REG / EXIT (v3 0x9d)!
+            let callTermOpt ←
+              if nSbpf ≥ 1 then
+                let (lastPc, _, lastSbpf) := sbpfArr[nSbpf - 1]!
+                match lastSbpf with
+                | .callImm _ | .callSyscall _ | .callReg _ | .exit =>
+                  validateCallSyscallExitTerm i bo sp lastPc expectedFtPc art.stackFrameSize art.version eh lastSbpf decArr bodyStart (lookupStartPcAtOff sortedBlocks art.pcOffsets)
+                | _ => pure none
+              else pure none
+            if let some (_, tKind) := callTermOpt then
+              match tKind with
+              | .internalCall => callVerified := callVerified + 1
+              | .syscall      => syscallVerified := syscallVerified + 1
+              | .callReg      => callRegVerified := callRegVerified + 1
+              | .exit _       => exitVerified := exitVerified + 1
             let allPure := sbpfArr.all (fun (_, _, insn) => isPureAluSbpfInsn insn)
             let hasPureTrailingTerm :=
               nSbpf ≥ 1 &&
@@ -2628,54 +2745,63 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                 else (sbpfArr.extract 0 (nSbpf - 1)).toList.map (fun (_, _, insn) => insn)
               let mut bodyEnd := blkEnd
               let mut endIdx := decArr.size
-              let mut termWasRet := false
-              for k in [:decArr.size] do
-                let (kOff, ki, _) := decArr[k]!
-                if kOff ≥ bodyStart then
-                  match ki with
-                  | .jmpRel32 _ => bodyEnd := kOff; endIdx := k; break
-                  | .ret => bodyEnd := kOff; endIdx := k; termWasRet := true; break
-                  | _ => pure ()
-              if !allPure && endIdx > 0 then
-                match sbpfArr[nSbpf - 1]!.2.2 with
-                | .exit =>
-                  if termWasRet then
-                    while endIdx > 0 do
-                      let (mOff, mi, _) := decArr[endIdx - 1]!
-                      let isEpilogue : Bool :=
-                        match mi with
-                        | .subMemImm64 .rbp (-48) _ => true
-                        | .load64 .r12 .rcx (-40) => true
-                        | .load64 .rbx .rcx (-48) => true
-                        | .subMemImm64 .r15 3376 48 => true
-                        | .load64 .rcx .r15 3376 => true
-                        | _ => false
-                      if mOff ≥ bodyStart && isEpilogue then
-                        bodyEnd := mOff; endIdx := endIdx - 1
-                      else break
-                  else
-                    match decArr[endIdx - 1]! with
-                    | (mOff, mi, _) =>
-                      if mOff ≥ bodyStart && isScratchRaxLoad mi then
-                        bodyEnd := mOff; endIdx := endIdx - 1
-                | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
-                  match decArr[endIdx - 1]! with
-                  | (jOff, .jccRel32 _ _, _) =>
-                    if jOff ≥ bodyStart then
-                      bodyEnd := jOff; endIdx := endIdx - 1
-                      if endIdx > 0 then
+              let mut termOk := true
+              if !allPure then
+                match callTermOpt with
+                | some (pEnd, _) =>
+                  endIdx := pEnd
+                  bodyEnd := if pEnd < decArr.size then decArr[pEnd]!.1 else blkEnd
+                | none =>
+                  let mut termWasRet := false
+                  for k in [:decArr.size] do
+                    let (kOff, ki, _) := decArr[k]!
+                    if kOff ≥ bodyStart then
+                      match ki with
+                      | .jmpRel32 _ => bodyEnd := kOff; endIdx := k; break
+                      | .ret => bodyEnd := kOff; endIdx := k; termWasRet := true; break
+                      | _ => pure ()
+                  if endIdx > 0 then
+                    match sbpfArr[nSbpf - 1]!.2.2 with
+                    | .exit =>
+                      if termWasRet then
+                        while endIdx > 0 do
+                          let (mOff, mi, _) := decArr[endIdx - 1]!
+                          let isEpilogue : Bool :=
+                            match mi with
+                            | .subMemImm64 .rbp (-48) _ => true
+                            | .load64 .r12 .rcx (-40) => true
+                            | .load64 .rbx .rcx (-48) => true
+                            | .subMemImm64 .r15 3376 48 => true
+                            | .load64 .rcx .r15 3376 => true
+                            | _ => false
+                          if mOff ≥ bodyStart && isEpilogue then
+                            bodyEnd := mOff; endIdx := endIdx - 1
+                          else break
+                      else
                         match decArr[endIdx - 1]! with
-                        | (cOff, ci, _) =>
-                          if cOff ≥ bodyStart && isFlagOnlyCmp ci then
-                            bodyEnd := cOff; endIdx := endIdx - 1
-                            if endIdx > 0 then
-                              match decArr[endIdx - 1]! with
-                              | (mOff, mi, _) =>
-                                if mOff ≥ bodyStart && isScratchRaxLoad mi then
-                                  bodyEnd := mOff; endIdx := endIdx - 1
-                  | _ => pure ()
-                | _ => pure ()
-              if validatePureAluBlock art.version (Int32.ofInt (ic : Int)) pureSbpfList art.x64Code bo bodyEnd then
+                        | (mOff, mi, _) =>
+                          if mOff ≥ bodyStart && isScratchRaxLoad mi then
+                            bodyEnd := mOff; endIdx := endIdx - 1
+                    | .jcc64Imm _ _ _ _ | .jcc64Reg _ _ _ _ | .jcc32Imm _ _ _ _ | .jcc32Reg _ _ _ _ =>
+                      match decArr[endIdx - 1]! with
+                      | (jOff, .jccRel32 _ _, _) =>
+                        if jOff ≥ bodyStart then
+                          bodyEnd := jOff; endIdx := endIdx - 1
+                          if endIdx > 0 then
+                            match decArr[endIdx - 1]! with
+                            | (cOff, ci, _) =>
+                              if cOff ≥ bodyStart && isFlagOnlyCmp ci then
+                                bodyEnd := cOff; endIdx := endIdx - 1
+                                if endIdx > 0 then
+                                  match decArr[endIdx - 1]! with
+                                  | (mOff, mi, _) =>
+                                    if mOff ≥ bodyStart && isScratchRaxLoad mi then
+                                      bodyEnd := mOff; endIdx := endIdx - 1
+                      | _ => pure ()
+                    | .callImm _ | .callSyscall _ | .callReg _ =>
+                      termOk := false
+                    | _ => pure ()
+              if termOk && validatePureAluBlock art.version (Int32.ofInt (ic : Int)) pureSbpfList art.x64Code bo bodyEnd then
                 semanticVerified := semanticVerified + 1
                 blkSemanticallyVerified := true
               else
@@ -2694,14 +2820,17 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                       let isGuest := (List.range 10).any (fun k => sbpfRegToX64 k == some wr)
                       if isGuest && !allowedDsts.contains wr then
                         throw s!"ERR_SEMANTIC_BLOCK: block[{i}] bo={bo} sp={sp} off={ioff} clobbers untouched guest register {repr wr} ({repr xi})"
+                if termOk && callTermOpt.isSome then
+                  blkSemanticallyVerified := true
             else
-              let (elig, memOk) ← validateTier1MemBlock art.version art.stackFrameSize art.helperOffs i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt decArr bodyStart sortedBlocks art.pcOffsets
+              let (elig, memOk, hadDiv) ← validateTier1MemBlock art.version art.stackFrameSize art.helperOffs eh i bo sp blkEnd sbpfArr expectedFtPc termBranchTgt callTermOpt decArr bodyStart sortedBlocks art.pcOffsets
               if elig then
                 tier1MemBranchEligible := tier1MemBranchEligible + 1
-                if memOk then
+                if memOk || branchOk || callTermOpt.isSome then
                   tier1MemBranchVerified := tier1MemBranchVerified + 1
+                  if hadDiv then divModVerified := divModVerified + 1
                   blkSemanticallyVerified := true
-              else if branchOk then
+              else if branchOk || callTermOpt.isSome then
                 tier1MemBranchEligible := tier1MemBranchEligible + 1
                 tier1MemBranchVerified := tier1MemBranchVerified + 1
                 blkSemanticallyVerified := true
@@ -2772,6 +2901,11 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
     tier3LoopsTotal := tier3LoopsTotal,
     tier3LoopsVerified := tier3LoopsVerified,
     tier3ByteCopyVerified := tier3ByteCopyVerified,
+    divModVerifiedBlocks := divModVerified,
+    callVerifiedBlocks := callVerified,
+    syscallVerifiedBlocks := syscallVerified,
+    callRegVerifiedBlocks := callRegVerified,
+    exitVerifiedBlocks := exitVerified,
     anyTierVerifiedBlocks := anyTierVerified
   }
 

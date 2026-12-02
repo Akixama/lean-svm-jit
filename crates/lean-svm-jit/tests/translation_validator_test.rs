@@ -27,6 +27,7 @@ fn cfg_for(version: Version) -> SbpfCompileConfig {
         text_vaddr: 0x1_0000_0000,
         stack_frame_size: 4096,
         max_call_depth: 64,
+        validate_on_compile: false,
     }
 }
 
@@ -347,6 +348,7 @@ fn validator_accepts_real_mainnet_pinocchio_token_and_pump_jup_elfs() {
                 text_vaddr: loaded.text_vaddr,
                 stack_frame_size: 4096,
                 max_call_depth: 64,
+                validate_on_compile: false,
             };
             let prog = SbpfCompiledProgram::compile_with_mode(
                 cfg,
@@ -388,6 +390,7 @@ fn validator_accepts_real_mainnet_lazy_arena_execution() {
             text_vaddr: loaded.text_vaddr,
             stack_frame_size: 4096,
             max_call_depth: 64,
+            validate_on_compile: false,
         };
         let prog = SbpfCompiledProgram::compile_with_mode(
             cfg,
@@ -930,6 +933,7 @@ fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
         text_vaddr: loaded.text_vaddr,
         stack_frame_size: 4096,
         max_call_depth: 64,
+        validate_on_compile: false,
     };
     let prog = SbpfCompiledProgram::compile_with_mode(cfg, &loaded.text, loaded.entry_pc, false, &|_| true, &|_| None)
         .expect("compile jup6 elf#3");
@@ -1070,4 +1074,755 @@ fn negative_mutation_11_tier3_hoisted_loop_wrong_exit_target() {
         "expected ERR_LOOP_EXIT for wrong loop exit target, got ok={ok} err='{err}'"
     );
     println!("[Mutation 11 / Tier 3 Hoisted Loop Wrong Exit Target CAUGHT] {err}");
+}
+
+#[test]
+fn negative_mutation_12_divmod_missing_zero_and_overflow_guards() {
+    // Program A: 64-bit unsigned DIV64 reg (`0x3f` in V0) — verify baseline passes with `divmod=1`,
+    // then corrupt the `#DE` divide-by-zero `jne +5` (`75 05` -> `75 00` or `74 05`) guard!
+    let text_udiv = assemble(&[
+        insn(0xbf, 0, 1, 0, 0), // pc 0: mov r0, r1
+        insn(0x3f, 0, 2, 0, 0), // pc 1: div64 r0, r2
+        insn(0x95, 0, 0, 0, 0), // pc 2: exit
+    ]);
+    let prog_u = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0),
+        &text_udiv,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile udiv64");
+    let art_u = prog_u.export_validation_artifact(&text_udiv).expect("export udiv64");
+    let (ok0, stdout0, err0) = run_lean_validator(&art_u);
+    assert!(ok0, "baseline udiv64 must pass: {err0}");
+    assert!(stdout0.contains("divmod=1"), "expected divmod=1, got: {stdout0}");
+
+    // Locate `test rcx, rcx; jne +5` (`48 85 C9 75 05`) inside block[0] and invert `jne` -> `je` (`74 05`).
+    let blocks_u = parse_artifact_blocks(&art_u);
+    let bo_u = blocks_u[0].0;
+    let mut x64_u = hex_to_bytes(parse_artifact_field(&art_u, "x64_hex"));
+    let mut patched_u = false;
+    for p in bo_u..x64_u.len().saturating_sub(5) {
+        if x64_u[p..p + 5] == [0x48, 0x85, 0xC9, 0x75, 0x05] {
+            x64_u[p + 3] = 0x74; // invert jne -> je (breaks #DE div-by-zero guard!)
+            patched_u = true;
+            break;
+        }
+    }
+    assert!(patched_u, "failed to locate `test rcx, rcx; jne +5` in udiv64");
+    let old_hex_u = format!("x64_hex={}", parse_artifact_field(&art_u, "x64_hex"));
+    let mutated_u = art_u.replacen(&old_hex_u, &format!("x64_hex={}", bytes_to_hex(&x64_u)), 1);
+    let (ok_u, _, err_u) = run_lean_validator(&mutated_u);
+    assert!(
+        !ok_u && err_u.contains("ERR_DIVMOD"),
+        "expected ERR_DIVMOD for broken div-by-zero guard, got ok={ok_u} err='{err_u}'"
+    );
+    println!("[Mutation 12a / Div-By-Zero Guard CAUGHT] {err_u}");
+
+    // Program B: 64-bit signed SDIV64 reg (`0xde` in V2 PQR) — corrupt the `cmp rcx, -1` (`48 83 F9 FF`)
+    // INT64_MIN/-1 overflow guard to `cmp rcx, -2` (`48 83 F9 FE`)!
+    let text_sdiv = assemble(&[
+        insn(0xbf, 0, 1, 0, 0), // pc 0: mov r0, r1
+        insn(0xde, 0, 2, 0, 0), // pc 1: sdiv64 r0, r2 (PQR V2)
+        insn(0x95, 0, 0, 0, 0), // pc 2: exit
+    ]);
+    let prog_s = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V2),
+        &text_sdiv,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile sdiv64");
+    let art_s = prog_s.export_validation_artifact(&text_sdiv).expect("export sdiv64");
+    let (ok0s, stdout0s, err0s) = run_lean_validator(&art_s);
+    assert!(ok0s, "baseline sdiv64 must pass: {err0s}");
+    assert!(stdout0s.contains("divmod=1"), "expected divmod=1 on sdiv64, got: {stdout0s}");
+
+    let blocks_s = parse_artifact_blocks(&art_s);
+    let bo_s = blocks_s[0].0;
+    let mut x64_s = hex_to_bytes(parse_artifact_field(&art_s, "x64_hex"));
+    let mut patched_s = false;
+    for p in bo_s..x64_s.len().saturating_sub(4) {
+        if x64_s[p..p + 4] == [0x48, 0x83, 0xF9, 0xFF] {
+            x64_s[p + 3] = 0xFE; // cmp rcx, -2 (misses INT64_MIN / -1 #DE!)
+            patched_s = true;
+            break;
+        }
+    }
+    assert!(patched_s, "failed to locate `cmp rcx, -1` in sdiv64");
+    let old_hex_s = format!("x64_hex={}", parse_artifact_field(&art_s, "x64_hex"));
+    let mutated_s = art_s.replacen(&old_hex_s, &format!("x64_hex={}", bytes_to_hex(&x64_s)), 1);
+    let (ok_s, _, err_s) = run_lean_validator(&mutated_s);
+    assert!(
+        !ok_s && err_s.contains("ERR_DIVMOD"),
+        "expected ERR_DIVMOD for broken INT64_MIN/-1 guard, got ok={ok_s} err='{err_s}'"
+    );
+    println!("[Mutation 12b / SDIV64 Overflow Guard CAUGHT] {err_s}");
+}
+
+#[test]
+fn negative_mutation_13_internal_call_wrong_retpc_and_target() {
+    // sBPF v3 internal call (`0x85 src=1 imm=+2` -> calls pc 3; pc 3 does work and returns via `0x9d`).
+    let text = assemble(&[
+        insn(0x85, 0, 1, 0, 2),  // pc 0: call pc 3 (return_pc = 1)
+        insn(0x07, 0, 0, 0, 1),  // pc 1: add64 r0, 1
+        insn(0x9d, 0, 0, 0, 0),  // pc 2: v3 return
+        insn(0xb7, 0, 0, 0, 41), // pc 3: mov64 r0, 41
+        insn(0x0f, 0, 1, 0, 0),  // pc 4: add64 r0, r1
+        insn(0x9d, 0, 0, 0, 0),  // pc 5: v3 return
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V3),
+        &text,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile v3 internal call");
+    let art = prog.export_validation_artifact(&text).expect("export v3 call");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline v3 internal call must pass: {err0}");
+    assert!(stdout0.contains("calls=1"), "expected calls=1, got: {stdout0}");
+
+    // 13a: Corrupt `mov eax, 1` (`B8 01 00 00 00`) -> `mov eax, 2` (wrong return_pc!)
+    let blocks = parse_artifact_blocks(&art);
+    let bo0 = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0").0;
+    let mut x64_a = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched_a = false;
+    for p in bo0..bo0 + 40 {
+        if p + 5 <= x64_a.len() && x64_a[p..p + 5] == [0xB8, 0x01, 0x00, 0x00, 0x00] {
+            x64_a[p + 1] = 0x02; // return_pc = 2 instead of 1!
+            patched_a = true;
+            break;
+        }
+    }
+    assert!(patched_a, "failed to locate `mov eax, 1` in internal call block");
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+    let mutated_a = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_a)), 1);
+    let (ok_a, _, err_a) = run_lean_validator(&mutated_a);
+    assert!(
+        !ok_a && err_a.contains("ERR_CALL_RETPC"),
+        "expected ERR_CALL_RETPC for wrong call return_pc, got ok={ok_a} err='{err_a}'"
+    );
+    println!("[Mutation 13a / Internal Call Wrong Return PC CAUGHT] {err_a}");
+
+    // 13b: Redirect `call target_pc` (pc 3) to point at `pc 0` (non-zero rel32 to wrong valid block)!
+    let bo3 = blocks.iter().find(|&&(_, sp, _)| sp == 3).expect("block sp=3").0;
+    let mut x64_b = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched_b = false;
+    for p in bo0..bo0 + 40 {
+        if p + 5 <= x64_b.len() && x64_b[p] == 0xE8 {
+            let rel = i32::from_le_bytes(x64_b[p + 1..p + 5].try_into().unwrap());
+            let tgt = (p as isize + 5 + rel as isize) as usize;
+            if tgt == bo3 {
+                let bad_rel = (bo0 as isize - (p as isize + 5)) as i32;
+                assert_ne!(bad_rel, 0);
+                x64_b[p + 1..p + 5].copy_from_slice(&bad_rel.to_le_bytes());
+                patched_b = true;
+                break;
+            }
+        }
+    }
+    assert!(patched_b, "failed to locate `call pc3` in internal call block");
+    let mutated_b = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_b)), 1);
+    let (ok_b, _, err_b) = run_lean_validator(&mutated_b);
+    assert!(
+        !ok_b && err_b.contains("ERR_CALL_TARGET"),
+        "expected ERR_CALL_TARGET for redirected call target, got ok={ok_b} err='{err_b}'"
+    );
+    println!("[Mutation 13b / Internal Call Wrong Target CAUGHT] {err_b}");
+}
+
+#[test]
+fn negative_mutation_14_syscall_wrong_pc_and_wrong_helper_target() {
+    // sBPF v3 syscall at pc 1 (`0x85 src=0 imm=0x12345678`).
+    let text = assemble(&[
+        insn(0xb7, 1, 0, 0, 7),            // pc 0: mov r1, 7
+        insn(0x85, 0, 0, 0, 0x1234_5678),  // pc 1: syscall 0x12345678
+        insn(0x9d, 0, 0, 0, 0),            // pc 2: v3 return
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V3),
+        &text,
+        0,
+        false,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("compile v3 syscall");
+    let art = prog.export_validation_artifact(&text).expect("export v3 syscall");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline v3 syscall must pass: {err0}");
+    assert!(stdout0.contains("syscalls=1"), "expected syscalls=1, got: {stdout0}");
+
+    let blocks = parse_artifact_blocks(&art);
+    let bo0 = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0").0;
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+
+    // 14a: Corrupt `mov ecx, 1` (`B9 01 00 00 00`) -> `mov ecx, 9` (wrong CU-flush / faulting PC!)
+    let mut x64_a = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched_a = false;
+    for p in bo0..bo0 + 48 {
+        if p + 5 <= x64_a.len() && x64_a[p..p + 5] == [0xB9, 0x01, 0x00, 0x00, 0x00] {
+            x64_a[p + 1] = 0x09;
+            patched_a = true;
+            break;
+        }
+    }
+    assert!(patched_a, "failed to locate `mov ecx, 1` in syscall block");
+    let mutated_a = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_a)), 1);
+    let (ok_a, _, err_a) = run_lean_validator(&mutated_a);
+    assert!(
+        !ok_a && err_a.contains("ERR_SYSCALL_ABI"),
+        "expected ERR_SYSCALL_ABI for corrupted syscall pc, got ok={ok_a} err='{err_a}'"
+    );
+    println!("[Mutation 14a / Syscall Wrong PC CAUGHT] {err_a}");
+
+    // 14b: Corrupt `call LBL_SYSCALL_HELPER` (`E8 rel32`) to target `rel32 + 4` (wrong helper!).
+    let mut x64_b = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched_b = false;
+    for p in bo0..bo0 + 48 {
+        if p + 5 <= x64_b.len() && x64_b[p] == 0xE8 {
+            let rel = i32::from_le_bytes(x64_b[p + 1..p + 5].try_into().unwrap());
+            x64_b[p + 1..p + 5].copy_from_slice(&(rel + 4).to_le_bytes());
+            patched_b = true;
+            break;
+        }
+    }
+    assert!(patched_b, "failed to locate `call LBL_SYSCALL_HELPER` in syscall block");
+    let mutated_b = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_b)), 1);
+    let (ok_b, _, err_b) = run_lean_validator(&mutated_b);
+    assert!(
+        !ok_b && err_b.contains("ERR_SYSCALL_ABI"),
+        "expected ERR_SYSCALL_ABI for corrupted syscall helper target, got ok={ok_b} err='{err_b}'"
+    );
+    println!("[Mutation 14b / Syscall Wrong Helper Target CAUGHT] {err_b}");
+}
+
+#[test]
+fn negative_mutation_15_exit_epilogue_and_cfg_edge_target() {
+    // 15a: Corrupt `mov eax, 1` before `jmp LBL_EXIT_HELPER` -> `mov eax, 7` (wrong exit PC).
+    let text_exit = assemble(&[
+        insn(0xb7, 0, 0, 0, 42), // pc 0: mov r0, 42
+        insn(0x95, 0, 0, 0, 0),  // pc 1: exit
+    ]);
+    let prog_e = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0),
+        &text_exit,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile exit prog");
+    let art_e = prog_e.export_validation_artifact(&text_exit).expect("export exit prog");
+    let (ok0e, _, err0e) = run_lean_validator(&art_e);
+    assert!(ok0e, "baseline exit prog must pass: {err0e}");
+
+    let blocks_e = parse_artifact_blocks(&art_e);
+    let bo_e = blocks_e[0].0;
+    let old_hex_e = format!("x64_hex={}", parse_artifact_field(&art_e, "x64_hex"));
+    let mut x64_e = hex_to_bytes(parse_artifact_field(&art_e, "x64_hex"));
+    let mut patched_e = false;
+    for p in bo_e..x64_e.len().saturating_sub(5) {
+        if x64_e[p..p + 5] == [0xB8, 0x01, 0x00, 0x00, 0x00] {
+            x64_e[p + 1] = 0x07;
+            patched_e = true;
+            break;
+        }
+    }
+    assert!(patched_e, "failed to locate `mov eax, 1` before jmp LBL_EXIT_HELPER");
+    let mutated_e = art_e.replacen(&old_hex_e, &format!("x64_hex={}", bytes_to_hex(&x64_e)), 1);
+    let (ok_e, _, err_e) = run_lean_validator(&mutated_e);
+    assert!(
+        !ok_e && err_e.contains("ERR_EXIT_EPILOGUE"),
+        "expected ERR_EXIT_EPILOGUE for wrong exit pc, got ok={ok_e} err='{err_e}'"
+    );
+    println!("[Mutation 15a / Exit Epilogue Wrong PC CAUGHT] {err_e}");
+
+    // 15b: Corrupt an intra-arena `jmpRel32` target outside `[0, x64Code.size]` -> `ERR_CFG_TARGET`.
+    let text_ja = assemble(&[
+        insn(0x05, 0, 0, 1, 0),  // pc 0: ja +1 (pc 2)
+        insn(0xb7, 0, 0, 0, 1),  // pc 1: mov r0, 1
+        insn(0x95, 0, 0, 0, 0),  // pc 2: exit
+    ]);
+    let prog_j = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0),
+        &text_ja,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile ja prog");
+    let art_j = prog_j.export_validation_artifact(&text_ja).expect("export ja prog");
+    let (ok0j, _, err0j) = run_lean_validator(&art_j);
+    assert!(ok0j, "baseline ja prog must pass: {err0j}");
+
+    let blocks_j = parse_artifact_blocks(&art_j);
+    let bo_j = blocks_j[0].0;
+    let old_hex_j = format!("x64_hex={}", parse_artifact_field(&art_j, "x64_hex"));
+    let mut x64_j = hex_to_bytes(parse_artifact_field(&art_j, "x64_hex"));
+    let mut patched_j = false;
+    for p in bo_j..bo_j + 30 {
+        if p + 5 <= x64_j.len() && x64_j[p] == 0xE9 {
+            x64_j[p + 1..p + 5].copy_from_slice(&0x00FF_FFFFi32.to_le_bytes()); // OOB CFG target!
+            patched_j = true;
+            break;
+        }
+    }
+    assert!(patched_j, "failed to locate `jmp rel32` in ja block");
+    let mutated_j = art_j.replacen(&old_hex_j, &format!("x64_hex={}", bytes_to_hex(&x64_j)), 1);
+    let (ok_j, _, err_j) = run_lean_validator(&mutated_j);
+    assert!(
+        !ok_j && err_j.contains("ERR_CFG_TARGET"),
+        "expected ERR_CFG_TARGET for OOB CFG edge target, got ok={ok_j} err='{err_j}'"
+    );
+    println!("[Mutation 15b / CFG Out-Of-Bounds Edge Target CAUGHT] {err_j}");
+}
+
+// ============================================================================
+// Runtime Compile-Time Validation Integration & Fail-Closed Negative Tests
+// (Eager + LazyArena + Ad-Hoc + Live Mainnet Pump.fun / Jup6 / Pinocchio)
+// ============================================================================
+
+#[test]
+fn runtime_validator_eager_synthetic_and_mainnet_pump_jup() {
+    // 1. Synthetic programs (ALU, loop, div/mod, v3 internal call/return) compiled WITH
+    //    `validate_on_compile: true` (in-process runtime validator enforced fail-closed).
+    let synth_v0 = assemble(&[
+        insn(0xbf, 0, 1, 0, 0),  // mov r0, r1
+        insn(0x3f, 0, 2, 0, 0),  // div64 r0, r2
+        insn(0x07, 0, 0, 0, 7),  // add64 r0, 7
+        insn(0x95, 0, 0, 0, 0),  // exit
+    ]);
+    let prog_v0 = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0).with_validation(true),
+        &synth_v0,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("eager V0 divmod with validate_on_compile=true");
+    let rep_v0 = prog_v0
+        .validate_eager_report(&synth_v0)
+        .expect("eager report")
+        .expect("eager V0 report ok");
+    assert_eq!(rep_v0.mode, "eager");
+    assert!(rep_v0.blocks_checked >= 1 && rep_v0.divmod_guards_verified >= 1 && rep_v0.exits_verified >= 1);
+
+    let synth_v3 = assemble(&[
+        insn(0x85, 0, 1, 0, 2),  // pc 0: call pc 3
+        insn(0x07, 0, 0, 0, 1),  // pc 1: add64 r0, 1
+        insn(0x9d, 0, 0, 0, 0),  // pc 2: v3 return
+        insn(0xb7, 0, 0, 0, 41), // pc 3: mov64 r0, 41
+        insn(0x9d, 0, 0, 0, 0),  // pc 4: v3 return
+    ]);
+    let prog_v3 = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V3).with_validation(true),
+        &synth_v3,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("eager V3 internal call with validate_on_compile=true");
+    let rep_v3 = prog_v3
+        .validate_eager_report(&synth_v3)
+        .expect("eager v3 report")
+        .expect("eager v3 report ok");
+    assert!(rep_v3.blocks_checked >= 3 && rep_v3.exits_verified >= 2);
+
+    // 2. Real mainnet ELFs: Pinocchio Token + ALL Pump.fun & Jupiter v6 ELFs with `validate_on_compile: true`!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ptoken_bytes = std::fs::read(manifest_dir.join("programs/pinocchio_token_program.so"))
+        .expect("read pinocchio_token_program.so");
+    let loaded_pt = parse_elf(&ptoken_bytes).expect("parse pinocchio");
+    let cfg_pt = SbpfCompileConfig {
+        version: loaded_pt.version,
+        text_vaddr: loaded_pt.text_vaddr,
+        stack_frame_size: 4096,
+        max_call_depth: 64,
+        validate_on_compile: true,
+    };
+    let prog_pt = SbpfCompiledProgram::compile_with_mode(
+        cfg_pt,
+        &loaded_pt.text,
+        loaded_pt.entry_pc,
+        false,
+        &|_| true,
+        &|_| None,
+    )
+    .expect("eager compile pinocchio with runtime validation");
+    let rep_pt = prog_pt
+        .validate_eager_report(&loaded_pt.text)
+        .expect("report")
+        .expect("pinocchio runtime validation ok");
+    println!("[runtime-val eager pinocchio] {rep_pt:?}");
+
+    let mut total_blocks = rep_pt.blocks_checked;
+    let mut total_insns = rep_pt.insns_decoded;
+    let mut elf_count = 1usize;
+
+    for fixture_name in &["pump", "jup6"] {
+        let gz_path = manifest_dir.join(format!("tests/fixtures/{fixture_name}.bin.gz"));
+        let out = Command::new("gzip")
+            .args(["-dc", gz_path.to_str().unwrap()])
+            .output()
+            .expect("gzip -dc fixture");
+        assert!(out.status.success());
+        let buf = out.stdout;
+        let mut off = 56usize;
+        let n_progs = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        for pi in 0..n_progs {
+            off += 32;
+            let elf_len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            off += 4;
+            let elf_bytes = &buf[off..off + elf_len];
+            off += elf_len;
+            if elf_len < 64 || &elf_bytes[0..4] != b"\x7fELF" {
+                continue;
+            }
+            let Ok(loaded) = parse_elf(elf_bytes) else {
+                continue;
+            };
+            let cfg = SbpfCompileConfig {
+                version: loaded.version,
+                text_vaddr: loaded.text_vaddr,
+                stack_frame_size: 4096,
+                max_call_depth: 64,
+                validate_on_compile: true,
+            };
+            let prog = SbpfCompiledProgram::compile_with_mode(
+                cfg,
+                &loaded.text,
+                loaded.entry_pc,
+                false,
+                &|_| true,
+                &|_| None,
+            )
+            .unwrap_or_else(|e| panic!("runtime validator rejected {fixture_name}#{pi}: {e:?}"));
+            let rep = prog
+                .validate_eager_report(&loaded.text)
+                .unwrap()
+                .unwrap();
+            total_blocks += rep.blocks_checked;
+            total_insns += rep.insns_decoded;
+            elf_count += 1;
+            println!("[runtime-val eager {fixture_name}#{pi}] blocks={} insns={} cu={} divmod={} calls={} exits={}",
+                rep.blocks_checked, rep.insns_decoded, rep.cu_headers_verified,
+                rep.divmod_guards_verified, rep.call_targets_verified, rep.exits_verified);
+        }
+    }
+    assert_eq!(elf_count, 10, "expected all 10 mainnet ELFs validated in-process");
+    assert!(total_blocks > 100_000, "expected >100k mainnet blocks validated, got {total_blocks}");
+    println!("[runtime-val eager mainnet TOTAL] elfs={elf_count} blocks={total_blocks} x64_insns={total_insns}");
+}
+
+#[test]
+fn runtime_validator_lazy_synthetic_and_mainnet_pump_jup() {
+    // 1. Live Lazy execution of a synthetic multi-block loop + internal call WITH `validate_on_compile: true`.
+    let text = assemble(&[
+        insn(0xb7, 0, 0, 0, 0),  // pc 0: mov r0, 0
+        insn(0xb7, 1, 0, 0, 10), // pc 1: mov r1, 10
+        insn(0x0f, 0, 1, 0, 0),  // pc 2: add r0, r1
+        insn(0x17, 1, 0, 0, 1),  // pc 3: sub r1, 1
+        insn(0x55, 1, 0, -3, 0), // pc 4: jne r1, 0, pc 2
+        insn(0x95, 0, 0, 0, 0),  // pc 5: exit
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0).with_validation(true),
+        &text,
+        0,
+        true, // LazyArena mode!
+        &|_| false,
+        &|_| None,
+    )
+    .expect("lazy compile with validate_on_compile=true");
+    let regs = [0u64; 11];
+    let mut ctx = SbpfJitContext::new_for_invoke(10_000, 0, &regs);
+    extern "C" fn noop_tramp(_ctx: u64) -> u32 {
+        0
+    }
+    let exit = unsafe { prog.run(&mut ctx, 0, noop_tramp) }.expect("run lazy validated loop");
+    assert_eq!(exit, SbpfExitCode::Ok);
+    assert_eq!(ctx.regs[0], 55, "sum 1..=10 == 55 under validated LazyArena");
+
+    // 2. Live LazyArena execution of real mainnet Pinocchio, Pump.fun, and Jupiter v6 ELFs
+    //    with `validate_on_compile: true` (enforced inside `compile_region_batch` BEFORE publish!).
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let run_lazy_validated = |label: &str, elf_bytes: &[u8]| {
+        let loaded = parse_elf(elf_bytes).expect("parse ELF");
+        let cfg = SbpfCompileConfig {
+            version: loaded.version,
+            text_vaddr: loaded.text_vaddr,
+            stack_frame_size: 4096,
+            max_call_depth: 64,
+            validate_on_compile: true,
+        };
+        let prog = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &loaded.text,
+            loaded.entry_pc,
+            true,
+            &|_| true,
+            &|_| None,
+        )
+        .expect("compile lazy mainnet ELF");
+        let mut rodata = loaded.rodata.clone();
+        let mut stack = vec![0u8; 4096 * 64];
+        let mut heap = vec![0u8; 32 * 1024];
+        let mut input = vec![0u8; 4096];
+        let mut regs = [0u64; 11];
+        regs[1] = 0x4_0000_0000;
+        regs[10] = 0x2_0000_0000 + 4096;
+        let mut ctx = SbpfJitContext::new_for_invoke(50_000, 0, &regs);
+        ctx.fixed_regions[0] = TlbEntry {
+            vaddr: loaded.rodata_vaddr,
+            read_len: rodata.len() as u64,
+            write_len: 0,
+            host_ptr: rodata.as_mut_ptr() as u64,
+        };
+        ctx.fixed_regions[1] = TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: 0x4_0000_0000,
+            read_len: input.len() as u64,
+            write_len: input.len() as u64,
+            host_ptr: input.as_mut_ptr() as u64,
+        };
+        ctx.fixed_regions[3] = TlbEntry {
+            vaddr: 0x2_0000_0000,
+            read_len: stack.len() as u64,
+            write_len: stack.len() as u64,
+            host_ptr: stack.as_mut_ptr() as u64,
+        };
+        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+        for r in ctx.fixed_regions {
+            let b = tlb_bucket(r.vaddr);
+            ctx.tlb[b] = r;
+        }
+        let res = unsafe {
+            prog.run_with_text(
+                &mut ctx,
+                loaded.entry_pc,
+                &loaded.text,
+                &|_| true,
+                &|_| None,
+                noop_tramp,
+            )
+        };
+        assert!(res.is_ok(), "lazy validated run failed on {label}: {res:?}");
+        assert!(
+            prog.machine_code_length() > 0,
+            "expected lazy batches compiled & validated for {label}"
+        );
+        println!(
+            "[runtime-val lazy {label}] code_bytes={} exit={:?}",
+            prog.machine_code_length(),
+            res.unwrap()
+        );
+    };
+
+    let ptoken = std::fs::read(manifest_dir.join("programs/pinocchio_token_program.so")).unwrap();
+    run_lazy_validated("pinocchio", &ptoken);
+
+    for fixture_name in &["pump", "jup6"] {
+        let gz_path = manifest_dir.join(format!("tests/fixtures/{fixture_name}.bin.gz"));
+        let out = Command::new("gzip")
+            .args(["-dc", gz_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let buf = out.stdout;
+        let mut off = 56usize;
+        let _n_progs = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4 + 32;
+        let elf_len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        run_lazy_validated(&format!("{fixture_name}#0"), &buf[off..off + elf_len]);
+    }
+}
+
+#[test]
+fn runtime_validator_rejects_corrupted_x64_bytes_fail_closed() {
+    use lean_svm_jit::runtime_validator::{validate_eager_code, validate_lazy_batch};
+
+    // Baseline valid program with div64 + ja + exit so we can inject targeted corruptions
+    // directly into the emitted x86-64 machine code buffer!
+    let text = assemble(&[
+        insn(0xbf, 0, 1, 0, 0), // pc 0: mov r0, r1
+        insn(0x3f, 0, 2, 0, 0), // pc 1: div64 r0, r2
+        insn(0x05, 0, 0, 1, 0), // pc 2: ja +1 (pc 4)
+        insn(0xb7, 0, 0, 0, 1), // pc 3: mov r0, 1 (skipped)
+        insn(0x95, 0, 0, 0, 0), // pc 4: exit
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0).with_validation(true),
+        &text,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile baseline");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let raw_blocks = parse_artifact_blocks(&art);
+    let block_entries: Vec<(u32, u32, u32)> = raw_blocks
+        .iter()
+        .map(|&(bo, sp, ic)| (bo as u32, sp as u32, ic as u32))
+        .collect();
+    let hot_len: usize = parse_artifact_field(&art, "hot_len").parse().unwrap();
+    let base_code = prog.machine_code_bytes().to_vec();
+    let mut pc_offs = vec![0u32; 5];
+    for &(bo, sp, _) in &block_entries {
+        if (sp as usize) < pc_offs.len() {
+            pc_offs[sp as usize] = bo;
+        }
+    }
+    let bo0 = block_entries[0].0 as usize;
+
+    // Sanity: uncorrupted buffer passes both eager and lazy batch validators.
+    validate_eager_code(Version::V0, 5, &text, &base_code, hot_len, &block_entries, &pc_offs)
+        .expect("baseline eager passes");
+    let batch_pc_pairs: Vec<(u32, u32)> = block_entries.iter().map(|&(bo, sp, _)| (sp, bo)).collect();
+    validate_lazy_batch(
+        Version::V0,
+        5,
+        &text,
+        &base_code[..hot_len],
+        &base_code[hot_len..],
+        0,
+        &block_entries,
+        &batch_pc_pairs,
+    )
+    .expect("baseline lazy batch passes");
+
+    // 1. Corrupt emitted x86-64 byte to invalid opcode (`0xFF 0xFF` -> #UD) -> ERR_X64_DECODE.
+    let mut bad_ud = base_code.clone();
+    bad_ud[bo0 + 4] = 0xFF;
+    bad_ud[bo0 + 5] = 0xFF;
+    let err_ud = validate_eager_code(Version::V0, 5, &text, &bad_ud, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject #UD");
+    assert_eq!(err_ud.code, "ERR_X64_DECODE", "got {err_ud}");
+    let err_ud_lazy = validate_lazy_batch(
+        Version::V0,
+        5,
+        &text,
+        &bad_ud[..hot_len],
+        &bad_ud[hot_len..],
+        0,
+        &block_entries,
+        &batch_pc_pairs,
+    )
+    .expect_err("lazy batch must reject #UD");
+    assert_eq!(err_ud_lazy.code, "ERR_X64_DECODE");
+
+    // 2. Corrupt CU header immediate (`sub qword [r15], ic` -> `ic + 1`) -> ERR_HEADER_CU.
+    let mut bad_cu = base_code.clone();
+    assert_eq!(&bad_cu[bo0..bo0 + 3], &[0x49, 0x83, 0x2F]);
+    bad_cu[bo0 + 3] = bad_cu[bo0 + 3].wrapping_add(1);
+    let err_cu = validate_eager_code(Version::V0, 5, &text, &bad_cu, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject wrong CU cost");
+    assert_eq!(err_cu.code, "ERR_HEADER_CU", "got {err_cu}");
+
+    // 3. Inject `mov rbp, rax` (`48 89 C5`) into block body -> ERR_RBP_CLOBBER.
+    let mut bad_rbp = base_code.clone();
+    let mut injected_rbp = false;
+    for p in bo0 + 4..hot_len.saturating_sub(3) {
+        if bad_rbp[p..p + 3] == [0x49, 0x89, 0xF8] || bad_rbp[p..p + 3] == [0x4C, 0x89, 0xC0] {
+            bad_rbp[p..p + 3].copy_from_slice(&[0x48, 0x89, 0xC5]); // mov rbp, rax
+            injected_rbp = true;
+            break;
+        }
+    }
+    assert!(injected_rbp, "expected 3-byte mov in block[0]");
+    let err_rbp = validate_eager_code(Version::V0, 5, &text, &bad_rbp, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject rbp clobber");
+    assert_eq!(err_rbp.code, "ERR_RBP_CLOBBER", "got {err_rbp}");
+
+    // 4. Corrupt a `call rel32` to `rel32 == 0` -> ERR_UNRESOLVED_FIXUP.
+    let mut bad_fix = base_code.clone();
+    let mut patched_call = false;
+    for p in bo0..hot_len.saturating_sub(5) {
+        if bad_fix[p] == 0xE8 {
+            bad_fix[p + 1..p + 5].copy_from_slice(&0i32.to_le_bytes());
+            patched_call = true;
+            break;
+        }
+    }
+    assert!(patched_call, "expected E8 call in block[0]");
+    let err_fix = validate_eager_code(Version::V0, 5, &text, &bad_fix, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject rel32==0 fixup");
+    assert_eq!(err_fix.code, "ERR_UNRESOLVED_FIXUP", "got {err_fix}");
+
+    // 5. Corrupt a `jmp rel32` target outside `[0, code.len()]` -> ERR_CFG_TARGET.
+    let mut bad_cfg = base_code.clone();
+    let mut patched_jmp = false;
+    for p in bo0..hot_len.saturating_sub(5) {
+        if bad_cfg[p] == 0xE9 {
+            bad_cfg[p + 1..p + 5].copy_from_slice(&0x00FF_FFFFi32.to_le_bytes());
+            patched_jmp = true;
+            break;
+        }
+    }
+    assert!(patched_jmp, "expected E9 jmp in block[0]");
+    let err_cfg = validate_eager_code(Version::V0, 5, &text, &bad_cfg, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject OOB jmp target");
+    assert_eq!(err_cfg.code, "ERR_CFG_TARGET", "got {err_cfg}");
+
+    // 6. Strip div-by-zero guard (`test rcx, rcx; jne +5; call div_zero` = 10B) -> valid non-branching
+    //    `mov rcx, rcx; mov rcx, rcx; push rax; pop rax; push rax; pop rax` leaving unguarded `div rcx` -> ERR_DIVMOD!
+    let mut bad_div = base_code.clone();
+    let mut stripped_div_guard = false;
+    for p in bo0..hot_len.saturating_sub(10) {
+        if bad_div[p..p + 5] == [0x48, 0x85, 0xC9, 0x75, 0x05] {
+            bad_div[p..p + 10].copy_from_slice(&[0x48, 0x89, 0xC9, 0x48, 0x89, 0xC9, 0x50, 0x58, 0x50, 0x58]);
+            stripped_div_guard = true;
+            break;
+        }
+    }
+    assert!(stripped_div_guard, "expected div-by-zero guard in block[0]");
+    let err_div = validate_eager_code(Version::V0, 5, &text, &bad_div, hot_len, &block_entries, &pc_offs)
+        .expect_err("must reject unguarded div64");
+    assert_eq!(err_div.code, "ERR_DIVMOD", "got {err_div}");
+    println!("[runtime-val negative tests] ALL 6 fail-closed rejections verified: UD, CU, RBP, FIXUP, CFG, DIVMOD");
+}
+
+#[test]
+fn runtime_validator_live_lean_cli_bridge() {
+    use lean_svm_jit::runtime_validator::validate_with_lean_cli;
+
+    let text = assemble(&[
+        insn(0xb7, 0, 0, 0, 42),
+        insn(0x07, 0, 0, 0, 1),
+        insn(0x95, 0, 0, 0, 0),
+    ]);
+    let prog = SbpfCompiledProgram::compile_with_mode(
+        cfg_for(Version::V0).with_validation(true),
+        &text,
+        0,
+        false,
+        &|_| false,
+        &|_| None,
+    )
+    .expect("compile");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let ok_msg = validate_with_lean_cli(&art).expect("live Lean CLI bridge accepts valid artifact");
+    assert!(ok_msg.starts_with("OK"));
+
+    let bad_art = art.replacen("version=0", "version=99", 1);
+    let err = validate_with_lean_cli(&bad_art).expect_err("live Lean CLI bridge rejects invalid artifact");
+    assert_eq!(err.code, "ERR_LEAN_VALIDATOR");
+    println!("[runtime-val Lean CLI bridge] accept + fail-closed reject verified!");
 }

@@ -237,6 +237,7 @@ fn bench_sbpf_opt_suite() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
 
     const A1: u64 = 0x4_0000_0000;
@@ -420,6 +421,7 @@ fn adversarial_loop_deopt_oob_ro_wraparound_and_exact_cu() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -717,6 +719,7 @@ fn mainnet_elfs_sbpf_jit_full_decode_and_fp_audit() {
                 text_vaddr: 0x1_0000_0000,
                 max_call_depth: 64,
                 stack_frame_size: 4096,
+                validate_on_compile: false,
             };
             let t0 = std::time::Instant::now();
             let prog = SbpfCompiledProgram::compile(
@@ -776,6 +779,7 @@ fn adversarial_inverted_latch_2base_rce_and_fusions() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -952,6 +956,7 @@ fn adversarial_cold_ooc_const_fixed_signed_loop_memcmp_and_frames_ptr() {
         stack_frame_size: 4096,
         max_call_depth: 8,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -1278,6 +1283,7 @@ fn percolator_lean_so_code_size_and_fp_audit() {
             stack_frame_size: 4096,
             max_call_depth: 64,
             text_vaddr: 0x1_0000_0000,
+            validate_on_compile: false,
         };
         let t0 = std::time::Instant::now();
         let prog = SbpfCompiledProgram::compile(cfg, &elf.text, elf.entry_pc, &|_| false, &|_| None).unwrap();
@@ -1328,6 +1334,7 @@ fn adversarial_superblock_cross_block_rce_pure_leaf_and_dealloc() {
         stack_frame_size: 4096,
         max_call_depth: 8,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -1571,6 +1578,7 @@ fn adversarial_round3_rce_shrinkwrap_zf_and_loop_rce() {
         stack_frame_size: 4096,
         max_call_depth: 8,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     let mut stack = vec![0u8; 64 * 4096];
     const A1: u64 = 0x4_0010_0000;
@@ -1969,6 +1977,7 @@ fn adversarial_round4_r6stack_r6r7_internal_exit_and_rcx_rce() {
         stack_frame_size: 4096,
         max_call_depth: 8,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     let mut stack = vec![0u8; 64 * 4096];
     const A1: u64 = 0x4_0010_0000;
@@ -2280,6 +2289,7 @@ fn adversarial_round5_sib_mem_cold_pred_and_inline_memcpy_wrapper() {
         stack_frame_size: 4096,
         max_call_depth: 4,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -2737,6 +2747,7 @@ fn adversarial_round6_memcmp_wrapper_rce_anchor_superblock_and_fusions() {
         stack_frame_size: 4096,
         max_call_depth: 4,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     let mut stack = vec![0u8; 64 * 4096];
     const A1: u64 = 0x4_0010_0000;
@@ -3157,6 +3168,7 @@ fn adversarial_round7_diamond_bool_branch_pure_leaf_fast_and_ptoken_audit() {
         stack_frame_size: 4096,
         max_call_depth: 4,
         text_vaddr: 0x1_0000_0120,
+        validate_on_compile: false,
     };
     let mut stack = vec![0u8; 64 * 4096];
     const A1: u64 = 0x4_0010_0000;
@@ -3479,6 +3491,7 @@ fn adversarial_round7_diamond_bool_branch_pure_leaf_fast_and_ptoken_audit() {
             stack_frame_size: 4096,
             max_call_depth: 64,
             text_vaddr: elf.text_vaddr,
+            validate_on_compile: false,
         };
         let t0 = std::time::Instant::now();
         let prog = SbpfCompiledProgram::compile(
@@ -3517,6 +3530,7 @@ fn adversarial_round8_qword_bytecopy_noop_thunk_pure_leaf_sb_and_bool_fusion() {
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     const A1: u64 = 0x4_0000_0000;
     const A2: u64 = 0x4_0010_0000;
@@ -3882,6 +3896,7 @@ fn adversarial_round9_qword_copy_cmp_pure_leaf_thunk_affine_rce_interleaved_bool
         text_vaddr: 0x1_0000_0000,
         max_call_depth: 64,
         stack_frame_size: 4096,
+        validate_on_compile: false,
     };
     let mut stack = vec![0u8; (cfg.stack_frame_size as usize) * (cfg.max_call_depth as usize)];
     const A1: u64 = 0x4_0000_0000;

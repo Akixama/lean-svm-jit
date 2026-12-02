@@ -27,6 +27,7 @@ pub mod jit;
 pub mod memory;
 pub mod opt_jit;
 pub mod runtime;
+pub mod runtime_validator;
 pub mod sbpf;
 pub mod sbpf_jit;
 pub mod syscalls;

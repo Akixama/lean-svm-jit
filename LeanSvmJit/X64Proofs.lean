@@ -8,7 +8,6 @@
   - `x64_encode_nonempty`: encodeInsn i ≠ []
 -/
 
-import Std.Tactic.BVDecide
 import LeanSvmJit.X64
 
 namespace LeanSvmJit.X64
@@ -22,12 +21,48 @@ theorem cond_ofOpcode_opcode (c : Cond) : Cond.ofOpcode c.opcode = some c := by
 private theorem reg_lo3_lt (r : Reg) : r.lo3 < 8 := by cases r <;> decide
 private theorem reg_hi1_le (r : Reg) : r.hi1 ≤ 1 := by cases r <;> decide
 
+private theorem u8_eq_zero_or_one {x : UInt8} (h : x ≤ 1) : x = 0 ∨ x = 1 := by
+  have hn : x.toNat ≤ 1 := h
+  have : x.toNat = 0 ∨ x.toNat = 1 := by omega
+  rcases this with h0 | h1
+  · left; exact UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h0)
+  · right; exact UInt8.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h1)
+
+private theorem u32_and_ff_toNat (x : UInt32) : (x &&& 0xFF).toUInt8.toUInt32.toNat = x.toNat % 2 ^ 8 := by
+  have h1 : (x &&& 0xFF).toNat = x.toNat % 2 ^ 8 := by
+    rw [UInt32.toNat_and]
+    change x.toNat &&& (2 ^ 8 - 1) = x.toNat % 2 ^ 8
+    exact Nat.and_two_pow_sub_one_eq_mod x.toNat 8
+  have hlt : x.toNat % 2 ^ 8 < 2 ^ 8 := Nat.mod_lt _ (by decide)
+  rw [UInt8.toNat_toUInt32, UInt32.toNat_toUInt8, h1, Nat.mod_eq_of_lt hlt]
+
 theorem le32_roundtrip_u32 (v : UInt32) :
     ((v &&& 0xFF).toUInt8.toUInt32 |||
       (((v >>> 8) &&& 0xFF).toUInt8.toUInt32 <<< 8) |||
       (((v >>> 16) &&& 0xFF).toUInt8.toUInt32 <<< 16) |||
       (((v >>> 24) &&& 0xFF).toUInt8.toUInt32 <<< 24)) = v := by
-  bv_decide
+  apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  change (_ : UInt32).toNat = v.toNat
+  simp only [UInt32.toNat_or, UInt32.toNat_shiftLeft, u32_and_ff_toNat, UInt32.toNat_shiftRight]
+  have hv : v.toNat < 2 ^ 32 := v.toBitVec.isLt
+  have hm8 : (8 : UInt32).toNat % 32 = 8 := rfl
+  have hm16 : (16 : UInt32).toNat % 32 = 16 := rfl
+  have hm24 : (24 : UInt32).toNat % 32 = 24 := rfl
+  simp only [hm8, hm16, hm24]
+  apply Nat.eq_of_testBit_eq; intro i
+  simp only [Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases hi : i < 32
+  · have hR : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) := by omega
+    rcases hR with h0 | ⟨h1a, h1b⟩ | ⟨h2a, h2b⟩ | ⟨h3a, h3b⟩
+    · simp [hi, h0, show ¬ (8 ≤ i) by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega]
+    · simp [hi, show ¬ (i < 8) by omega, h1a, show i - 8 < 8 by omega,
+        show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega, show 8 + (i - 8) = i by omega]
+    · simp [hi, show ¬ (i < 8) by omega, show ¬ (i - 8 < 8) by omega, h2a,
+        show i - 16 < 8 by omega, show ¬ (24 ≤ i) by omega, show 16 + (i - 16) = i by omega]
+    · simp [hi, show ¬ (i < 8) by omega, show ¬ (i - 8 < 8) by omega,
+        show ¬ (i - 16 < 8) by omega, h3a, show i - 24 < 8 by omega, show 24 + (i - 24) = i by omega]
+  · have hF : v.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right (by omega) (by omega)))
+    simp [hi, show ¬ (i < 8) by omega, hF]
 
 theorem parseU32LE_le32 (v : UInt32) (rest : List UInt8) :
     parseU32LE (le32 v ++ rest) = some (v, rest) := by
@@ -42,7 +77,21 @@ theorem parseI32LE_le32i (v : Int32) (rest : List UInt8) :
 
 theorem le64_roundtrip_u64 (v : UInt64) :
     (v.toUInt32.toUInt64 ||| ((v >>> 32).toUInt32.toUInt64 <<< 32)) = v := by
-  bv_decide
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  change (_ : UInt64).toNat = v.toNat
+  simp only [UInt64.toNat_or, UInt64.toNat_shiftLeft, UInt32.toNat_toUInt64,
+    UInt64.toNat_toUInt32, UInt64.toNat_shiftRight]
+  have hv : v.toNat < 2 ^ 64 := v.toBitVec.isLt
+  have hm32 : (32 : UInt64).toNat % 64 = 32 := rfl
+  simp only [hm32]
+  apply Nat.eq_of_testBit_eq; intro i
+  simp only [Nat.testBit_or, Nat.testBit_mod_two_pow, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+  by_cases hi : i < 64
+  · by_cases h32 : i < 32
+    · simp [hi, h32, show ¬ (32 ≤ i) by omega]
+    · simp [hi, h32, show 32 ≤ i by omega, show i - 32 < 32 by omega, show 32 + (i - 32) = i by omega]
+  · have hF : v.toNat.testBit i = false := Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hv (Nat.pow_le_pow_right (by omega) (by omega)))
+    simp [hi, show ¬ (i < 32) by omega, hF]
 
 theorem parseU64LE_le64 (v : UInt64) (rest : List UInt8) :
     parseU64LE (le64 v ++ rest) = some (v, rest) := by
@@ -50,12 +99,58 @@ theorem parseU64LE_le64 (v : UInt64) (rest : List UInt8) :
   rw [List.append_assoc, parseU32LE_le32]
   simp only [bind, Option.bind, parseU32LE_le32, pure, le64_roundtrip_u64]
 
+private theorem nat_testBit_false_of_lt {n k i : Nat} (hn : n < 2 ^ k) (hki : k ≤ i) :
+    n.testBit i = false :=
+  Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hn (Nat.pow_le_pow_right (by omega) hki))
+
 private theorem modrm_fields (mv rf rm : UInt8) (hm : mv < 4) (h1 : rf < 8) (h2 : rm < 8) :
     ((modrm mv rf rm >>> 6) &&& 3) = mv ∧
     ((modrm mv rf rm >>> 3) &&& 7) = rf ∧
     (modrm mv rf rm &&& 7) = rm := by
-  simp only [modrm]
-  bv_decide
+  have hmv : mv.toNat < 2 ^ 2 := hm
+  have hrf : rf.toNat < 2 ^ 3 := h1
+  have hrm : rm.toNat < 2 ^ 3 := h2
+  have hModrmNat : (modrm mv rf rm).toNat =
+      (((mv.toNat % 2 ^ 2) <<< 6) % 2 ^ 8) ||| (((rf.toNat % 2 ^ 3) <<< 3) % 2 ^ 8) ||| (rm.toNat % 2 ^ 3) := by
+    simp only [modrm, UInt8.toNat_or, UInt8.toNat_shiftLeft, UInt8.toNat_and]
+    have ha3 : ∀ x : UInt8, x.toNat &&& (3 : UInt8).toNat = x.toNat % 2 ^ 2 :=
+      fun x => Nat.and_two_pow_sub_one_eq_mod x.toNat 2
+    have ha7 : ∀ x : UInt8, x.toNat &&& (7 : UInt8).toNat = x.toNat % 2 ^ 3 :=
+      fun x => Nat.and_two_pow_sub_one_eq_mod x.toNat 3
+    have hm6 : (6 : UInt8).toNat % 8 = 6 := rfl
+    have hm3 : (3 : UInt8).toNat % 8 = 3 := rfl
+    rw [ha3, ha7, ha7, hm6, hm3]
+  have ha3 : ∀ x : UInt8, (x &&& 3).toNat = x.toNat % 2 ^ 2 := fun x => by
+    rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 2
+  have ha7 : ∀ x : UInt8, (x &&& 7).toNat = x.toNat % 2 ^ 3 := fun x => by
+    rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod x.toNat 3
+  refine ⟨?_, ?_, ?_⟩
+  · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    change (((modrm mv rf rm >>> 6) &&& 3) : UInt8).toNat = mv.toNat
+    rw [ha3, UInt8.toNat_shiftRight, show (6 : UInt8).toNat % 8 = 6 from rfl, hModrmNat]
+    apply Nat.eq_of_testBit_eq; intro i
+    simp only [Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_shiftLeft]
+    by_cases h : i < 2
+    · simp [h, show 6 + i < 8 by omega, show 6 ≤ 6 + i by omega,
+        show 6 + i - 6 = i by omega, show ¬ (6 + i - 3 < 3) by omega, show ¬ (6 + i < 3) by omega]
+    · simp [h, nat_testBit_false_of_lt (i := i) hmv (by omega)]
+  · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    change (((modrm mv rf rm >>> 3) &&& 7) : UInt8).toNat = rf.toNat
+    rw [ha7, UInt8.toNat_shiftRight, show (3 : UInt8).toNat % 8 = 3 from rfl, hModrmNat]
+    apply Nat.eq_of_testBit_eq; intro i
+    simp only [Nat.testBit_mod_two_pow, Nat.testBit_shiftRight, Nat.testBit_or, Nat.testBit_shiftLeft]
+    by_cases h : i < 3
+    · simp [h, show 3 + i < 8 by omega, show ¬ (6 ≤ 3 + i) by omega, show 3 ≤ 3 + i by omega,
+        show 3 + i - 3 = i by omega, show ¬ (3 + i < 3) by omega]
+    · simp [h, nat_testBit_false_of_lt (i := i) hrf (by omega)]
+  · apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    change ((modrm mv rf rm &&& 7) : UInt8).toNat = rm.toNat
+    rw [ha7, hModrmNat]
+    apply Nat.eq_of_testBit_eq; intro i
+    simp only [Nat.testBit_mod_two_pow, Nat.testBit_or, Nat.testBit_shiftLeft]
+    by_cases h : i < 3
+    · simp [h, show ¬ (6 ≤ i) by omega, show ¬ (3 ≤ i) by omega]
+    · simp [h, nat_testBit_false_of_lt (i := i) hrm (by omega)]
 
 private theorem rex_fields (w r b : UInt8) (hw : w ≤ 1) (hr : r ≤ 1) (hb : b ≤ 1) :
     (rex w r 0 b &&& 0xF0) = 0x40 ∧
@@ -63,8 +158,9 @@ private theorem rex_fields (w r b : UInt8) (hw : w ≤ 1) (hr : r ≤ 1) (hb : b
     ((rex w r 0 b >>> 2) &&& 1) = r ∧
     ((rex w r 0 b >>> 1) &&& 1) = 0 ∧
     (rex w r 0 b &&& 1) = b := by
-  simp only [rex]
-  bv_decide
+  rcases u8_eq_zero_or_one hw with rfl | rfl <;>
+  rcases u8_eq_zero_or_one hr with rfl | rfl <;>
+  rcases u8_eq_zero_or_one hb with rfl | rfl <;> decide
 
 theorem decodeMemDisp32_encodeMemDisp32 (regF : UInt8) (hRegF : regF < 8)
     (base : Reg) (disp : Int32) (rest : List UInt8) :
@@ -94,7 +190,9 @@ private theorem encodeMemDisp32_cons (regF : UInt8) (base : Reg) (disp : Int32) 
 private theorem rex_is_not_leading_opc (w r b : UInt8) (hw : w ≤ 1) (hr : r ≤ 1) (hb : b ≤ 1) :
     rex w r 0 b ≠ 0xC3 ∧ rex w r 0 b ≠ 0x99 ∧ rex w r 0 b ≠ 0xE9 ∧
     rex w r 0 b ≠ 0x0F ∧ rex w r 0 b ≠ 0x66 := by
-  simp only [rex]; bv_decide
+  rcases u8_eq_zero_or_one hw with rfl | rfl <;>
+  rcases u8_eq_zero_or_one hr with rfl | rfl <;>
+  rcases u8_eq_zero_or_one hb with rfl | rfl <;> decide
 
 /-- Fast tactic: discharges any REX-prefixed instruction in O(1) without 256-case splitting. -/
 macro "prove_rex_rr" w:term "," r1:ident "," r2:ident : tactic =>

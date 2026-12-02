@@ -501,6 +501,7 @@ impl SbpfMainnetEngine {
                 text_vaddr: elf.text_vaddr,
                 max_call_depth: MAX_CALL_DEPTH,
                 stack_frame_size: STACK_FRAME_SIZE,
+                validate_on_compile: false,
             };
             let t0 = Instant::now();
             let compiled = SbpfCompiledProgram::compile_with_mode(

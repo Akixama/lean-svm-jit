@@ -1090,6 +1090,7 @@ struct FastEmitter {
     pure_leaf_zero_push: bool,
     /// `Some(thunk_exit_pc)` while emitting a 0-push `PureLeafThunk` inlined body (`fs + 1`).
     pure_leaf_thunk_exit_pc: Option<usize>,
+    frames_limit_off: i32,
     /// Hot `Jcc` patch offsets inside a `PureLeafSuperblock` / `PureLeafThunk` entry that bail
     /// straight to `ooc_cold_off` (e.g. upgraded write-len check on RO/unmapped heap at `cur == start_pc`).
     pure_leaf_ooc_patches: Vec<u32>,
@@ -1288,6 +1289,7 @@ impl FastEmitter {
             pending_bool_exits: Vec::with_capacity(32),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
+            frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
             pure_leaf_ooc_patches: Vec::new(),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
@@ -1391,6 +1393,7 @@ impl FastEmitter {
             pending_bool_exits: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
+            frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
             pure_leaf_ooc_patches: Vec::new(),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
@@ -1494,6 +1497,7 @@ impl FastEmitter {
             pending_bool_exits: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
+            frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
             pure_leaf_ooc_patches: Vec::new(),
             cold_bits_ptr: std::ptr::null(),
             cold_bits_words: 0,
@@ -5232,9 +5236,9 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     }
 
     // Push-frame helper (expects Rax = return_pc = fault_pc + 1; 0 `mov ecx, ret_pc` at callsites!).
-    // When `2 <= max_call_depth <= 64`, `ctx.frames_ptr` is maintained as a direct live frame stack
-    // pointer (`&ctx.frames[0] + call_depth * 48`), eliminating 3-cycle `imul 48`, `LeaSib64`, and
-    // separate `call_depth` RMWs on EVERY internal call!
+    // Pass 25A: When `2 <= max_call_depth <= 64`, `ctx.frames_ptr` holds the signed byte offset
+    // `frames_off = (call_depth - (max_call_depth - 1)) * 48` (negative iff `depth < max_call_depth - 1`),
+    // eliminating `LeaDisp64(Rcx, R15, limit_off)` and `Rcx` clobber on EVERY push & wrapper depth check!
     {
         e.define_hot(LBL_PUSH_FRAME_HELPER);
         if cfg.max_call_depth <= 1 {
@@ -5261,19 +5265,19 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         } else if cfg.max_call_depth <= 64 {
             let depth_trap = e.fresh_local();
             let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+            e.frames_limit_off = limit_off;
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             let fixed_r10_bump = !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0;
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
-                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
-                X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
-                X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 16, Reg::R13),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 24, Reg::R14),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
             ]);
             if fixed_r10_bump {
@@ -5285,7 +5289,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
                 ]);
             }
             e.emit_hot(X64Insn::Ret);
@@ -5298,25 +5302,24 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             ]);
             e.jmp_hot(LBL_TRAP_DEPTH);
 
-            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 7 insns!
-            // Pass 20B: caller passes `Rax = ret_pc | LEAF_FRAME_TAG` (1-insn `Store64` vs 2 stores!).
+            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 6 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_LEAF_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
 
-            // Cold frame materializer for 0-push `PureLeafSuperblock` (`[frames_ptr + 40]` already holds `ret_pc`!):
+            // Cold frame materializer for 0-push `PureLeafSuperblock` (`[r15 + frames_off + limit_off + 40]` holds `ret_pc`!):
             e.define_hot(LBL_PUSH_LEAF_FROM_SLOT);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off),
                 X64Insn::StoreMemImm32(Reg::Rdx, 44, (LEAF_FRAME_TAG >> 32) as i32),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
@@ -5326,7 +5329,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_LEAF);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
                 X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
@@ -5349,18 +5352,16 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6Only push helper (`!writes_r7..r9 && !uses_r10`, e.g. `memcpy/memmove/memset` wrappers):
-            // 9 insns, saves ONLY `rbx` + tagged `return_pc`, 0 `r7..r9` spills, 0 `[rbp-48]` RMW!
+            // R6Only push helper (`!writes_r7..r9 && !uses_r10`): 7 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6ONLY_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5369,7 +5370,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_R6ONLY);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
                 X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
@@ -5391,15 +5392,13 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // NoR69 push helper (`!writes_r6..r9`, e.g. `memcmp` wrappers & tail-call thunks):
-            // 9 insns, skips all 4 `r6..r9` spills, in-place `[rbp-48] += frame_sz`!
+            // NoR69 push helper (`!writes_r6..r9`): 7 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_NOR69_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             if fixed_r10_bump {
                 e.emit_hot(X64Insn::AddMemImm64(
                     Reg::Rbp,
@@ -5409,11 +5408,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5422,7 +5421,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_NOR69);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
                 X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
@@ -5431,16 +5430,14 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6Stack push helper (`!writes_r7..r9`, uses `r6` + `r10`/calls/syscalls):
-            // 10 insns, saves `rbx` + in-place `[rbp-48] += frame_sz`, skips `r7..r9` spills!
+            // R6Stack push helper (`!writes_r7..r9`): 8 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6STACK_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
-            e.emit_hot(X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0));
+            e.jcc_hot(Cond::Ns, depth_trap);
+            e.emit_hot(X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx));
             if fixed_r10_bump {
                 e.emit_hot(X64Insn::AddMemImm64(
                     Reg::Rbp,
@@ -5450,11 +5447,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5463,7 +5460,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_R6STACK);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
                 X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
@@ -5471,18 +5468,16 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6R7 push helper (`!writes_r8..r9`, uses `r6..r7` + `r10`/calls/syscalls):
-            // 11 insns, saves `rbx, r12` + in-place `[rbp-48] += frame_sz`, skips `r8..r9` spills!
+            // R6R7 push helper (`!writes_r8..r9`): 9 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6R7_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
-                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
             ]);
             if fixed_r10_bump {
                 e.emit_hot(X64Insn::AddMemImm64(
@@ -5493,11 +5488,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5506,26 +5501,24 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_R6R7);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
                 X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
                 X64Insn::StoreMemImm32(Reg::Rdx, 44, 0),
                 X64Insn::Ret,
             ]);
 
-            // Pass 18A: R6R7R8 push helper (`!writes_r9`, uses `r6..r8` + `r10`/calls/syscalls):
-            // 12 insns, saves `rbx, r12, r13` + in-place `[rbp-48] += frame_sz`, skips `r14` (`r9`) spill!
+            // R6R7R8 push helper (`!writes_r9`): 10 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6R7R8_HELPER);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
             ]);
-            e.jcc_hot(Cond::Ae, depth_trap);
+            e.jcc_hot(Cond::Ns, depth_trap);
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rbx, 0),
-                X64Insn::Store64(Reg::Rdx, Reg::R12, 8),
-                X64Insn::Store64(Reg::Rdx, Reg::R13, 16),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 16, Reg::R13),
             ]);
             if fixed_r10_bump {
                 e.emit_hot(X64Insn::AddMemImm64(
@@ -5536,11 +5529,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Store64(Reg::Rdx, Reg::Rcx, 32),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::Store64(Reg::Rdx, Reg::Rax, 40),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
                 X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::Ret,
             ]);
@@ -5549,7 +5542,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.define_hot(LBL_MATERIALIZE_R6R7R8);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, -48),
+                X64Insn::LeaSib64(Reg::Rdx, Reg::R15, Reg::Rdx, 0, limit_off - 48),
                 X64Insn::Store64(Reg::Rdx, Reg::R14, 24),
                 X64Insn::StoreMemImm32(Reg::Rdx, 44, 0),
                 X64Insn::Ret,
@@ -5687,11 +5680,13 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     {
         e.define_hot(LBL_DEOPT_RETURN);
         if cfg.max_call_depth > 1 && cfg.max_call_depth <= 64 {
-            // `ctx.frames_ptr` always points directly to the just-popped `JitCallFrame`. Restore
-            // full canonical `r6..r10` + `return_pc` so resuming mid-body of ANY shrink-wrapped
+            // `ctx.frames_ptr` holds signed `frames_off` pointing to the just-popped `JitCallFrame`.
+            // Restore full canonical `r6..r10` + `return_pc` so resuming mid-body of ANY shrink-wrapped
             // callee at `call_depth > 0` restores exact caller state (0 dynamic hits on native RSB!).
+            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                X64Insn::LeaSib64(Reg::Rcx, Reg::R15, Reg::Rcx, 0, limit_off),
                 X64Insn::Load64(Reg::Rbx, Reg::Rcx, 0),
                 X64Insn::Load64(Reg::R12, Reg::Rcx, 8),
                 X64Insn::Load64(Reg::R13, Reg::Rcx, 16),
@@ -5780,18 +5775,19 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         let root_exit_lbl = e.fresh_local();
         e.define_hot(LBL_EXIT_HELPER);
         if cfg.max_call_depth > 1 && cfg.max_call_depth <= 64 {
+            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+            let base_neg_off = -(((cfg.max_call_depth - 1) as i32) * 48);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::LeaDisp64(Reg::Rdx, Reg::R15, CTX_FRAMES_OFF),
-                X64Insn::CmpRR64(Reg::Rcx, Reg::Rdx),
+                X64Insn::CmpImm64(Reg::Rcx, base_neg_off),
             ]);
-            e.jcc_hot(Cond::Be, root_exit_lbl);
+            e.jcc_hot(Cond::Le, root_exit_lbl);
             e.emit_hot_all(&[
                 X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
-                X64Insn::Load64(Reg::R12, Reg::Rcx, -40),
-                X64Insn::Load64(Reg::R13, Reg::Rcx, -32),
-                X64Insn::Load64(Reg::R14, Reg::Rcx, -24),
+                X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
+                X64Insn::LoadSib64(Reg::R12, Reg::R15, Reg::Rcx, limit_off - 40),
+                X64Insn::LoadSib64(Reg::R13, Reg::R15, Reg::Rcx, limit_off - 32),
+                X64Insn::LoadSib64(Reg::R14, Reg::R15, Reg::Rcx, limit_off - 24),
             ]);
             if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
                 e.emit_hot(X64Insn::SubMemImm64(
@@ -5801,7 +5797,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ));
             } else {
                 e.emit_hot_all(&[
-                    X64Insn::Load64(Reg::Rdx, Reg::Rcx, -16),
+                    X64Insn::LoadSib64(Reg::Rdx, Reg::R15, Reg::Rcx, limit_off - 16),
                     X64Insn::Store64(Reg::Rbp, Reg::Rdx, HOST_R10_RBP_OFF),
                 ]);
             }
@@ -5813,10 +5809,10 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
                 X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
-                X64Insn::Load64(Reg::R12, Reg::Rcx, -40),
-                X64Insn::Load64(Reg::R13, Reg::Rcx, -32),
-                X64Insn::Load64(Reg::R14, Reg::Rcx, -24),
+                X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
+                X64Insn::LoadSib64(Reg::R12, Reg::R15, Reg::Rcx, limit_off - 40),
+                X64Insn::LoadSib64(Reg::R13, Reg::R15, Reg::Rcx, limit_off - 32),
+                X64Insn::LoadSib64(Reg::R14, Reg::R15, Reg::Rcx, limit_off - 24),
             ]);
             if !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0 {
                 e.emit_hot(X64Insn::SubMemImm64(
@@ -5826,7 +5822,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 ));
             } else {
                 e.emit_hot_all(&[
-                    X64Insn::Load64(Reg::Rdx, Reg::Rcx, -16),
+                    X64Insn::LoadSib64(Reg::Rdx, Reg::R15, Reg::Rcx, limit_off - 16),
                     X64Insn::Store64(Reg::Rbp, Reg::Rdx, HOST_R10_RBP_OFF),
                 ]);
             }
@@ -6824,10 +6820,11 @@ fn emit_jcc(
                 let cold_off = e.cold.len() as u32;
                 e.cold.extend_from_slice(&[0x49, 0x83, 0x07, rem_k as u8]);
                 if e.pure_leaf_zero_push {
+                    let limit_off = e.frames_limit_off;
                     if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
                         e.emit_cold_all(&[
                             X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                            X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                            X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                             X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
                             X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                         ]);
@@ -8250,15 +8247,16 @@ fn emit_sbpf_insn(
                     // 1-insn `EXIT` (`dealloc`, cu=1, depth+1) or 2-insn `call noop; exit` thunk
                     // (cu=3, depth+2) inline fast path: 5 insns vs 24–34 insns!
                     // Preserves 100% exact `CallDepthExceeded` and exact OOC.
-                    let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - depth_slack) as i32) * 48;
-                    e.emit_hot_all(&[
-                        X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                        X64Insn::CmpMemRR64(Reg::R15, CTX_FRAMES_PTR_OFF, Reg::Rcx),
-                    ]);
+                    let depth_thresh = -(((depth_slack - 1) as i32) * 48);
+                    e.emit_hot(X64Insn::CmpMemImm64(
+                        Reg::R15,
+                        CTX_FRAMES_PTR_OFF,
+                        depth_thresh,
+                    ));
                     e.reserve_hot(16);
                     let depth_po = (e.hot.len() + 2) as u32;
                     unsafe {
-                        e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                        e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
                         e.put4(0x49, 0x83, 0x2F, cu_cost); // sub qword [r15], cu_cost
                     }
                     let ooc_po = (e.hot.len() + 2) as u32;
@@ -8392,6 +8390,7 @@ fn emit_sbpf_insn(
         // ---- EXIT / sBPF v3 RETURN (`0x9d`) ----
         0x95 | 0x9d => {
             let bump_r10 = !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0;
+            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
             match e.callee_body_kind {
                 CalleeFrameKind::PureLeaf => {
                     if e.pure_leaf_zero_push {
@@ -8410,7 +8409,7 @@ fn emit_sbpf_insn(
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
                         X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                        X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
+                        X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
                         X64Insn::Ret,
                     ]);
                 }
@@ -8431,7 +8430,7 @@ fn emit_sbpf_insn(
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
                         X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                        X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
+                        X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
                     ]);
                     if bump_r10 {
                         e.emit_hot(X64Insn::SubMemImm64(
@@ -8447,8 +8446,8 @@ fn emit_sbpf_insn(
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
                         X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                        X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
-                        X64Insn::Load64(Reg::R12, Reg::Rcx, -40),
+                        X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
+                        X64Insn::LoadSib64(Reg::R12, Reg::R15, Reg::Rcx, limit_off - 40),
                     ]);
                     if bump_r10 {
                         e.emit_hot(X64Insn::SubMemImm64(
@@ -8460,13 +8459,13 @@ fn emit_sbpf_insn(
                     e.emit_hot(X64Insn::Ret);
                 }
                 CalleeFrameKind::R6R7R8 => {
-                    // Pass 18A: R6R7R8 inline return: 7 insns, restores `rbx, r12, r13` (`r6..r8`) + `[rbp-48]` (`r10`), skips `r14` (`r9`) & `jmp LBL_EXIT_INTERNAL_HELPER`!
+                    // Pass 18A: R6R7R8 inline return: 7 insns, restores `rbx, r12, r13` (`r6..r8`) + `[rbp-48]` (`r10`)!
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_FRAMES_PTR_OFF),
                         X64Insn::SubMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
-                        X64Insn::Load64(Reg::Rbx, Reg::Rcx, -48),
-                        X64Insn::Load64(Reg::R12, Reg::Rcx, -40),
-                        X64Insn::Load64(Reg::R13, Reg::Rcx, -32),
+                        X64Insn::LoadSib64(Reg::Rbx, Reg::R15, Reg::Rcx, limit_off - 48),
+                        X64Insn::LoadSib64(Reg::R12, Reg::R15, Reg::Rcx, limit_off - 40),
+                        X64Insn::LoadSib64(Reg::R13, Reg::R15, Reg::Rcx, limit_off - 32),
                     ]);
                     if bump_r10 {
                         e.emit_hot(X64Insn::SubMemImm64(
@@ -10561,10 +10560,11 @@ fn emit_block_body(
                             e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
                         }
                         if e.pure_leaf_zero_push {
+                            let limit_off = e.frames_limit_off;
                             if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
                                 e.emit_cold_all(&[
                                     X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                    X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                    X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                                     X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
                                     X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                 ]);
@@ -10889,10 +10889,11 @@ fn emit_block_body(
                                 e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
                             }
                             if e.pure_leaf_zero_push {
+                                let limit_off = e.frames_limit_off;
                                 if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
                                     e.emit_cold_all(&[
                                         X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                        X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                        X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                                         X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
                                         X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                     ]);
@@ -11424,10 +11425,11 @@ fn emit_block_body(
                                         e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
                                     }
                                     if e.pure_leaf_zero_push {
+                                        let limit_off = e.frames_limit_off;
                                         if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
                                             e.emit_cold_all(&[
                                                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                                X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                                X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                                                 X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
                                                 X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
                                             ]);
@@ -15584,8 +15586,18 @@ fn emit_loop_optimized_block(
     let xcc = map_jmp_cond(plan.backedge_cond);
     let cu_hoisted = plan.bound != LoopBound::InvariantOnly;
 
-    // Define `LBL_BLOCK_BASE + start_pc` at the PREHEADER so external entries run the guard once.
-    e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
+    // Define `LBL_BLOCK_BASE + start_pc` at the PREHEADER ONLY when `preheader_zero_mask == 0`.
+    // Pass 25B: When `preheader_zero_mask != 0`, `LBL_BLOCK_BASE + start_pc` (and thus
+    // `pc_offsets[start_pc]` for `callx`/`ResolveMemFault`/`Adhoc` re-entry) is defined at
+    // `slow_hot_off` instead, guaranteeing `preheader_off` is ONLY reachable via direct
+    // straight-line fallthrough from `prev_ft_end` where `preheader_zero_mask` holds!
+    // Record `(preheader_off, start_pc, 0)` in `block_entries` (`ic = 0` loop-preheader marker)
+    // so `prev_ft_end`'s block boundary & CFG fallthrough target `start_pc` stay exact!
+    if preheader_zero_mask == 0 {
+        e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
+    } else {
+        e.block_entries.push((e.hot.len() as u32, start_pc as u32, 0));
+    }
 
     let direct_qword_copy = matches!(
         plan.byte_copy,
@@ -16185,6 +16197,9 @@ fn emit_loop_optimized_block(
     }
 
     let slow_hot_off = e.hot.len() as u32;
+    if preheader_zero_mask != 0 {
+        e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
+    }
     if cold_slow_loop {
         for (patches, target_off) in [
             (&sp0, slow_hot_off),
@@ -18237,7 +18252,7 @@ impl SbpfCompiledProgram {
         let mut prev_ft_end: Option<usize> = None;
         let mut prev_zero_mask: u16 = 0;
         while hi < sc.hot_blocks.len() {
-            let (_cur_prev_ft_end, _cur_prev_zero_mask) = (prev_ft_end, prev_zero_mask);
+            let (cur_prev_ft_end, cur_prev_zero_mask) = (prev_ft_end, prev_zero_mask);
             prev_ft_end = None;
             prev_zero_mask = 0;
             let (start_pc, blk_end, blk_insns) = sc.hot_blocks[hi];
@@ -18255,18 +18270,14 @@ impl SbpfCompiledProgram {
                             && sc.hot_blocks.get(hi + 1).is_some_and(|&(s, en, _)| s == post_pc && en == wrap_end)
                         {
                             if let Some(target_payload) = resolve_syscall(sys_h) {
-                                let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
                                 let wrap_hot_off = e.hot.len() as u32;
                                 e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
                                 e.block_entries.push((wrap_hot_off, start_pc as u32, pre_cu as u32));
-                                e.emit_hot_all(&[
-                                    X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                                    X64Insn::CmpMemRR64(Reg::R15, CTX_FRAMES_PTR_OFF, Reg::Rcx),
-                                ]);
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
                                 e.reserve_hot(32);
                                 let depth_po = (e.hot.len() + 2) as u32;
                                 unsafe {
-                                    e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
                                     e.put4(0x49, 0x83, 0x2F, pre_cu); // sub qword [r15], pre_cu
                                 }
                                 let pre_ooc_po = (e.hot.len() + 2) as u32;
@@ -18391,19 +18402,15 @@ impl SbpfCompiledProgram {
                             && use_host_r10(cfg, e.use_stack_fast)
                         {
                             if let Some(target_payload) = resolve_syscall(sys_h) {
-                                let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
                                 let slot_rel = (cfg.stack_frame_size as i32) + (slot_off as i32);
                                 let wrap_hot_off = e.hot.len() as u32;
                                 e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
                                 e.block_entries.push((wrap_hot_off, start_pc as u32, 4));
-                                e.emit_hot_all(&[
-                                    X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                                    X64Insn::CmpMemRR64(Reg::R15, CTX_FRAMES_PTR_OFF, Reg::Rcx),
-                                ]);
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
                                 e.reserve_hot(32);
                                 let depth_po = (e.hot.len() + 2) as u32;
                                 unsafe {
-                                    e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
                                     e.put4(0x49, 0x83, 0x2F, 4); // sub qword [r15], 4 (pre-syscall CU)
                                 }
                                 let pre_ooc_po = (e.hot.len() + 2) as u32;
@@ -18523,18 +18530,14 @@ impl SbpfCompiledProgram {
                     }
                     MemWrapperKind::PureLeafFast { end_pc, k } => {
                         if blk_end == end_pc && end_pc > start_pc + 1 {
-                            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
                             let wrap_hot_off = e.hot.len() as u32;
                             e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
                             e.block_entries.push((wrap_hot_off, start_pc as u32, k as u32));
-                            e.emit_hot_all(&[
-                                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                                X64Insn::CmpMemRR64(Reg::R15, CTX_FRAMES_PTR_OFF, Reg::Rcx),
-                            ]);
+                            e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
                             e.reserve_hot(32);
                             let depth_po = (e.hot.len() + 2) as u32;
                             unsafe {
-                                e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                                e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
                                 e.put4(0x49, 0x83, 0x2F, k); // sub qword [r15], k
                             }
                             let ooc_po = (e.hot.len() + 2) as u32;
@@ -18625,26 +18628,25 @@ impl SbpfCompiledProgram {
                             && hi + nb <= sc.hot_blocks.len()
                             && sc.hot_blocks[hi + nb - 1].1 == sb_end
                         {
-                            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+                            let limit_off = e.frames_limit_off;
                             let wrap_hot_off = e.hot.len() as u32;
                             e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
                             e.emit_hot_all(&[
                                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
                             ]);
                             e.reserve_hot(32);
                             let depth_po = (e.hot.len() + 2) as u32;
                             unsafe {
-                                e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                                e.put2_u32(0x0F, Cond::Ns.opcode(), 0);
                                 e.put4(0x49, 0x83, 0x2F, sb_k); // sub qword [r15], sb_k
                             }
                             let ooc_po = (e.hot.len() + 2) as u32;
                             unsafe {
                                 e.put2_u32(0x0F, Cond::S.opcode(), 0);
                             }
-                            // Save `ret_pc` into `[frames_ptr + 40]` for lazy cold materialization!
-                            e.emit_hot(X64Insn::Store32(Reg::Rdx, Reg::Rax, 40));
+                            // Save `ret_pc` into `[r15 + frames_off + limit_off + 40]` for lazy cold materialization!
+                            e.emit_hot(X64Insn::StoreSib32(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax));
 
                             e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                             e.stack_reg_off[10] = 0;
@@ -18695,7 +18697,7 @@ impl SbpfCompiledProgram {
                             if !e.pure_leaf_ooc_patches.is_empty() {
                                 e.emit_hot_all(&[
                                     X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                    X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                    X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                                 ]);
                             }
                             let ooc_cold_off = e.hot.len() as u32;
@@ -18773,25 +18775,24 @@ impl SbpfCompiledProgram {
                             && sc.hot_blocks.get(hi + 1).is_some_and(|&(s, en, _)| s == exit_blk_pc && en == start_pc + 2)
                         {
                             let total_k = sb_k + 2;
-                            let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 2) as i32) * 48;
+                            let limit_off = e.frames_limit_off;
                             let wrap_hot_off = e.hot.len() as u32;
                             e.define_hot(LBL_BLOCK_BASE + (start_pc as u32));
                             e.emit_hot_all(&[
                                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                X64Insn::LeaDisp64(Reg::Rcx, Reg::R15, limit_off),
-                                X64Insn::CmpRR64(Reg::Rdx, Reg::Rcx),
+                                X64Insn::CmpImm64(Reg::Rdx, -48),
                             ]);
                             e.reserve_hot(32);
                             let depth_po = (e.hot.len() + 2) as u32;
                             unsafe {
-                                e.put2_u32(0x0F, Cond::Ae.opcode(), 0);
+                                e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
                                 e.put4(0x49, 0x83, 0x2F, total_k); // sub qword [r15], total_k
                             }
                             let ooc_po = (e.hot.len() + 2) as u32;
                             unsafe {
                                 e.put2_u32(0x0F, Cond::S.opcode(), 0);
                             }
-                            e.emit_hot(X64Insn::Store32(Reg::Rdx, Reg::Rax, 40));
+                            e.emit_hot(X64Insn::StoreSib32(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax));
 
                             e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
                             e.stack_reg_off[10] = 0;
@@ -18844,7 +18845,7 @@ impl SbpfCompiledProgram {
                             if !e.pure_leaf_ooc_patches.is_empty() {
                                 e.emit_hot_all(&[
                                     X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                                    X64Insn::Load32(Reg::Rax, Reg::Rdx, 40),
+                                    X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
                                 ]);
                             }
                             let ooc_cold_off = e.hot.len() as u32;
@@ -18991,11 +18992,22 @@ impl SbpfCompiledProgram {
                 } else {
                     false
                 };
-                // CRITICAL-1: Disable `preheader_zero_mask` completely. Assuming `iv == 0` at a
-                // loop header `start_pc` is unsound both when `blk2_hot_entry` routes external
-                // callers into `start_pc` via the backedge AND when `ResolveMemFault` + `Adhoc`
-                // re-enters `pc_offsets[start_pc]` on iteration >= 1 with `iv != 0`!
-                let preheader_zero_mask: u16 = 0;
+                // Pass 25B (proved in `Tier2RceLeafProofs.r25_unique_fallthrough_preheader_zero_mask_sound`):
+                // Enable `preheader_zero_mask` ONLY when `start_pc` is entered strictly via
+                // fallthrough from `cur_prev_ft_end`, has no external branch predecessors (`!blk2_hot_entry`,
+                // `!multi_branch_targets[start_pc]`), is not a call target or entry_pc, AND
+                // `LBL_BLOCK_BASE + start_pc` (`pc_offsets[start_pc]`) is routed to `slow_hot_off`!
+                let preheader_zero_mask: u16 = if cur_prev_ft_end == Some(start_pc)
+                    && cur_prev_zero_mask != 0
+                    && !blk2_hot_entry
+                    && !get_bit(&sc.multi_branch_targets, start_pc)
+                    && !get_bit(&sc.call_targets, start_pc)
+                    && start_pc != entry_pc
+                {
+                    cur_prev_zero_mask
+                } else {
+                    0
+                };
                 e.callee_body_kind = blk_kind;
                 emit_loop_optimized_block(
                     cfg,
@@ -19768,7 +19780,7 @@ impl SbpfCompiledProgram {
             };
             let live_frames_ptr = self.cfg.max_call_depth > 1 && self.cfg.max_call_depth <= 64;
             ctx.frames_ptr = if live_frames_ptr {
-                frames_base.wrapping_add((ctx.call_depth as u64) * 48)
+                (((ctx.call_depth as i64) - ((self.cfg.max_call_depth as i64) - 1)) * 48) as u64
             } else {
                 frames_base
             };
@@ -19881,7 +19893,7 @@ impl SbpfCompiledProgram {
             };
             let live_frames_ptr = self.cfg.max_call_depth > 1 && self.cfg.max_call_depth <= 64;
             ctx.frames_ptr = if live_frames_ptr {
-                frames_base.wrapping_add((ctx.call_depth as u64) * 48)
+                (((ctx.call_depth as i64) - ((self.cfg.max_call_depth as i64) - 1)) * 48) as u64
             } else {
                 frames_base
             };
@@ -19965,11 +19977,12 @@ impl SbpfCompiledProgram {
     fn sync_live_frames_after_exec(
         cfg: SbpfCompileConfig,
         ctx: &mut SbpfJitContext,
-        frames_base: u64,
+        _frames_base: u64,
         stack_fast: bool,
     ) -> bool {
         let mut materialized_tagged = false;
-        let depth = (ctx.frames_ptr.wrapping_sub(frames_base) / 48) as u32;
+        let base_neg = -(((cfg.max_call_depth as i64) - 1) * 48);
+        let depth = (((ctx.frames_ptr as i64).wrapping_sub(base_neg)) / 48) as u32;
         ctx.call_depth = depth;
         let is_depth_trap =
             SbpfExitCode::from_u32(ctx.exit_code) == SbpfExitCode::CallDepthExceeded;
@@ -20147,7 +20160,7 @@ impl SbpfCompiledProgram {
         };
         let live_frames_ptr = self.cfg.max_call_depth > 1 && self.cfg.max_call_depth <= 64;
         ctx.frames_ptr = if live_frames_ptr {
-            frames_base.wrapping_add((ctx.call_depth as u64) * 48)
+            (((ctx.call_depth as i64) - ((self.cfg.max_call_depth as i64) - 1)) * 48) as u64
         } else {
             frames_base
         };

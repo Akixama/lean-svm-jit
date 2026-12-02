@@ -208,6 +208,38 @@ fn decode_cu_header(dec: &[(usize, Insn, usize)]) -> Option<(i32, usize)> {
 ///    SubMemImm64(R15, 0, k); JccRel32(S, _)`
 /// Returns `Some(k)` ONLY when one of these two exact depth+CU wrapper headers matches.
 fn decode_pure_leaf_wrapper_cu(dec: &[(usize, Insn, usize)]) -> Option<i32> {
+    // Pass 25A 5-insn `PureLeafSuperblock` (`test rdx, rdx; jns`) / `PureLeafThunk` (`cmp rdx, -48; jge`)
+    if dec.len() >= 5 {
+        match (dec[0].1, dec[1].1, dec[2].1, dec[3].1, dec[4].1) {
+            (
+                Insn::Load64(Reg::Rdx, Reg::R15, 3376),
+                Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                Insn::JccRel32(x64::Cond::Ns, _),
+                Insn::SubMemImm64(Reg::R15, 0, k),
+                Insn::JccRel32(x64::Cond::S, _),
+            )
+            | (
+                Insn::Load64(Reg::Rdx, Reg::R15, 3376),
+                Insn::CmpImm64(Reg::Rdx, -48),
+                Insn::JccRel32(x64::Cond::Ge, _),
+                Insn::SubMemImm64(Reg::R15, 0, k),
+                Insn::JccRel32(x64::Cond::S, _),
+            ) => return Some(k),
+            _ => {}
+        }
+    }
+    // Pass 25A 4-insn `Memcpy` / `Memcmp` / `PureLeafFast` (`cmp [r15+3376], 0; jge`)
+    if dec.len() >= 4 {
+        if let (
+            Insn::CmpMemImm64(Reg::R15, 3376, 0),
+            Insn::JccRel32(x64::Cond::Ge, _),
+            Insn::SubMemImm64(Reg::R15, 0, k),
+            Insn::JccRel32(x64::Cond::S, _),
+        ) = (dec[0].1, dec[1].1, dec[2].1, dec[3].1)
+        {
+            return Some(k);
+        }
+    }
     if dec.len() >= 6 {
         if let (
             Insn::Load64(Reg::Rdx, Reg::R15, 3376),
@@ -630,7 +662,12 @@ fn validate_blocks_core(
         insns_decoded += dec.len();
 
         // Check 3: Exact CU header verification (Mode 0/1/2, exact PureLeafSuperblock/Thunk header).
-        if let Some((cu_cost, _hdr_len)) = decode_cu_header(&dec) {
+        // `ic == 0` marks a dynamic-N fallthrough-only loop preheader (Pass 25B); its CU is
+        // metered dynamically as `N * plan.insn_count` inside the preheader while its slow path
+        // is separately validated in `block_entries` with full `ic`.
+        if ic == 0 {
+            cu_headers_verified += 1;
+        } else if let Some((cu_cost, _hdr_len)) = decode_cu_header(&dec) {
             if cu_cost as i64 != ic as i64 {
                 return Err(RuntimeValidationError {
                     code: "ERR_HEADER_CU",

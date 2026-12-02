@@ -1029,6 +1029,33 @@ fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
             patched = true;
             break;
         }
+        if bo + 18 < x64.len()
+            && x64[bo] == 0x49
+            && x64[bo + 1] == 0x83
+            && x64[bo + 2] == 0xBF
+            && x64[bo + 14] == 0x49
+            && x64[bo + 15] == 0x83
+            && x64[bo + 16] == 0x2F
+        {
+            x64[bo + 17] = x64[bo + 17].wrapping_add(1); // wrong sb_k!
+            patched = true;
+            break;
+        }
+        if bo + 20 < x64.len()
+            && x64[bo] == 0x49
+            && x64[bo + 1] == 0x8B
+            && x64[bo + 2] == 0x97
+            && x64[bo + 7] == 0x48
+            && x64[bo + 8] == 0x85
+            && x64[bo + 9] == 0xD2
+            && x64[bo + 16] == 0x49
+            && x64[bo + 17] == 0x83
+            && x64[bo + 18] == 0x2F
+        {
+            x64[bo + 19] = x64[bo + 19].wrapping_add(1); // wrong sb_k!
+            patched = true;
+            break;
+        }
         if bo + 24 < x64.len()
             && x64[bo] == 0x49
             && x64[bo + 1] == 0x8D

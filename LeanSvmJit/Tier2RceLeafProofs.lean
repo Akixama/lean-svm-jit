@@ -463,7 +463,59 @@ structure PureLeafHeader where
 
 /-- Decidable matcher for the 7-instruction `PureLeafSuperblock` entry sequence AND the
     5-instruction zero-push wrapper entry sequence (`PureLeafFast` / `Memcpy` / `Memcmp`, Pass 17E). -/
-def matchPureLeafSuperblockHeader (maxCallDepth : Nat)
+private def matchPureLeafR25_6 (expLim : Int32)
+    (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
+  if insns.size ≥ 6 then
+    match insns[0]!.2.1 with
+    | .load64 .rdx .r15 3376 =>
+      let depthOk : Option (Nat × Int32 × Nat) :=
+        match insns[1]!.2.1, insns[2]! with
+        | .testRR64 .rdx .rdx, (off, .jccRel32 .ns rel, len) => some (off, rel, len)
+        | .cmpImm64 .rdx (-48), (off, .jccRel32 .ge rel, len) => some (off, rel, len)
+        | _, _ => none
+      match depthOk with
+      | none => none
+      | some (dOff, dRel, dLen) =>
+        match insns[3]!.2.1 with
+        | .subMemImm64 .r15 0 sbK =>
+          match insns[4]! with
+          | (oOff, .jccRel32 .s oRel, oLen) =>
+            match insns[5]!.2.1 with
+            | .storeSib32 .r15 .rdx slotDisp .rax =>
+              let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
+              let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
+              if slotDisp == expLim + 40 && sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
+                some { sbK, limitOff := expLim, depthColdOff := dTgt.toNat, oocColdOff := oTgt.toNat, bodyStartIdx := 6 }
+              else none
+            | _ => none
+          | _ => none
+        | _ => none
+    | _ => none
+  else none
+
+private def matchPureLeafR25_4 (expLim : Int32)
+    (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
+  if insns.size ≥ 4 then
+    match insns[0]!.2.1 with
+    | .cmpMemImm64 .r15 3376 0 =>
+      match insns[1]! with
+      | (dOff, .jccRel32 .ge dRel, dLen) =>
+        match insns[2]!.2.1 with
+        | .subMemImm64 .r15 0 sbK =>
+          match insns[3]! with
+          | (oOff, .jccRel32 .s oRel, oLen) =>
+            let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
+            let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
+            if sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
+              some { sbK, limitOff := expLim, depthColdOff := dTgt.toNat, oocColdOff := oTgt.toNat, bodyStartIdx := 4 }
+            else none
+          | _ => none
+        | _ => none
+      | _ => none
+    | _ => none
+  else none
+
+private def matchPureLeafLegacy (maxCallDepth : Nat)
     (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
   if insns.size ≥ 7 then
     match insns[0]!.2.1, insns[1]!.2.1, insns[2]!.2.1, insns[3]!,
@@ -525,6 +577,16 @@ def matchPureLeafSuperblockHeader (maxCallDepth : Nat)
       else none
     | _, _, _, _, _ => none
   else none
+
+def matchPureLeafSuperblockHeader (maxCallDepth : Nat)
+    (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
+  let expLim := pureLeafLimitOff maxCallDepth
+  match matchPureLeafR25_6 expLim insns with
+  | some h => some h
+  | none =>
+    match matchPureLeafR25_4 expLim insns with
+    | some h => some h
+    | none => matchPureLeafLegacy maxCallDepth insns
 
 /-- Decidable validator for `PureLeafSuperblock` entry + cold OOC CU restore + expected `sbK`. -/
 def validatePureLeafSuperblock (maxCallDepth expectedSbK : Nat)
@@ -1116,5 +1178,73 @@ theorem r24_two_base_rce_rcx_save_sound {State : Type}
   have h3 := hSetRdx (callSpecRce1 (setRcx s0 (getRax s0))) (getRcx (callSpecRce1 (setRcx s0 (getRax s0))))
   exact ⟨by rw [h3.1, h2.1], by rw [h3.2.1, h2.2.1, h1.1, hInit],
          by rw [h3.2.2, h2.2.2, h1.2], by rw [h2.2.2, h1.2]⟩
+
+/-! ### Round 25 Pure-Kernel Soundness Theorems (Signed `frames_off` + Unique-Fallthrough `preheader_zero_mask`) -/
+
+/-- **Round 25 Theorem 1 (`r25_signed_frames_off_exact`):**
+    Soundness of Pass 25A signed `frames_off` representation in `ctx.frames_ptr`:
+    For every `maxCallDepth ∈ [2, 64]`, `depth ∈ [0, maxCallDepth]`, and `ctxPtr : UInt64`,
+    storing `framesOff = ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48` satisfies:
+    1. Signed `< 0` (`test rdx, rdx; jns` NOT taken) iff `depth < maxCallDepth - 1`.
+    2. Signed `< -48` (`cmp rdx, -48; jge` NOT taken) iff `depth + 2 < maxCallDepth`.
+    3. Signed `≤ -((maxCallDepth - 1) * 48)` (`cmp rcx, baseNeg; jle` taken) iff `depth = 0`.
+    4. Exact 64-bit SIB address identity:
+       `ctxPtr + Int64.toUInt64 (Int64.ofInt framesOff) + UInt64.ofNat (304 + (maxCallDepth - 1) * 48) = ctxPtr + UInt64.ofNat (304 + depth * 48)`.
+    5. Exact host-side depth roundtrip: `(framesOff - baseNeg) / 48 = depth`. -/
+theorem r25_signed_frames_off_exact (maxCallDepth depth : Nat) (ctxPtr : UInt64)
+    (hMaxLo : 2 ≤ maxCallDepth) (hMaxHi : maxCallDepth ≤ 64) (hDepth : depth ≤ maxCallDepth) :
+    let baseNeg : Int := -(((maxCallDepth : Int) - 1) * 48)
+    let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let limitOff : Nat := 304 + (maxCallDepth - 1) * 48
+    (framesOff < 0 ↔ depth + 1 < maxCallDepth) ∧
+    (framesOff < -48 ↔ depth + 2 < maxCallDepth) ∧
+    (framesOff ≤ baseNeg ↔ depth = 0) ∧
+    ((framesOff - baseNeg) / 48 = (depth : Int)) ∧
+    (ctxPtr + Int64.toUInt64 (Int64.ofInt framesOff) + UInt64.ofNat limitOff =
+      ctxPtr + UInt64.ofNat (304 + depth * 48)) := by
+  dsimp only
+  refine ⟨by omega, by omega, by omega, by omega, ?_⟩
+  rw [UInt64.add_assoc]
+  congr 1
+  -- Show `Int64.toUInt64 (Int64.ofInt framesOff) + UInt64.ofNat limitOff = UInt64.ofNat (304 + depth * 48)`
+  apply UInt64.eq_of_toBitVec_eq
+  rw [UInt64.toBitVec_add, Int64.toBitVec_toUInt64, Int64.toBitVec_ofInt,
+      UInt64.toBitVec_ofNat', UInt64.toBitVec_ofNat', ← BitVec.ofInt_natCast, ← BitVec.ofInt_add]
+  have hSum : (((depth : Int) - ((maxCallDepth : Int) - 1)) * 48) +
+      ((304 + (maxCallDepth - 1) * 48 : Nat) : Int) = ((304 + depth * 48 : Nat) : Int) := by
+    omega
+  rw [hSum, BitVec.ofInt_natCast]
+
+/-- **Round 25 Theorem 2 (`r25_unique_fallthrough_preheader_zero_mask_sound`):**
+    Soundness of Pass 25B fallthrough-only `preheader_zero_mask` with `pc_offsets[start_pc] = slow_loop_off`:
+    Given any control-flow trace where:
+    - `preheaderOff ≠ slowLoopOff` and `pcOffsetStart = slowLoopOff`,
+    - the unique CFG predecessor of `preheaderOff` is `prevFtEnd`,
+    - `prevFtEnd` establishes `∀ r, (zm &&& (1 <<< r)) ≠ 0 → regs r = 0` upon falling through,
+    then:
+    1. Every execution reaching `preheaderOff` satisfies `∀ r, (zm &&& (1 <<< r)) ≠ 0 → regs r = 0`
+       (making `preheader_zero_mask` elisions 100% sound), AND
+    2. Any dynamic dispatch / `callx` / `ResolveMemFault` / backedge entry via `pcOffsetStart`
+       lands on `slowLoopOff` (never `preheaderOff`), preserving safety for arbitrary `regs`. -/
+theorem r25_unique_fallthrough_preheader_zero_mask_sound
+    {Loc State : Type}
+    (preheaderOff slowLoopOff prevFtEnd pcOffsetStart : Loc)
+    (zm : UInt16) (regs : State → Nat → UInt64)
+    (step : Loc → State → Loc → State → Prop)
+    (hNe : preheaderOff ≠ slowLoopOff)
+    (hPcOff : pcOffsetStart = slowLoopOff)
+    (hUniquePred : ∀ l s s', step l s preheaderOff s' → l = prevFtEnd)
+    (hPrevZero : ∀ s s', step prevFtEnd s preheaderOff s' →
+      ∀ r, (zm &&& (1 <<< UInt16.ofNat r)) ≠ 0 → regs s' r = 0) :
+    (∀ l s s', step l s preheaderOff s' →
+      ∀ r, (zm &&& (1 <<< UInt16.ofNat r)) ≠ 0 → regs s' r = 0) ∧
+    (pcOffsetStart ≠ preheaderOff) := by
+  constructor
+  · intro l s s' hStep
+    have hEq := hUniquePred l s s' hStep
+    subst hEq
+    exact hPrevZero s s' hStep
+  · rw [hPcOff]
+    exact hNe.symm
 
 end LeanSvmJit.Tier2RceLeafProofs

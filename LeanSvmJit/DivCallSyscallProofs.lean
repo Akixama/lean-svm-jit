@@ -1376,7 +1376,17 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
 private def matchInternalCallTerm (blkIdx bo sp lastPc : Nat) (expectedTgt? : Option Nat)
     (eh : ExtHelperOffsets) (decArr : Array DecItem) (bodyStart tEnd : Nat)
     (lookupPcAtOff : Nat → Option Nat) : Except String (Option Nat) := do
-  -- Pattern A: inline noop/thunk fast path (5 insns)
+  -- Pattern A (Pass 25A): 4-insn inline noop/thunk (`cmp [r15+3376], 0|-48; jge cold; sub [r15], 1|3; js cold`)
+  if tEnd ≥ 4 then
+    let (o0, i0, _) := decArr[tEnd - 4]!
+    if o0 ≥ bodyStart then
+      match i0, decArr[tEnd - 3]!.2.1, decArr[tEnd - 2]!.2.1, decArr[tEnd - 1]!.2.1 with
+      | .cmpMemImm64 .r15 3376 thresh, .jccRel32 .ge _,
+        .subMemImm64 .r15 0 cuCost, .jccRel32 .s _ =>
+        if (thresh == 0 || thresh == -48) && (cuCost == 1 || cuCost == 3) then
+          return some (tEnd - 4)
+      | _, _, _, _ => pure ()
+  -- Pattern A (legacy): inline noop/thunk fast path (5 insns)
   if tEnd ≥ 5 then
     let (o0, i0, _) := decArr[tEnd - 5]!
     if o0 ≥ bodyStart then
@@ -1535,11 +1545,17 @@ def validateExitEpilogue (blkIdx bo sp lastPc stackFrameSize : Nat) (ver : Sbpf.
         if !ver.manualStackFrameBump && fs.toInt == (stackFrameSize : Int) then
           hasR10Sub := true; k := k - 1
       | _ => pure ()
-    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .r13 .rcx (-32) then
+    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
+        (decArr[k - 1]!.2.1 == .load64 .r13 .rcx (-32) ||
+         match decArr[k - 1]!.2.1 with | .loadSib64 .r13 .r15 .rcx _ => true | _ => false) then
       hasR13Load := true; k := k - 1
-    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .r12 .rcx (-40) then
+    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
+        (decArr[k - 1]!.2.1 == .load64 .r12 .rcx (-40) ||
+         match decArr[k - 1]!.2.1 with | .loadSib64 .r12 .r15 .rcx _ => true | _ => false) then
       hasR12Load := true; k := k - 1
-    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .rbx .rcx (-48) then
+    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
+        (decArr[k - 1]!.2.1 == .load64 .rbx .rcx (-48) ||
+         match decArr[k - 1]!.2.1 with | .loadSib64 .rbx .r15 .rcx _ => true | _ => false) then
       hasRbxLoad := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .subMemImm64 .r15 3376 48 then
       hasFpSub := true; k := k - 1

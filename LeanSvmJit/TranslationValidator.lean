@@ -2796,8 +2796,10 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           while endIdx > 0 do
             let (mOff, mi, _) := decArr[endIdx - 1]!
             let isEp := match mi with
-              | .subMemImm64 .rbp (-48) _ | .load64 .r12 .rcx (-40)
-              | .load64 .rbx .rcx (-48) | .subMemImm64 .r15 3376 48
+              | .subMemImm64 .rbp (-48) _ | .load64 .r13 .rcx (-32)
+              | .load64 .r12 .rcx (-40) | .load64 .rbx .rcx (-48)
+              | .loadSib64 .r13 .r15 .rcx _ | .loadSib64 .r12 .r15 .rcx _
+              | .loadSib64 .rbx .r15 .rcx _ | .subMemImm64 .r15 3376 48
               | .load64 .rcx .r15 3376 => true
               | _ => false
             if mOff ≥ bodyStart && isEp then endIdx := endIdx - 1
@@ -3469,34 +3471,35 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
       throw s!"ERR_X64_DECODE: block[{i}] bo={bo}..{blkEnd} decoded 0 instructions"
     totalInsns := totalInsns + decArr.size
 
-    let cuHdrOpt := decodeCuHeader art.x64Code bo
-    match cuHdrOpt with
-    | some hdr =>
-      if hdr.cuCost.toInt != (ic : Int) then
-        throw s!"ERR_HEADER_CU: block[{i}] bo={bo} sp={sp} header cuCost={hdr.cuCost.toInt} != block_entries ic={ic}"
-    | none =>
-      if let some plHdr := matchPureLeafSuperblockHeader art.maxCallDepth decArr then
-        tier2PureLeafBlocks := tier2PureLeafBlocks + 1
-        let coldFirst? :=
-          if plHdr.oocColdOff < art.x64Code.size then
-            (decodeProdInsn art.x64Code plHdr.oocColdOff).map Prod.fst
-          else none
-        if !validatePureLeafSuperblock art.maxCallDepth ic decArr coldFirst? then
-          throw s!"ERR_TIER2_PURE_LEAF: block[{i}] bo={bo} sp={sp} ic={ic} PureLeafSuperblock failed sb_k={plHdr.sbK.toInt} or cold OOC CU restore check (ooc_cold={plHdr.oocColdOff})"
-        tier2PureLeafVerified := tier2PureLeafVerified + 1
-        blkSemanticallyVerified := true
-      else
-        match decodeWrapperCuCost decArr with
-        | some wk =>
-          if wk.toInt != (ic : Int) then
-            throw s!"ERR_HEADER_CU: block[{i}] wrapper bo={bo} sp={sp} cuCost={wk.toInt} != ic={ic}"
-        | none =>
-          match findAnyCuSub decArr with
-          | some k =>
-            if k.toInt ≤ 0 then
-              throw s!"ERR_HEADER_CU: block[{i}] bo={bo} sp={sp} non-positive CU sub {k.toInt}"
+    let cuHdrOpt := if ic == 0 then none else decodeCuHeader art.x64Code bo
+    if ic != 0 then
+      match cuHdrOpt with
+      | some hdr =>
+        if hdr.cuCost.toInt != (ic : Int) then
+          throw s!"ERR_HEADER_CU: block[{i}] bo={bo} sp={sp} header cuCost={hdr.cuCost.toInt} != block_entries ic={ic}"
+      | none =>
+        if let some plHdr := matchPureLeafSuperblockHeader art.maxCallDepth decArr then
+          tier2PureLeafBlocks := tier2PureLeafBlocks + 1
+          let coldFirst? :=
+            if plHdr.oocColdOff < art.x64Code.size then
+              (decodeProdInsn art.x64Code plHdr.oocColdOff).map Prod.fst
+            else none
+          if !validatePureLeafSuperblock art.maxCallDepth ic decArr coldFirst? then
+            throw s!"ERR_TIER2_PURE_LEAF: block[{i}] bo={bo} sp={sp} ic={ic} PureLeafSuperblock failed sb_k={plHdr.sbK.toInt} or cold OOC CU restore check (ooc_cold={plHdr.oocColdOff})"
+          tier2PureLeafVerified := tier2PureLeafVerified + 1
+          blkSemanticallyVerified := true
+        else
+          match decodeWrapperCuCost decArr with
+          | some wk =>
+            if wk.toInt != (ic : Int) then
+              throw s!"ERR_HEADER_CU: block[{i}] wrapper bo={bo} sp={sp} cuCost={wk.toInt} != ic={ic}"
           | none =>
-            throw s!"ERR_HEADER_DECODE: block[{i}] bo={bo} sp={sp} ic={ic} missing valid CU header"
+            match findAnyCuSub decArr with
+            | some k =>
+              if k.toInt ≤ 0 then
+                throw s!"ERR_HEADER_CU: block[{i}] bo={bo} sp={sp} non-positive CU sub {k.toInt}"
+            | none =>
+              throw s!"ERR_HEADER_DECODE: block[{i}] bo={bo} sp={sp} ic={ic} missing valid CU header"
 
     let sbpfBlockOpt :=
       if ic > 0 && sp < art.numSlots then
@@ -3642,8 +3645,9 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                           let isEpilogue : Bool :=
                             match mi with
                             | .subMemImm64 .rbp (-48) _ => true
-                            | .load64 .r12 .rcx (-40) => true
-                            | .load64 .rbx .rcx (-48) => true
+                            | .load64 .r13 .rcx (-32) | .loadSib64 .r13 .r15 .rcx _ => true
+                            | .load64 .r12 .rcx (-40) | .loadSib64 .r12 .r15 .rcx _ => true
+                            | .load64 .rbx .rcx (-48) | .loadSib64 .rbx .r15 .rcx _ => true
                             | .subMemImm64 .r15 3376 48 => true
                             | .load64 .rcx .r15 3376 => true
                             | _ => false
@@ -3713,11 +3717,20 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
       structurallyOnly := structurallyOnly + 1
 
   -- Tier 3: Validate EVERY Hoisted Memory Loop Preheader & `ByteCopyPlan`!
+  -- Includes BOTH standard loop preheaders (in `art.pcOffsets` outside `sortedBlockOffs`) AND
+  -- Pass 25B fallthrough-only `preheader_zero_mask` loop preheaders (`blk.insnCount == 0` markers)!
   let mut tier3LoopsTotal : Nat := 0
   let mut tier3LoopsVerified : Nat := 0
   let mut tier3ByteCopyVerified : Nat := 0
+  let mut loopCandidates : Array (Nat × Nat) := #[]
   for (lpc, loff) in art.pcOffsets do
     if loff > 0 && loff < art.usedBytes && !sortedContains sortedBlockOffs loff then
+      loopCandidates := loopCandidates.push (lpc, loff)
+  for blk in sortedBlocks do
+    if blk.insnCount == 0 && blk.byteOff > 0 && blk.byteOff < art.usedBytes then
+      loopCandidates := loopCandidates.push (blk.startPc, blk.byteOff)
+  for (lpc, loff) in loopCandidates do
+    if true then
       let loopEnd := blockEndOffset art sortedEntryOffs loff
       if loopEnd > loff && loopEnd ≤ art.usedBytes then
         let some loopDec := decodeRange art.x64Code loff loopEnd

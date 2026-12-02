@@ -4607,3 +4607,226 @@ fn adversarial_round10_ror_hash_lea_rce_wm1_l1_and_fast_loop_preheader() {
         assert_eq!(ctx_big.cu_remaining, 0);
     }
 }
+
+/// Round 11 adversarial regression suite covering:
+/// 1. Pass 11B: `Jcc +1` pure-ALU diamond traversal inside superblock RCE windows (taken +1 CU
+///    refund, fallthrough, AND RCE slow-fallback exact OOB fault PC/CU in Eager & LazyArena!).
+/// 2. Pass 11D: Direct full-`N` 8-byte `ByteCopyPlan` (`!has_tmp_regs`, `N = 1, 2, 3, 6`) AND
+///    `has_tmp_regs` (`min_n = 2`, `N = 1, 2, 3, 5`) bit-exact final registers/mem/CU in Eager & Lazy!
+/// 3. Pass 11A + 11C: `LBL_RCE_RESOLVE` `span - 1` boundary/wraparound rejection + `Load32s`
+///    sign-extension in `MemWrapperKind::Memcmp` (`-1`, `0`, `+7`) & zero-push `MemWrapperKind::Memcpy`.
+#[test]
+fn adversarial_round11_rce_diamond_span_m1_callmem_load32s_and_direct_qword_copy() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        text_vaddr: 0x1_0000_0000,
+        validate_on_compile: true,
+    };
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+    let mut stack = vec![0u8; 64 * 4096];
+
+    // 1. RCE window traversing `Jcc +1` pure-ALU diamond (taken vs fallthrough + OOB slow fallback):
+    {
+        // pc 0: ldxdw r2, [r1+0]
+        // pc 1: mov64 r4, 100
+        // pc 2: jgt r2, r3, +1 (-> pc 4)   <-- Jcc +1 diamond inside RCE window!
+        // pc 3: mov64 r4, 7                <-- skipped when r2 > r3 (+1 CU refund!)
+        // pc 4: ldxdw r5, [r1+8]           <-- 2nd access off r1 coalesced across diamond!
+        // pc 5: add64 r4, r5
+        // pc 6: mov64 r0, r4
+        // pc 7: exit
+        let text = pack(&[
+            enc(0x79, 2, 1, 0, 0),
+            enc(0xb7, 4, 0, 0, 100),
+            enc(0x2d, 2, 3, 1, 0),
+            enc(0xb7, 4, 0, 0, 7),
+            enc(0x79, 5, 1, 8, 0),
+            enc(0x0f, 4, 5, 0, 0),
+            enc(0xbf, 0, 4, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy =
+            SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round11_rce_diamond", prog_eager.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 16];
+        b1[0..8].copy_from_slice(&50u64.to_le_bytes());
+        b1[8..16].copy_from_slice(&25u64.to_le_bytes());
+        let mut b2 = vec![0u8; 16];
+
+        // 1a. Diamond TAKEN (r2=50 > r3=10 -> r4 stays 100, r0=125, exact CU = 7!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut regs = [0u64; 11];
+            regs[1] = A1;
+            regs[3] = 10;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} diamond taken");
+            assert_eq!(ctx.regs[0], 125, "{tag} diamond taken r0");
+            assert_eq!(500 - ctx.cu_remaining, 7, "{tag} diamond taken exact CU");
+        }
+
+        // 1b. Diamond FALLTHROUGH (r2=50 <= r3=60 -> r4 becomes 7, r0=32, exact CU = 8!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut regs = [0u64; 11];
+            regs[1] = A1;
+            regs[3] = 60;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} diamond ft");
+            assert_eq!(ctx.regs[0], 32, "{tag} diamond ft r0");
+            assert_eq!(500 - ctx.cu_remaining, 8, "{tag} diamond ft exact CU");
+        }
+
+        // 1c. Slow fallback (r1 = A1 + 8 -> [r1+0] valid, [r1+8] OOB -> exact AccessViolation!):
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut regs = [0u64; 11];
+            regs[1] = A1 + 8;
+            regs[3] = 10;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::AccessViolation, "{tag} diamond slow OOB");
+            assert_eq!(ctx.regs[4], 100, "{tag} diamond slow r4");
+        }
+    }
+
+    // 2. Direct full-N 8-byte `ByteCopyPlan` (`!has_tmp_regs`, N = 1, 2, 3, 6):
+    {
+        // pc 0: ldxdw r5, [r1+0]
+        // pc 1: stxdw [r2+0], r5
+        // pc 2: add64 r1, 8
+        // pc 3: add64 r2, 8
+        // pc 4: add64 r3, 1
+        // pc 5: jlt r3, r4, -6 (-> pc 0)
+        // pc 6: mov64 r0, r5
+        // pc 7: exit
+        let text = pack(&[
+            enc(0x79, 5, 1, 0, 0),
+            enc(0x7b, 2, 5, 0, 0),
+            enc(0x07, 1, 0, 0, 8),
+            enc(0x07, 2, 0, 0, 8),
+            enc(0x07, 3, 0, 0, 1),
+            enc(0xad, 3, 4, -6, 0),
+            enc(0xbf, 0, 5, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy =
+            SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round11_direct_qword_copy", prog_eager.machine_code_bytes());
+
+        for n in [1u64, 2, 3, 6] {
+            let mut b1 = vec![0u8; 64];
+            for i in 0..8u64 {
+                b1[(i * 8) as usize..((i + 1) * 8) as usize]
+                    .copy_from_slice(&(0xA000_0000 + i).to_le_bytes());
+            }
+            for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+                let mut b2 = vec![0u8; 64];
+                let mut regs = [0u64; 11];
+                regs[1] = A1;
+                regs[2] = A2;
+                regs[3] = 0;
+                regs[4] = n;
+                let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "{tag} direct qword copy n={n}");
+                assert_eq!(ctx.regs[0], 0xA000_0000 + (n - 1), "{tag} val_reg n={n}");
+                assert_eq!(ctx.regs[1], A1 + n * 8, "{tag} src iv n={n}");
+                assert_eq!(ctx.regs[2], A2 + n * 8, "{tag} dst iv n={n}");
+                assert_eq!(ctx.regs[3], n, "{tag} cnt iv n={n}");
+                assert_eq!(&b2[..(n * 8) as usize], &b1[..(n * 8) as usize], "{tag} bytes n={n}");
+                assert_eq!(500 - ctx.cu_remaining, (n as i64) * 6 + 2, "{tag} CU n={n}");
+            }
+        }
+    }
+
+    // 3. `MemWrapperKind::Memcmp` (`Load32s` negative sign extension) + `MemWrapperKind::Memcpy` (0-push `mov r8, rdi`):
+    {
+        let memcpy_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcpy;
+        let memcmp_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_memcmp;
+        const F_CPY: u32 = 0x1111_2222;
+        const F_CMP: u32 = 0x3333_4444;
+        // pc 0: call F_CPY (returns dst = r1 = A2)
+        // pc 1: mov64 r7, r0
+        // pc 2: call F_CMP (returns sign-extended i32 from [r10 - 4])
+        // pc 3: exit
+        // pc 4..8: F_CPY (`mov r6, r1; call sol_memcpy_; mov r0, r6; exit`)
+        // pc 8..16: F_CMP (`st32 [r10-4], 0; mov r4, r10; add r4, -4; call sol_memcmp_; ldx32 r0, [r10-4]; lsh 32; arsh 32; exit`)
+        let text = pack(&[
+            enc(0x85, 0, 0, 0, F_CPY as i32),
+            enc(0xbf, 7, 0, 0, 0),
+            enc(0x85, 0, 0, 0, F_CMP as i32),
+            enc(0x95, 0, 0, 0, 0),
+            // F_CPY at pc=4:
+            enc(0xbf, 6, 1, 0, 0),
+            enc(0x85, 0, 0, 0, memcpy_h as i32),
+            enc(0xbf, 0, 6, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            // F_CMP at pc=8:
+            enc(0x62, 10, 0, -4, 0),
+            enc(0xbf, 4, 10, 0, 0),
+            enc(0x07, 4, 0, 0, -4),
+            enc(0x85, 0, 0, 0, memcmp_h as i32),
+            enc(0x61, 0, 10, -4, 0),
+            enc(0x67, 0, 0, 0, 32),
+            enc(0xc7, 0, 0, 0, 32),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let is_sys = |h: u32| h == memcpy_h || h == memcmp_h;
+        let lookup = |h: u32| match h {
+            F_CPY => Some(4usize),
+            F_CMP => Some(8usize),
+            _ => None,
+        };
+        unsafe extern "C" fn mem_trampoline(ctx_ptr: u64) -> u32 {
+            let ctx = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+            let h = lean_svm_jit::syscalls::SYSCALL_HASHES;
+            if ctx.syscall_or_op as u32 == h.sol_memcpy {
+                ctx.regs[0] = 0;
+                return 0;
+            }
+            if ctx.syscall_or_op as u32 == h.sol_memcmp {
+                // Write `-5i32` (`0xFFFF_FFFB`) into `[r4]` via stack host pointer to test `Load32s` sign-ext!
+                let vm_out = ctx.regs[4];
+                let stack_reg = ctx.fixed_regions[2];
+                let off = (vm_out - stack_reg.vaddr) as usize;
+                let dst = unsafe { (stack_reg.host_ptr as *mut u8).add(off) };
+                unsafe { std::ptr::write_unaligned(dst as *mut i32, -5i32) };
+                ctx.regs[0] = 0;
+                return 0;
+            }
+            1
+        }
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round11_memcpy_memcmp_load32s", prog.machine_code_bytes());
+        let mut b1 = vec![0u8; 16];
+        let mut b2 = vec![0u8; 16];
+        let mut regs = [0u64; 11];
+        regs[1] = A2;
+        regs[2] = A1;
+        regs[3] = 8;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe { prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, mem_trampoline).unwrap() };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[7], A2, "Memcpy zero-push mov r8, rdi must return exact dst");
+        assert_eq!(ctx.regs[0], (-5i64) as u64, "Memcmp Load32s must sign-extend -5i32 -> -5i64!");
+        assert_eq!(500 - ctx.cu_remaining, 16);
+    }
+}

@@ -4235,7 +4235,7 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
 /// Ultra-fast 0-push/pop (fixed-region) RCE span resolver (`LBL_RCE_RESOLVE_R` / `LBL_RCE_RESOLVE_W`).
 /// Uses SIB `[R15 + Rcx + disp]` across Fixed, L1, and L2 (0 `add rcx, r15`!).
 ///
-/// Inputs: `Rax = lo_vm`, `Rdx = span_len (1..=0x3FFF_FFFF)`, `R15 = ctx`.
+/// Inputs: `Rax = lo_vm`, `Rdx = span_len - 1 (0..=0x3FFF_FFFE)`, `R15 = ctx`.
 /// Outputs:
 /// - Hit: `Rax = host_ptr_of_lo_vm` (non-zero, `ZF = 0`!).
 /// - Miss (OOB / RO / COW / cross-region / TLB miss): `Rax = 0` (`ZF = 1`!).
@@ -4266,12 +4266,13 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
-    // Wrap-free: `0 <= rax < 2^34` and `span_len <= 0x3FFF_FFFF` => `rax + span_len < 2^35`.
+    // Wrap-free: `0 <= rax < 2^34` and `span_len - 1 <= 0x3FFF_FFFE` => `rax + (span_len - 1) < 2^35`.
+    // `len > offset + (span_len - 1)` <=> `len > 0 && offset + span_len <= len`!
     e.emit_hot_all(&[
         X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
         X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, fixed_len_off, Reg::Rdx),
     ]);
-    e.jcc_hot(Cond::B, fixed_miss_undo);
+    e.jcc_hot(Cond::Be, fixed_miss_undo);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF + 24),
         X64Insn::Ret,
@@ -4286,8 +4287,11 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::ShrImm64(Reg::Rcx, 27),
     ]);
 
-    // 2. L1 account TLB (`Rcx = lo_vm >> 27`; 0 push/pop via bit-exact `ror`/`rol` hash —
-    //    proved in `Tier2RceLeafProofs.rce_ror_rol_l1_hash_exact`, saving 2 insns + 2 stack ops!)
+    // 2. L1 account TLB (`Rcx = lo_vm >> 27`; 0 push/pop via bit-exact `ror`/`rol` hash AND
+    //    1-branch wrap-free bounds check proved in `Tier2RceLeafProofs.rce_l1_span_m1_bounds_exact`:
+    //    - Empty/RO slot (`len == 0`): `cmp 0, rdx; jbe` ALWAYS rejects for all `rdx : u64`.
+    //    - Valid account slot (`len > 0`, `vaddr >= 0x4_0000_0000`): `rax = lo_vm - vaddr <= 2^64 - 1 - 0x4_0000_0000`,
+    //      so `rax + (span_len - 1)` NEVER wraps `u64` since `span_len - 1 <= 0x3FFF_FFFE < 0x4_0000_0000`!)
     e.define_hot(try_l1);
     e.emit_hot_all(&[
         X64Insn::ShlImm64(Reg::Rcx, 4),
@@ -4298,10 +4302,11 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
     ]);
     e.jcc_hot(Cond::B, l1_miss);
-    e.emit_hot(X64Insn::AddRR64(Reg::Rdx, Reg::Rax));
-    e.jcc_hot(Cond::B, l1_miss_undo);
-    e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l1_len_off, Reg::Rdx));
-    e.jcc_hot(Cond::B, l1_miss_undo);
+    e.emit_hot_all(&[
+        X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l1_len_off, Reg::Rdx),
+    ]);
+    e.jcc_hot(Cond::Be, l1_miss_undo);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF + 24),
         X64Insn::Ret,
@@ -4321,10 +4326,11 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_SMALL_TLB_OFF),
     ]);
     e.jcc_hot(Cond::B, miss_lbl);
-    e.emit_hot(X64Insn::AddRR64(Reg::Rdx, Reg::Rax));
-    e.jcc_hot(Cond::B, miss_lbl);
-    e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l2_len_off, Reg::Rdx));
-    e.jcc_hot(Cond::B, miss_lbl);
+    e.emit_hot_all(&[
+        X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, l2_len_off, Reg::Rdx),
+    ]);
+    e.jcc_hot(Cond::Be, miss_lbl);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_SMALL_TLB_OFF + 24),
         X64Insn::Ret,
@@ -4453,8 +4459,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             X64Insn::PushReg(Reg::Rcx),
             X64Insn::PushReg(Reg::Rcx),
             X64Insn::MovRR64(Reg::Rdi, Reg::R15),
-            X64Insn::Load64(Reg::Rax, Reg::R15, CTX_TRAMPOLINE_OFF),
-            X64Insn::CallReg(Reg::Rax),
+            X64Insn::CallMem64(Reg::R15, CTX_TRAMPOLINE_OFF),
             X64Insn::Load64(Reg::Rsp, Reg::Rsp, 0),
             X64Insn::TestRR32(Reg::Rax, Reg::Rax),
         ]);
@@ -4509,8 +4514,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             X64Insn::PushReg(Reg::Rcx),
             X64Insn::PushReg(Reg::Rcx),
             X64Insn::MovRR64(Reg::Rdi, Reg::R15),
-            X64Insn::Load64(Reg::Rax, Reg::R15, CTX_TRAMPOLINE_OFF),
-            X64Insn::CallReg(Reg::Rax),
+            X64Insn::CallMem64(Reg::R15, CTX_TRAMPOLINE_OFF),
             X64Insn::Load64(Reg::Rsp, Reg::Rsp, 0),
             X64Insn::TestRR32(Reg::Rax, Reg::Rax),
         ]);
@@ -8074,14 +8078,47 @@ fn find_rce_window(
                     && opc != 0x9d)
                     || (cls == 0x06 && ver.enable_jmp32());
                 let is_reg = (opc & 0x08) != 0;
-                if is_cond_jcc && o16 != 1 && dst < 10 && (!is_reg || src < 10) {
-                    non_mem_gap += 1;
-                    if non_mem_gap > 14 {
-                        break;
+                if is_cond_jcc && dst < 10 && (!is_reg || src < 10) {
+                    if o16 != 1 {
+                        non_mem_gap += 1;
+                        if non_mem_gap > 14 {
+                            break;
+                        }
+                        p += 1;
+                        steps += 1;
+                        continue;
+                    } else if p + 2 < e.superblock_end_pc
+                        && p + 2 < win_cap
+                        && steps + 2 <= max_remaining
+                        && non_mem_gap + 2 <= 14
+                    {
+                        // Pass 11B: traverse `Jcc +1` 1-instruction pure-ALU diamonds inside
+                        // superblock RCE windows (proved in `rce_diamond_preserves_window_sound`):
+                        // neither the warm CU-refund stub nor the skipped pure-ALU op clobbers
+                        // `Rax`/`Rdx`, and we conservatively kill `sd` at the merge!
+                        let (so, sd, ss, _, _, _) = read_raw_insn(text, p + 1);
+                        let skip_pure = so != 0x18
+                            && rax_lut[so as usize] == 1
+                            && sd < 10
+                            && sd != base_r
+                            && sd != base_r2
+                            && (!(swap_sub && (so == 0x17 || so == 0x14)))
+                            && ((so & 0x08) == 0 || ss < 10);
+                        if skip_pure {
+                            stack_off[sd as usize] = STACK_OFF_UNKNOWN;
+                            alias0[sd as usize] = STACK_OFF_UNKNOWN;
+                            alias1[sd as usize] = STACK_OFF_UNKNOWN;
+                            let id = vn_next;
+                            if vn_next < 0xFFFE { vn_next += 1; }
+                            vn_reg[sd as usize] = (id, 0);
+                            vn_sum[sd as usize] = (VN_NONE, VN_NONE, 0);
+                            written_mask |= 1u16 << sd;
+                            non_mem_gap += 2;
+                            p += 2;
+                            steps += 2;
+                            continue;
+                        }
                     }
-                    p += 1;
-                    steps += 1;
-                    continue;
                 }
             }
             break;
@@ -8990,7 +9027,7 @@ fn emit_block_body(
                                 *cnt += 1;
                             }
                         }
-                        e.fast_mov_imm32(Reg::Rdx, span);
+                        e.fast_mov_imm32(Reg::Rdx, span - 1);
                     }
                     e.call_hot(if needs_write {
                         LBL_RCE_RESOLVE_W
@@ -9103,6 +9140,49 @@ fn emit_block_body(
                 let mut f_step = step_idx;
                 while p < win.end_pc_excl {
                     e.superblock_cur_step = f_step;
+                    if let Some(jcc_po) = e.pending_diamond_jcc.take() {
+                        let d_skip = unsafe { *text_ptr.add(p * 8 + 1) } & 0x0F;
+                        let (slots, _) = emit_sbpf_insn(
+                            cfg,
+                            text,
+                            num_slots,
+                            p,
+                            None,
+                            resolve_syscall,
+                            lookup_internal,
+                            sym_cache.as_deref_mut(),
+                            e,
+                        );
+                        let after = e.hot.len() as u32;
+                        if e.cold_emit_mode {
+                            e.reserve_hot(16);
+                            unsafe {
+                                e.put2(0xEB, 4); // jmp +4 over `add qword [r15], 1`
+                            }
+                            let stub_off = e.hot.len() as u32;
+                            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    e.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                                    (rel as u32).to_le(),
+                                );
+                                e.put4(0x49, 0x83, 0x07, 1);
+                            }
+                        } else {
+                            e.pending_diamond_stubs.push((jcc_po, after));
+                        }
+                        e.zf_reg = None;
+                        if (d_skip as usize) < 10 {
+                            e.const_reg_val[d_skip as usize] = None;
+                            e.stack_reg_off[d_skip as usize] = STACK_OFF_UNKNOWN;
+                            e.vn_kill(d_skip);
+                            e.rce_alias0[d_skip as usize] = STACK_OFF_UNKNOWN;
+                            e.rce_alias1[d_skip as usize] = STACK_OFF_UNKNOWN;
+                        }
+                        p += slots;
+                        f_step += 1;
+                        continue;
+                    }
                     let op_p = unsafe { *text_ptr.add(p * 8) };
                     if op_p == 0xbf {
                         let rem = win.end_pc_excl - p;
@@ -9234,6 +9314,53 @@ fn emit_block_body(
                     let mut s_step = step_idx;
                     while sp < win.end_pc_excl {
                         e.superblock_cur_step = s_step;
+                        if let Some(jcc_po) = e.pending_diamond_jcc.take() {
+                            let d_skip = unsafe { *text_ptr.add(sp * 8 + 1) } & 0x0F;
+                            let before = (e.hot.len() as u32) - slow0_cold_off;
+                            let (slots, _) = emit_sbpf_insn(
+                                cfg,
+                                text,
+                                num_slots,
+                                sp,
+                                None,
+                                resolve_syscall,
+                                lookup_internal,
+                                sym_cache.as_deref_mut(),
+                                e,
+                            );
+                            let after = (e.hot.len() as u32) - slow0_cold_off;
+                            if let Some((probe_off, Some(probe_win_pc), ref mut hit)) = fault_probe {
+                                if probe_win_pc == cur
+                                    && hit.is_none()
+                                    && probe_off > before
+                                    && probe_off <= after
+                                {
+                                    **hit = Some((sp, s_step));
+                                }
+                            }
+                            e.reserve_hot(16);
+                            unsafe {
+                                e.put2(0xEB, 4); // jmp +4 over `add qword [r15], 1`
+                            }
+                            let stub_off = e.hot.len() as u32;
+                            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    e.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                                    (rel as u32).to_le(),
+                                );
+                                e.put4(0x49, 0x83, 0x07, 1);
+                            }
+                            e.zf_reg = None;
+                            if (d_skip as usize) < 10 {
+                                e.const_reg_val[d_skip as usize] = None;
+                                e.stack_reg_off[d_skip as usize] = STACK_OFF_UNKNOWN;
+                                e.vn_kill(d_skip);
+                            }
+                            sp += slots;
+                            s_step += 1;
+                            continue;
+                        }
                         let before = (e.hot.len() as u32) - slow0_cold_off;
                         let (slots, _) = emit_sbpf_insn(
                             cfg,
@@ -9338,6 +9465,54 @@ fn emit_block_body(
                 let mut sp = cur;
                 let mut s_step = step_idx;
                 while sp < win.end_pc_excl {
+                    e.superblock_cur_step = s_step;
+                    if let Some(jcc_po) = e.pending_diamond_jcc.take() {
+                        let d_skip = unsafe { *text_ptr.add(sp * 8 + 1) } & 0x0F;
+                        let before = e.hot.len() as u32;
+                        let (slots, _) = emit_sbpf_insn(
+                            cfg,
+                            text,
+                            num_slots,
+                            sp,
+                            None,
+                            resolve_syscall,
+                            lookup_internal,
+                            sym_cache.as_deref_mut(),
+                            e,
+                        );
+                        let after = e.hot.len() as u32;
+                        if let Some((probe_off, None, ref mut hit)) = fault_probe {
+                            if hit.is_none() && probe_off > before && probe_off <= after {
+                                **hit = Some((sp, s_step));
+                            }
+                        }
+                        if e.cold_emit_mode {
+                            e.reserve_hot(16);
+                            unsafe {
+                                e.put2(0xEB, 4);
+                            }
+                            let stub_off = e.hot.len() as u32;
+                            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+                            unsafe {
+                                std::ptr::write_unaligned(
+                                    e.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                                    (rel as u32).to_le(),
+                                );
+                                e.put4(0x49, 0x83, 0x07, 1);
+                            }
+                        } else {
+                            e.pending_diamond_stubs.push((jcc_po, after));
+                        }
+                        e.zf_reg = None;
+                        if (d_skip as usize) < 10 {
+                            e.const_reg_val[d_skip as usize] = None;
+                            e.stack_reg_off[d_skip as usize] = STACK_OFF_UNKNOWN;
+                            e.vn_kill(d_skip);
+                        }
+                        sp += slots;
+                        s_step += 1;
+                        continue;
+                    }
                     let before = e.hot.len() as u32;
                     let (slots, _) = emit_sbpf_insn(
                         cfg,
@@ -9953,6 +10128,7 @@ struct ByteCopyPlan {
     dst_stream: u8,
     val_reg: u8,
     elem_bytes: u8,
+    has_tmp_regs: bool,
     iv_mask: u16,
     iv8_mask: u16,
 }
@@ -10950,6 +11126,7 @@ fn analyze_memory_loop(
                                 dst_stream: dsi as u8,
                                 val_reg: vr,
                                 elem_bytes,
+                                has_tmp_regs: def_tmp_mask != 0,
                                 iv_mask,
                                 iv8_mask,
                             })
@@ -11163,7 +11340,7 @@ fn emit_loop_preheader(
             e.reserve_hot(16);
             unsafe {
                 if const_span > 0 && const_span <= 0x3FFF_FFFF {
-                    e.fast_mov_imm32(Reg::Rdx, const_span as u32);
+                    e.fast_mov_imm32(Reg::Rdx, (const_span - 1) as u32);
                     span_in_rdx_checked = true;
                 } else {
                     e.fast_mov_imm32(Reg::Rcx, const_span as u32);
@@ -11185,6 +11362,7 @@ fn emit_loop_preheader(
                 if step_u > 1 {
                     e.emit_hot(X64Insn::ShlImm64(Reg::Rdx, step_u.trailing_zeros() as u8));
                 }
+                e.emit_hot(X64Insn::SubImm64(Reg::Rdx, 1));
                 span_in_rdx_checked = true;
                 e.reserve_hot(64);
                 unsafe {
@@ -11367,7 +11545,7 @@ fn emit_loop_preheader(
             jcc_slow(e, Cond::A, sp);
             e.emit_hot_all(&[
                 X64Insn::PushReg(Reg::Rax),
-                X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::LeaDisp64(Reg::Rdx, Reg::Rcx, -1),
             ]);
         } else {
             e.emit_hot(X64Insn::PushReg(Reg::Rax));
@@ -11636,20 +11814,24 @@ fn emit_loop_preheader(
 
     // ALL GUARDS PASSED! Pop `N` (`stack depth = 0`), then finalize CU & `Rcx` setup.
     e.emit_hot(X64Insn::PopReg(Reg::Rax));
-    if plan.byte_copy.is_some() {
-        e.emit_hot(X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_VAL_OFF));
-    }
     if plan.early_exit.is_none() {
         // Safe non-overflowing `total_cu = N * insn_count [- 1 if inverted latch]`,
         // preserves BOTH `Rdx` (`bias0`) and `Rcx` (`bias1`)!
+        // For `ByteCopyPlan`, write `total_cu` into `val_reg` (overwritten on first copy load)
+        // so `Rax` keeps `N` live with ZERO `CTX_SLOW_MEM_VAL_OFF` spill/reload!
+        let cu_reg = if let Some(bc) = plan.byte_copy {
+            map_reg(bc.val_reg)
+        } else {
+            Reg::Rax
+        };
         e.reserve_hot(24);
         unsafe {
-            e.fast_imul_imm(1, Reg::Rax, Reg::Rax, plan.insn_count as i32);
+            e.fast_imul_imm(1, cu_reg, Reg::Rax, plan.insn_count as i32);
             if plan.inverted_latch_exit.is_some() {
-                e.fast_imm32(1, 0x81, 5, Reg::Rax, 1);
+                e.fast_imm32(1, 0x81, 5, cu_reg, 1);
             }
         }
-        e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
+        e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, cu_reg));
     } else if plan.qword_cmp.is_none() {
         let ctrl_iv = match plan.bound {
             LoopBound::UpperLt { iv, .. }
@@ -11770,28 +11952,109 @@ fn emit_loop_optimized_block(
         e.emit_hot(X64Insn::SubMemRR64(Reg::R15, CTX_CU_OFF, Reg::Rax));
     };
 
+    let cold_slow_loop = e.eager && !e.cold_emit_mode;
+    let direct_qword_copy = matches!(
+        plan.byte_copy,
+        Some(bc) if bc.elem_bytes == 8 && !bc.has_tmp_regs
+    );
+
     // ---- 0. Optional 8-byte QWORD fast copy preamble for hoisted 1-byte or 8-byte `memcpy` loops ----
-    // Runs a tight 4-insn/8-byte forward QWORD loop and leaves the remaining `1..=8` bytes (for B1)
-    // or final `1` qword (for B8) to the exact fast loop so ALL final guest registers stay bit-exact!
+    // - When `elem_bytes == 8 && !has_tmp_regs`: runs ALL `N >= 1` qwords directly in a 4-insn loop
+    //   with ZERO `push/pop`, ZERO `cmp min_n`, and ZERO `fast_loop` tail!
+    // - Otherwise: runs `(N-1)` qwords (or `floor((N-1)/8)` for B1) and leaves the tail to `fast_loop`
+    //   so ALL final guest registers (including any temp address regs) stay bit-exact!
     if let Some(bc) = plan.byte_copy {
-        let xtmp = map_reg(bc.val_reg);
-        let skip_qword = e.fresh_local();
-        let qword_bail = e.fresh_local();
-        let qloop_lbl = e.fresh_local();
-        let min_n = if bc.elem_bytes == 1 { 16 } else { 4 };
-        e.emit_hot_all(&[
-            X64Insn::Load64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF),
-            X64Insn::CmpImm64(Reg::Rax, min_n),
-        ]);
-        e.jcc_hot(Cond::B, skip_qword);
-        e.emit_hot(X64Insn::SubImm64(Reg::Rax, 1));
-        if bc.elem_bytes == 1 {
-            e.emit_hot(X64Insn::AndImm64(Reg::Rax, -8));
+        if !direct_qword_copy {
+            let xtmp = map_reg(bc.val_reg);
+            let skip_qword = e.fresh_local();
+            let qword_bail = e.fresh_local();
+            let qloop_lbl = e.fresh_local();
+            let min_n = if bc.elem_bytes == 1 { 16 } else { 2 };
+            e.emit_hot(X64Insn::CmpImm64(Reg::Rax, min_n));
+            e.jcc_hot(Cond::B, skip_qword);
+            e.emit_hot(X64Insn::SubImm64(Reg::Rax, 1));
+            if bc.elem_bytes == 1 {
+                e.emit_hot(X64Insn::AndImm64(Reg::Rax, -8));
+            }
+            e.emit_hot_all(&[
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::PushReg(Reg::Rcx),
+            ]);
+            if bc.src_stream == 1 {
+                e.emit_hot_all(&[
+                    X64Insn::MovRR64(xtmp, Reg::Rdx),
+                    X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
+                    X64Insn::MovRR64(Reg::Rcx, xtmp),
+                ]);
+            }
+            let ss = &plan.streams[bc.src_stream as usize];
+            let ds = &plan.streams[bc.dst_stream as usize];
+            if let Some(br) = ss.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(br)));
+            }
+            if let Some(ir) = ss.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rdx, map_reg(ir)));
+            }
+            if let Some(br) = ds.base_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(br)));
+            }
+            if let Some(ir) = ds.iv_reg {
+                e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
+            }
+            if bc.elem_bytes == 1 {
+                // Exact overlap guard for 1-byte copy: bail iff `0 < host_dst - host_src < 8`.
+                // (For 8-byte copy, our forward QWORD loop performs identical 8B loads/stores in order!)
+                e.emit_hot_all(&[
+                    X64Insn::MovRR64(xtmp, Reg::Rcx),
+                    X64Insn::SubRR64(xtmp, Reg::Rdx),
+                    X64Insn::SubImm64(xtmp, 1),
+                    X64Insn::CmpImm64(xtmp, 7),
+                ]);
+                e.jcc_hot(Cond::B, qword_bail);
+            }
+            // Advance all `+1` IVs (by `qbytes` for B1, or `qiters = N - 1` for B8).
+            for r in 0..10u8 {
+                if (bc.iv_mask & (1u16 << r)) != 0 {
+                    e.emit_hot(X64Insn::AddRR64(map_reg(r), Reg::Rax));
+                }
+            }
+            if bc.elem_bytes == 8 {
+                e.emit_hot(X64Insn::ShlImm64(Reg::Rax, 3)); // qbytes = (N - 1) * 8
+                for r in 0..10u8 {
+                    if (bc.iv8_mask & (1u16 << r)) != 0 {
+                        e.emit_hot(X64Insn::AddRR64(map_reg(r), Reg::Rax));
+                    }
+                }
+            }
+            // Tight 4-instruction forward-order 8-byte QWORD copy loop!
+            e.emit_hot_all(&[
+                X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
+                X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
+                X64Insn::Neg64(Reg::Rax),
+            ]);
+            e.define_hot(qloop_lbl);
+            e.emit_hot_all(&[
+                X64Insn::LoadSib64(xtmp, Reg::Rdx, Reg::Rax, 0),
+                X64Insn::StoreSib64(Reg::Rcx, Reg::Rax, 0, xtmp),
+                X64Insn::AddImm64(Reg::Rax, 8),
+            ]);
+            e.jcc_hot(Cond::Ne, qloop_lbl);
+            if bc.elem_bytes == 1 {
+                e.define_hot(qword_bail);
+            }
+            e.emit_hot_all(&[
+                X64Insn::PopReg(Reg::Rcx),
+                X64Insn::PopReg(Reg::Rdx),
+            ]);
+            e.define_hot(skip_qword);
         }
-        e.emit_hot_all(&[
-            X64Insn::PushReg(Reg::Rdx),
-            X64Insn::PushReg(Reg::Rcx),
-        ]);
+    }
+
+    // ---- 0a. Direct full-N 4-insn/8-byte QWORD copy loop (0 push/pop, 0 tail fast_loop!) ----
+    if direct_qword_copy {
+        let bc = plan.byte_copy.unwrap();
+        let xtmp = map_reg(bc.val_reg);
+        let qloop_lbl = e.fresh_local();
         if bc.src_stream == 1 {
             e.emit_hot_all(&[
                 X64Insn::MovRR64(xtmp, Reg::Rdx),
@@ -11813,32 +12076,17 @@ fn emit_loop_optimized_block(
         if let Some(ir) = ds.iv_reg {
             e.emit_hot(X64Insn::AddRR64(Reg::Rcx, map_reg(ir)));
         }
-        if bc.elem_bytes == 1 {
-            // Exact overlap guard for 1-byte copy: bail iff `0 < host_dst - host_src < 8`.
-            // (For 8-byte copy, our forward QWORD loop performs identical 8B loads/stores in order!)
-            e.emit_hot_all(&[
-                X64Insn::MovRR64(xtmp, Reg::Rcx),
-                X64Insn::SubRR64(xtmp, Reg::Rdx),
-                X64Insn::SubImm64(xtmp, 1),
-                X64Insn::CmpImm64(xtmp, 7),
-            ]);
-            e.jcc_hot(Cond::B, qword_bail);
-        }
-        // Advance all `+1` IVs (by `qbytes` for B1, or `qiters = N - 1` for B8).
         for r in 0..10u8 {
             if (bc.iv_mask & (1u16 << r)) != 0 {
                 e.emit_hot(X64Insn::AddRR64(map_reg(r), Reg::Rax));
             }
         }
-        if bc.elem_bytes == 8 {
-            e.emit_hot(X64Insn::ShlImm64(Reg::Rax, 3)); // qbytes = (N - 1) * 8
-            for r in 0..10u8 {
-                if (bc.iv8_mask & (1u16 << r)) != 0 {
-                    e.emit_hot(X64Insn::AddRR64(map_reg(r), Reg::Rax));
-                }
+        e.emit_hot(X64Insn::ShlImm64(Reg::Rax, 3)); // total_bytes = N * 8
+        for r in 0..10u8 {
+            if (bc.iv8_mask & (1u16 << r)) != 0 {
+                e.emit_hot(X64Insn::AddRR64(map_reg(r), Reg::Rax));
             }
         }
-        // Tight 4-instruction forward-order 8-byte QWORD copy loop!
         e.emit_hot_all(&[
             X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
             X64Insn::AddRR64(Reg::Rcx, Reg::Rax),
@@ -11851,20 +12099,9 @@ fn emit_loop_optimized_block(
             X64Insn::AddImm64(Reg::Rax, 8),
         ]);
         e.jcc_hot(Cond::Ne, qloop_lbl);
-        if bc.elem_bytes == 1 {
-            e.define_hot(qword_bail);
-        }
-        e.emit_hot_all(&[
-            X64Insn::PopReg(Reg::Rcx),
-            X64Insn::PopReg(Reg::Rdx),
-        ]);
-        e.define_hot(skip_qword);
-    }
-
-    let cold_slow_loop = e.eager && !e.cold_emit_mode;
-
-    // ---- 0b. Ultra-tight 5-insn/8-byte QWORD `memcmp` fast loop (replaces 9-insn fast loop!) ----
-    if let (Some(qc), Some(ee)) = (plan.qword_cmp, plan.early_exit) {
+        let done_tgt = plan.inverted_latch_exit.unwrap_or(exit_pc);
+        emit_transfer(e, done_tgt, if cold_slow_loop { fallthrough_pc } else { None });
+    } else if let (Some(qc), Some(ee)) = (plan.qword_cmp, plan.early_exit) {
         let xv0 = map_reg(qc.v0_reg);
         let xv1 = map_reg(qc.v1_reg);
         let s0 = &plan.streams[0];
@@ -13906,10 +14143,7 @@ impl SbpfCompiledProgram {
                                 unsafe {
                                     e.put2_u32(0x0F, Cond::S.opcode(), 0);
                                 }
-                                e.emit_hot_all(&[
-                                    X64Insn::Store32(Reg::Rdx, Reg::Rax, 40),
-                                    X64Insn::PushReg(Reg::Rdi),
-                                ]);
+                                e.emit_hot(X64Insn::Store32(Reg::Rdx, Reg::Rax, 40));
                                 if is_memset_and {
                                     e.emit_hot(X64Insn::AndImm32(Reg::Rsi, 255));
                                 }
@@ -13919,7 +14153,9 @@ impl SbpfCompiledProgram {
                                     e.fast_mov_imm32(Reg::Rcx, sys_pc as u32);
                                 }
                                 e.call_hot(LBL_SYSCALL_HELPER);
-                                e.emit_hot(X64Insn::PopReg(Reg::R8));
+                                // `sol_memcpy_`/`sol_memmove_`/`sol_memset_` never mutate `r1` (`rdi`),
+                                // and `LBL_SYSCALL_HELPER` reloads `rdi` from `ctx.regs[1]`: 0 push/pop!
+                                e.emit_hot(X64Insn::MovRR64(Reg::R8, Reg::Rdi));
                                 e.reserve_hot(16);
                                 unsafe {
                                     e.put4(0x49, 0x83, 0x2F, 2); // sub qword [r15], 2
@@ -14070,8 +14306,7 @@ impl SbpfCompiledProgram {
                                 }
                                 e.emit_hot_all(&[
                                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                                    X64Insn::Load32(Reg::R8, Reg::Rcx, slot_rel),
-                                    X64Insn::Movsx64_32(Reg::R8, Reg::R8),
+                                    X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel),
                                     X64Insn::Ret,
                                 ]);
 
@@ -16709,6 +16944,7 @@ mod tests {
                 | X64Insn::Bswap64(d)
                 | X64Insn::Load64(d, _, _)
                 | X64Insn::Load32(d, _, _)
+                | X64Insn::Load32s(d, _, _)
                 | X64Insn::Load16z(d, _, _)
                 | X64Insn::Load8z(d, _, _)
                 | X64Insn::LeaRip(d, _)

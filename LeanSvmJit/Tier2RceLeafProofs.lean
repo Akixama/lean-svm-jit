@@ -281,8 +281,9 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
             else none
           match isW? with
           | some isW =>
-            if jeTgt ≥ 0 then
-              some (baseXr, minOff, spanU32.toNat, isW, jeTgt.toNat, idx1 + 3)
+            -- Round 11A: `LBL_RCE_RESOLVE_{R,W}` takes `edx = span - 1` (`0..=0x3FFF_FFFE`).
+            if jeTgt ≥ 0 && spanU32.toNat < 0x3FFF_FFFF then
+              some (baseXr, minOff, spanU32.toNat + 1, isW, jeTgt.toNat, idx1 + 3)
             else none
           | none => none
         | _, _, _ => none
@@ -508,6 +509,67 @@ theorem noopThunk_sound {α : Type} (regs : α) (cu : Int) (callDepth maxCallDep
   refine ⟨?_, by omega, by omega⟩
   simp only [Prod.mk.injEq]
   exact ⟨trivial, by omega, by omega⟩
+
+/-- **Round 11 Theorem 1 (`rce_l1_span_m1_bounds_exact`):**
+    In `emit_rce_resolve_fast_hot` (L1/L2 account TLB), passing `rdx = span - 1`
+    (`1 ≤ span ≤ 0x3FFF_FFFF`) replaces the 2-branch `add rdx, rax; jb miss; cmp [len], rdx; jb miss`
+    with the 1-branch `add rdx, rax; cmp [len], rdx; jbe miss` (zero overflow `jb`!):
+    - On empty/RO slots (`len = 0`), `len > rdx'` is unconditionally false even if `rax + (span - 1)` wrapped;
+    - On valid account slots (`len > 0 → vaddr ≥ 0x4_0000_0000`), `rax = lo_vm - vaddr ≤ 2^64 - 1 - 0x4_0000_0000`,
+      so `rax + (span - 1) < 2^64` NEVER wraps and `len > rax + (span - 1) ↔ rax + span ≤ len`! -/
+theorem rce_l1_span_m1_bounds_exact (loVm vaddr len : UInt64) (span : Nat)
+    (hSpanLo : 1 ≤ span) (hSpanHi : span ≤ 0x3FFF_FFFF)
+    (hGe : vaddr.toNat ≤ loVm.toNat)
+    (hAcctVaddr : len.toNat > 0 → 0x4_0000_0000 ≤ vaddr.toNat) :
+    let rax : UInt64 := loVm - vaddr
+    let rdxOut : UInt64 := rax + UInt64.ofNat (span - 1)
+    (rdxOut.toNat < len.toNat) ↔ (len.toNat > 0 ∧ (loVm.toNat - vaddr.toNat) + span ≤ len.toNat) := by
+  dsimp only
+  have hLoLt : loVm.toNat < 2 ^ 64 := loVm.toBitVec.isLt
+  have hSubNat : (loVm - vaddr).toNat = loVm.toNat - vaddr.toNat := by
+    change (loVm.toBitVec - vaddr.toBitVec).toNat = _
+    rw [BitVec.toNat_sub_of_le hGe]
+    rfl
+  have hSpanNat : (UInt64.ofNat (span - 1)).toNat = span - 1 := by
+    change (span - 1) % 2 ^ 64 = span - 1
+    omega
+  constructor
+  · intro hPass
+    have hLenPos : len.toNat > 0 := by omega
+    have hVaGe : 0x4_0000_0000 ≤ vaddr.toNat := hAcctVaddr hLenPos
+    have hAddNoWrap : ((loVm - vaddr) + UInt64.ofNat (span - 1)).toNat =
+        (loVm.toNat - vaddr.toNat) + (span - 1) := by
+      have hMod : ((loVm - vaddr) + UInt64.ofNat (span - 1)).toNat =
+          ((loVm - vaddr).toNat + (UInt64.ofNat (span - 1)).toNat) % 2 ^ 64 := rfl
+      rw [hMod, hSubNat, hSpanNat]
+      omega
+    rw [hAddNoWrap] at hPass
+    exact ⟨hLenPos, by omega⟩
+  · rintro ⟨hLenPos, hInBounds⟩
+    have hVaGe : 0x4_0000_0000 ≤ vaddr.toNat := hAcctVaddr hLenPos
+    have hAddNoWrap : ((loVm - vaddr) + UInt64.ofNat (span - 1)).toNat =
+        (loVm.toNat - vaddr.toNat) + (span - 1) := by
+      have hMod : ((loVm - vaddr) + UInt64.ofNat (span - 1)).toNat =
+          ((loVm - vaddr).toNat + (UInt64.ofNat (span - 1)).toNat) % 2 ^ 64 := rfl
+      rw [hMod, hSubNat, hSpanNat]
+      omega
+    rw [hAddNoWrap]
+    omega
+
+/-- **Round 11 Theorem 2 (`rce_diamond_preserves_window_sound`):**
+    Inside a superblock RCE window, traversing a `Jcc +1` 1-instruction pure-ALU diamond
+    whose skipped instruction does not write `rax`, `rdx`, or the active RCE base register(s)
+    preserves `st.regs .rax` and `st.regs .rdx` identically on BOTH the taken (warm CU refund
+    stub `add [r15], 1; jmp merge`) and fallthrough paths! -/
+theorem rce_diamond_preserves_window_sound (st stSkip stRefund : X64.MachineState)
+    (taken : Bool)
+    (hSkipRax : stSkip.regs .rax = st.regs .rax)
+    (hSkipRdx : stSkip.regs .rdx = st.regs .rdx)
+    (hRefRax  : stRefund.regs .rax = st.regs .rax)
+    (hRefRdx  : stRefund.regs .rdx = st.regs .rdx) :
+    let stMerge := if taken then stRefund else stSkip
+    stMerge.regs .rax = st.regs .rax ∧ stMerge.regs .rdx = st.regs .rdx := by
+  cases taken <;> simp [hSkipRax, hSkipRdx, hRefRax, hRefRdx]
 
 /-! ### 3. Non-Vacuous Concrete Witnesses (Positive & Negative) -/
 

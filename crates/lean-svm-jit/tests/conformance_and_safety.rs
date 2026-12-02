@@ -93,6 +93,7 @@ fn x64_encode_decode_roundtrip_exhaustive() {
         check(Insn::StoreMemImm32(d, 8, -1));
         check(Insn::JmpReg(d));
         check(Insn::CallReg(d));
+        check(Insn::CallMem64(d, 3368));
         for &s in &all_regs {
             check(Insn::MovRR64(d, s));
             check(Insn::MovRR32(d, s));
@@ -105,6 +106,7 @@ fn x64_encode_decode_roundtrip_exhaustive() {
             check(Insn::TestRR32(d, s));
             check(Insn::Load64(d, s, 272));
             check(Insn::Load32(d, s, -16));
+            check(Insn::Load32s(d, s, 4092));
             check(Insn::Load16z(d, s, 0));
             check(Insn::Load8z(d, s, 56));
             check(Insn::Store64(d, s, 272));
@@ -703,8 +705,8 @@ fn prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance() {
             assert_eq!(ctx_w.slow_mem_calls, 1);
         }
 
-        // OOB / straddle / underflow / wraparound: `base - 1`, `base + len - 15`, `u64::MAX - 8`
-        for bad_addr in [base - 1, base + len - 15, u64::MAX - 8] {
+        // OOB / straddle / underflow / wraparound: `base - 1`, `base + len - 15`, `u64::MAX - 8`, `u64::MAX`
+        for bad_addr in [base - 1, base + len - 15, u64::MAX - 8, u64::MAX] {
             let mut ctx_b = make_ctx(bad_addr, 0xCAFE, &mut stack, &mut ro_fixed, &mut rw_fixed, &mut rw_l1, &mut ro_l1, &mut rw_l2, &mut ro_l2);
             let (rc_b, _) = unsafe {
                 rce_ld.run_with_text_counted(&mut ctx_b, 0, &rce_ld_text, &|_| false, &|_| None, miss_reject_trampoline).unwrap()

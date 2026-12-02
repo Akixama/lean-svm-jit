@@ -898,7 +898,7 @@ impl SbpfMainnetEngine {
                             X64Insn::JmpRel32(_) | X64Insn::JmpReg(_) => {
                                 local_prof.uncond_jmp += 1;
                             }
-                            X64Insn::CallRel32(_) | X64Insn::CallReg(_) => {
+                            X64Insn::CallRel32(_) | X64Insn::CallReg(_) | X64Insn::CallMem64(_, _) => {
                                 local_prof.total_calls += 1;
                             }
                             X64Insn::Ret => {
@@ -971,7 +971,7 @@ impl SbpfMainnetEngine {
                                 X64Insn::JccRel32(_, _)
                                 | X64Insn::JmpRel32(_)
                                 | X64Insn::JmpReg(_) => local_prof.body_jcc_jmp += 1,
-                                X64Insn::CallRel32(_) | X64Insn::CallReg(_) => {
+                                X64Insn::CallRel32(_) | X64Insn::CallReg(_) | X64Insn::CallMem64(_, _) => {
                                     local_prof.body_call += 1
                                 }
                                 X64Insn::MovRR64(_, _)
@@ -984,6 +984,7 @@ impl SbpfMainnetEngine {
                                 | X64Insn::LeaRip(_, _) => local_prof.body_mov += 1,
                                 X64Insn::Load64(_, _, _)
                                 | X64Insn::Load32(_, _, _)
+                                | X64Insn::Load32s(_, _, _)
                                 | X64Insn::Load16z(_, _, _)
                                 | X64Insn::Load8z(_, _, _)
                                 | X64Insn::LoadSib64(_, _, _, _)

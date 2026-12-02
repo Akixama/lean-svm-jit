@@ -92,6 +92,7 @@ inductive ProdInsn where
   | testImm32     (a : Reg) (imm : Int32)
   | load64        (dst base : Reg) (disp : Int32)
   | load32        (dst base : Reg) (disp : Int32)
+  | load32s       (dst base : Reg) (disp : Int32)
   | load16z       (dst base : Reg) (disp : Int32)
   | load8z        (dst base : Reg) (disp : Int32)
   | store64       (base src : Reg) (disp : Int32)
@@ -129,6 +130,7 @@ inductive ProdInsn where
   | syscall
   | jmpReg        (r : Reg)
   | callReg       (r : Reg)
+  | callMem64     (base : Reg) (disp : Int32)
   | ret
   | pushReg       (r : Reg)
   | popReg        (r : Reg)
@@ -669,20 +671,31 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
         | _, _ => none
     | 0xFF =>
       let m ← getB bs (pos + 2)
-      if rxW != 0 || rxR != 0 || ((m >>> 6) &&& 3) != 3 then none
-      else
+      if rxW != 0 || rxR != 0 then none
+      else if ((m >>> 6) &&& 3) == 3 then
         let r ← decReg rxB (m &&& 7)
         match (m >>> 3) &&& 7 with
         | 2 => return (.callReg r, 3)
         | 4 => return (.jmpReg r, 3)
         | _ => none
+      else
+        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        match rf, mem with
+        | 2, .baseDisp base disp => return (.callMem64 base disp, 2 + n)
+        | _, _ => none
     | 0x63 =>
       let m ← getB bs (pos + 2)
-      if rxW != 1 || ((m >>> 6) &&& 3) != 3 then none
-      else
+      if rxW != 1 then none
+      else if ((m >>> 6) &&& 3) == 3 then
         let d ← decReg rxR ((m >>> 3) &&& 7)
         let s ← decReg rxB (m &&& 7)
         return (.movsx64_32 d s, 3)
+      else
+        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        let d ← decReg rxR rf
+        match mem with
+        | .baseDisp base disp => return (.load32s d base disp, 2 + n)
+        | _ => none
     | 0x03 | 0x2B =>
       if rxW != 1 then none
       else
@@ -830,6 +843,10 @@ def execProdInsn (st : MachineState) (ilen : UInt64) (i : ProdInsn) : ExecResult
   | .testImm32 a v      => X64.execInsn st ilen (.testImm32 a v)
   | .load64 d b disp    => X64.execInsn st ilen (.load64 d b disp)
   | .load32 d b disp    => X64.execInsn st ilen (.load32 d b disp)
+  | .load32s d b disp   =>
+    match st.mem.readN (st.regs b + sext32 disp) 4 with
+    | some v => adv (st.setReg d (sext32 (Int32.ofInt (v.toUInt32.toInt32.toInt))))
+    | none => .trap .gp
   | .load16z d b disp   => X64.execInsn st ilen (.load16z d b disp)
   | .load8z d b disp    => X64.execInsn st ilen (.load8z d b disp)
   | .store64 b s disp   => X64.execInsn st ilen (.store64 b s disp)
@@ -943,6 +960,14 @@ def execProdInsn (st : MachineState) (ilen : UInt64) (i : ProdInsn) : ExecResult
   | .syscall            => X64.execInsn st ilen .syscall
   | .jmpReg r           => X64.execInsn st ilen (.jmpReg r)
   | .callReg r          => X64.execInsn st ilen (.callReg r)
+  | .callMem64 b disp   =>
+    match st.mem.readN (st.regs b + sext32 disp) 8 with
+    | none => .trap .gp
+    | some target =>
+      let sp := st.regs .rsp - 8
+      match st.mem.writeN sp nextRip 8 with
+      | none => .trap .ss
+      | some m' => .ok { st.setReg .rsp sp with mem := m', rip := target }
   | .ret                => X64.execInsn st ilen .ret
   | .pushReg r          => X64.execInsn st ilen (.pushReg r)
   | .popReg r           => X64.execInsn st ilen (.popReg r)

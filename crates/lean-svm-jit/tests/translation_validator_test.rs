@@ -860,17 +860,17 @@ fn negative_mutation_8_tier2_rce_oob_span_and_missing_write_check() {
     let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
 
-    // 8a. Off-by-one RCE span mutation: locate `mov edx, 16` (`BA 10 00 00 00`) -> `mov edx, 15` (`BA 0F 00 00 00`)!
+    // 8a. Off-by-one RCE span mutation: locate `mov edx, 15` (`span - 1 = 15`: `BA 0F 00 00 00`) -> `mov edx, 14` (`BA 0E 00 00 00`)!
     let mut x64_span = orig_x64.clone();
     let mut patched_span = false;
     for pos in (b0_off + 10)..x64_span.len().saturating_sub(5) {
-        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &16u32.to_le_bytes() {
-            x64_span[pos + 1..pos + 5].copy_from_slice(&15u32.to_le_bytes());
+        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &15u32.to_le_bytes() {
+            x64_span[pos + 1..pos + 5].copy_from_slice(&14u32.to_le_bytes());
             patched_span = true;
             break;
         }
     }
-    assert!(patched_span, "failed to locate `mov edx, 16` RCE span immediate");
+    assert!(patched_span, "failed to locate `mov edx, 15` (span-1) RCE immediate");
     let mut_span = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_span)), 1);
     let (ok_s, _, err_s) = run_lean_validator(&mut_span);
     assert!(!ok_s && err_s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for off-by-one span, got ok={ok_s} err='{err_s}'");

@@ -641,6 +641,10 @@ impl SharedLibVm {
                 Insn::TestImm32(a, imm) => flags = Flags::logic32((regs[a as usize] as u32) & (imm as u32)),
                 Insn::Load64(d, b, disp) => regs[d as usize] = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 8, pc)?,
                 Insn::Load32(d, b, disp) => regs[d as usize] = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 4, pc)?,
+                Insn::Load32s(d, b, disp) => {
+                    let v = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 4, pc)?;
+                    regs[d as usize] = (v as u32 as i32 as i64) as u64;
+                }
                 Insn::Load16z(d, b, disp) => regs[d as usize] = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 2, pc)?,
                 Insn::Load8z(d, b, disp) => regs[d as usize] = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 1, pc)?,
                 Insn::Store64(b, s, disp) => self.write_n(regs[b as usize].wrapping_add(disp as i64 as u64), regs[s as usize], 8, pc)?,
@@ -803,6 +807,16 @@ impl SharedLibVm {
                     self.write_n(sp, next_rip, 8, pc)?;
                     regs[Reg::Rsp as usize] = sp;
                     rip = regs[r as usize];
+                }
+                Insn::CallMem64(b, disp) => {
+                    if regs[Reg::Rsp as usize] % 16 != 0 {
+                        return Err(HardwareTrap::StackFault(pc as usize));
+                    }
+                    let target = self.read_n(regs[b as usize].wrapping_add(disp as i64 as u64), 8, pc)?;
+                    let sp = regs[Reg::Rsp as usize].wrapping_sub(8);
+                    self.write_n(sp, next_rip, 8, pc)?;
+                    regs[Reg::Rsp as usize] = sp;
+                    rip = target;
                 }
                 Insn::Ret => {
                     let sp = regs[Reg::Rsp as usize];

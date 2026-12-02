@@ -350,7 +350,7 @@ private def scanByteCopyPre (insns : Array (Nat × ProdInsn × Nat)) (xtmp : X64
         else false)
       let hasLen8' := hasLen8 || (if j + 2 < qi && j + 2 < insns.size then
         match insns[j]!.2.1, insns[j + 1]!.2.1, insns[j + 2]!.2.1 with
-        | .cmpImm64 .rax 4, .jccRel32 .b _, .subImm64 .rax 1 => true
+        | .cmpImm64 .rax minN, .jccRel32 .b _, .subImm64 .rax 1 => minN.toInt ≥ 2
         | _, _, _ => false
         else false)
       let hasShl3' := hasShl3 || (if j < insns.size then
@@ -391,8 +391,9 @@ def checkByteCopyPreamble (insns : Array (Nat × ProdInsn × Nat))
       scanByteCopyPre insns xtmp 0 qi false false false false false qi
     let hasPop := scanByteCopyPost insns (qi + 4) (insns.size - (qi + 4))
     let b1Ok := hasLen1 && hasOv && hasPush && hasPop
-    let b8Ok := allowQwordElem && hasLen8 && hasShl3 && !hasLen1 && hasPush && hasPop
-    (true, b1Ok || b8Ok)
+    let b8TailOk := allowQwordElem && hasLen8 && hasShl3 && !hasLen1 && hasPush && hasPop
+    let b8DirectOk := allowQwordElem && hasShl3 && !hasLen1 && !hasPush && !hasPop
+    (true, b1Ok || b8TailOk || b8DirectOk)
 
 /-- Result of validating a hoisted memory loop region `[preheaderOff, regionEnd)`. -/
 structure HoistedLoopCheckResult where

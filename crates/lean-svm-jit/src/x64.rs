@@ -207,6 +207,7 @@ pub enum Insn {
     TestImm32(Reg, i32),
     Load64(Reg, Reg, i32),
     Load32(Reg, Reg, i32),
+    Load32s(Reg, Reg, i32),
     Load16z(Reg, Reg, i32),
     Load8z(Reg, Reg, i32),
     Store64(Reg, Reg, i32),
@@ -244,6 +245,7 @@ pub enum Insn {
     Syscall,
     JmpReg(Reg),
     CallReg(Reg),
+    CallMem64(Reg, i32),
     Ret,
     PushReg(Reg),
     PopReg(Reg),
@@ -361,6 +363,8 @@ pub const fn encoded_len(i: Insn) -> usize {
         Insn::MovImm64(..) => 10,
         Insn::Load64(_, base, _)
         | Insn::Load32(_, base, _)
+        | Insn::Load32s(_, base, _)
+        | Insn::CallMem64(base, _)
         | Insn::Store64(base, _, _)
         | Insn::Store32(base, _, _)
         | Insn::Store8(base, _, _)
@@ -526,6 +530,10 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
             out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x8B]);
             push_mem_disp32(out, d.lo3(), base, disp);
         }
+        Insn::Load32s(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x63]);
+            push_mem_disp32(out, d.lo3(), base, disp);
+        }
         Insn::Load16z(d, base, disp) => {
             out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB7]);
             push_mem_disp32(out, d.lo3(), base, disp);
@@ -678,6 +686,10 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
         Insn::Syscall => out.extend_from_slice(&[0x0F, 0x05]),
         Insn::JmpReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0xFF, modrm(3, 4, r.lo3())]),
         Insn::CallReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0xFF, modrm(3, 2, r.lo3())]),
+        Insn::CallMem64(base, disp) => {
+            out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xFF]);
+            push_mem_disp32(out, 2, base, disp);
+        }
         Insn::Ret => out.push(0xC3),
         Insn::PushReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0x50 + r.lo3()]),
         Insn::PopReg(r) => out.extend_from_slice(&[rex(0, 0, 0, r.hi1()), 0x58 + r.lo3()]),
@@ -1247,22 +1259,39 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         }
         0xFF => {
             let m = *bs.get(2)?;
-            if rx_w != 0 || rx_r != 0 || ((m >> 6) & 3) != 3 {
+            if rx_w != 0 || rx_r != 0 {
                 return None;
             }
-            let r = dec_reg(rx_b, m & 7)?;
-            match (m >> 3) & 7 {
-                2 => Some((Insn::CallReg(r), 3)),
-                4 => Some((Insn::JmpReg(r), 3)),
-                _ => None,
+            if ((m >> 6) & 3) == 3 {
+                let r = dec_reg(rx_b, m & 7)?;
+                match (m >> 3) & 7 {
+                    2 => Some((Insn::CallReg(r), 3)),
+                    4 => Some((Insn::JmpReg(r), 3)),
+                    _ => None,
+                }
+            } else {
+                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                match (rf, mem) {
+                    (2, DecMem::BaseDisp(base, disp)) => Some((Insn::CallMem64(base, disp), 2 + n)),
+                    _ => None,
+                }
             }
         }
         0x63 => {
             let m = *bs.get(2)?;
-            if rx_w != 1 || ((m >> 6) & 3) != 3 {
+            if rx_w != 1 {
                 return None;
             }
-            Some((Insn::Movsx64_32(dec_reg(rx_r, (m >> 3) & 7)?, dec_reg(rx_b, m & 7)?), 3))
+            if ((m >> 6) & 3) == 3 {
+                Some((Insn::Movsx64_32(dec_reg(rx_r, (m >> 3) & 7)?, dec_reg(rx_b, m & 7)?), 3))
+            } else {
+                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                let d = dec_reg(rx_r, rf)?;
+                match mem {
+                    DecMem::BaseDisp(base, disp) => Some((Insn::Load32s(d, base, disp), 2 + n)),
+                    _ => None,
+                }
+            }
         }
         0x03 | 0x2B => {
             if rx_w != 1 {
@@ -1855,6 +1884,10 @@ unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
             Insn::TestImm32(a, imm) => flags = Flags::logic32((regs[a as usize] as u32) & (imm as u32)),
             Insn::Load64(d, b, disp) => regs[d as usize] = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 8, pc)?,
             Insn::Load32(d, b, disp) => regs[d as usize] = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 4, pc)?,
+            Insn::Load32s(d, b, disp) => {
+                let v = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 4, pc)?;
+                regs[d as usize] = (v as u32 as i32 as i64) as u64;
+            }
             Insn::Load16z(d, b, disp) => regs[d as usize] = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 2, pc)?,
             Insn::Load8z(d, b, disp) => regs[d as usize] = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 1, pc)?,
             Insn::Store64(b, s, disp) => write_host(regs[b as usize].wrapping_add(disp as i64 as u64), regs[s as usize], 8, pc)?,
@@ -2027,6 +2060,20 @@ unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
                 }
                 if let Some(cb) = compile_cb {
                     if regs[r as usize] == cb as usize as u64 {
+                        regs[Reg::Rax as usize] = cb(regs[Reg::Rdi as usize], regs[Reg::Rsi as usize]);
+                        continue;
+                    }
+                }
+                let res = trampoline(regs[Reg::Rdi as usize]);
+                regs[Reg::Rax as usize] = res as u64;
+            }
+            Insn::CallMem64(b, disp) => {
+                if regs[Reg::Rsp as usize] % 16 != 0 {
+                    return Err(HardwareTrap::StackFault(pc));
+                }
+                let target = read_host(regs[b as usize].wrapping_add(disp as i64 as u64), 8, pc)?;
+                if let Some(cb) = compile_cb {
+                    if target == cb as usize as u64 {
                         regs[Reg::Rax as usize] = cb(regs[Reg::Rdi as usize], regs[Reg::Rsi as usize]);
                         continue;
                     }

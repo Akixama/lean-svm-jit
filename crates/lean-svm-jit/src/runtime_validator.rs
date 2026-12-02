@@ -125,6 +125,7 @@ pub fn writes_rbp(insn: Insn) -> bool {
         | Insn::Bswap64(d)
         | Insn::Load64(d, _, _)
         | Insn::Load32(d, _, _)
+        | Insn::Load32s(d, _, _)
         | Insn::Load16z(d, _, _)
         | Insn::Load8z(d, _, _)
         | Insn::LoadSib64(d, _, _, _)

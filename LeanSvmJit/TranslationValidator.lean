@@ -1702,7 +1702,7 @@ private def writesRbp : ProdInsn → Bool
   | .shlImm32 d _ | .shrImm32 d _ | .sarImm32 d _ | .shlCl32 d | .shrCl32 d | .sarCl32 d
   | .rol16Imm d _ | .rol64Imm d _ | .ror64Imm d _ | .rol32Imm d _ | .ror32Imm d _
   | .bswap32 d | .bswap64 d
-  | .load64 d _ _ | .load32 d _ _ | .load16z d _ _ | .load8z d _ _
+  | .load64 d _ _ | .load32 d _ _ | .load32s d _ _ | .load16z d _ _ | .load8z d _ _
   | .loadSib64 d _ _ _ | .loadSib32 d _ _ _ | .loadSib16z d _ _ _ | .loadSib8z d _ _ _
   | .leaRip d _ | .leaDisp64 d _ _ | .leaSib64 d _ _ _ _
   | .popReg d => d == .rbp
@@ -1906,6 +1906,7 @@ private def memAccessMeta : ProdInsn → Option (X64.Reg × Int32 × MemWidth ×
   | .load8z _ b d          => some (b, d, .b1, false)
   | .load16z _ b d         => some (b, d, .b2, false)
   | .load32 _ b d          => some (b, d, .b4, false)
+  | .load32s _ b d         => some (b, d, .b4, false)
   | .load64 _ b d          => some (b, d, .b8, false)
   | .store8 b _ d          => some (b, d, .b1, true)
   | .store16 b _ d         => some (b, d, .b2, true)
@@ -1945,7 +1946,7 @@ private def prodWrittenReg? : ProdInsn → Option X64.Reg
   | .shlImm32 d _ | .shrImm32 d _ | .sarImm32 d _ | .shlCl32 d | .shrCl32 d | .sarCl32 d
   | .rol16Imm d _ | .rol64Imm d _ | .ror64Imm d _ | .rol32Imm d _ | .ror32Imm d _
   | .bswap32 d | .bswap64 d
-  | .load64 d _ _ | .load32 d _ _ | .load16z d _ _ | .load8z d _ _
+  | .load64 d _ _ | .load32 d _ _ | .load32s d _ _ | .load16z d _ _ | .load8z d _ _
   | .loadSib64 d _ _ _ | .loadSib32 d _ _ _ | .loadSib16z d _ _ _ | .loadSib8z d _ _ _
   | .leaRip d _ | .leaDisp64 d _ _ | .leaSib64 d _ _ _ _
   | .addRegMem64 d _ _ | .addRegMemSib64 d _ _ _
@@ -2510,7 +2511,7 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
         activeRax := pushedRax
         pushedRax := none
         if bypassDepth > 0 then bypassDepth := bypassDepth - 1
-    | .callRel32 _ | .callReg _ | .jmpRel32 _ | .ret =>
+    | .callRel32 _ | .callReg _ | .callMem64 _ _ | .jmpRel32 _ | .ret =>
       activeRax := none
       if bypassDepth == 0 then activeRdx := none
     | _ =>

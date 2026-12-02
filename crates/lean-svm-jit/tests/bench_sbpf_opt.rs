@@ -7140,3 +7140,357 @@ fn adversarial_round18_r6r7r8_loop_rce_diamond_vn_exact() {
         }
     }
 }
+
+/// Round 19 adversarial regression test:
+/// - Pass 19A: Speculative preheader CU deduct + cold refund on OOC & RO stream miss + scaled `N*8` push + `preheader_zero_mask`
+/// - Pass 19B: `Rcx`-preserving `LBL_MEM_{R,W}_{1,2,4,8}` + `LBL_MEM_MISS_HELPER` TLB-miss preserving `Rcx` (`host_r10`) & `[rax-(W-1)]`
+/// - Pass 19C: Multi-step straight-line dead RCE address-ALU elision (`mov r2, r9; add r2, r1; ldxb r1, [r2+0]; ...; mov r2, 8`)
+/// - Pass 19D: Superblock `mov64 rK, imm32; [mov64 rZ, immZ;] jcc64 rK, rY` constant-LHS sinking (positive & negative `imm32`, taken & fallthrough!)
+/// All verified bit-exact across Eager AND `LazyArena`!
+#[test]
+fn adversarial_round19_loop_cu_rcx_mem_rce_jcc_sink_exact() {
+    use lean_svm_jit::sbpf::Version;
+    use lean_svm_jit::sbpf_jit::{
+        tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode, SbpfJitContext, TlbEntry,
+        CB_KIND_RESOLVE_ADDR,
+    };
+
+    fn insn(opc: u8, dst: u8, src: u8, off: i16, imm: i32) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = opc;
+        b[1] = (dst & 0x0F) | ((src & 0x0F) << 4);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    }
+    fn pack(v: &[[u8; 8]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 8);
+        for x in v {
+            out.extend_from_slice(x);
+        }
+        out
+    }
+
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        validate_on_compile: false,
+    };
+
+    // --- 1. Pass 19A + 19D: Direct QWORD copy loop with `mov r5, 8; jgt r5, r3, +11` + `mov r1, 0; mov r5, 0` ---
+    // Tests: fast hit, Pass 19D taken branch (verifies `r5 == 8` materialized!), Pass 19D negative imm32,
+    //        speculative CU cold refund on tight OOC budget, and cold refund on RO destination (`sp2`)!
+    {
+        let text = pack(&[
+            insn(0xbf, 6, 1, 0, 0),    //  0: r6 = dst
+            insn(0xbf, 4, 3, 0, 0),    //  1: r4 = n_bytes
+            insn(0x77, 4, 0, 0, 3),    //  2: r4 = n_qwords = n_bytes >> 3
+            insn(0xb7, 1, 0, 0, 0),    //  3: r1 = 0
+            insn(0xb7, 5, 0, 0, 8),    //  4: r5 = 8  (Pass 19D sunk into taken stub!)
+            insn(0x2d, 5, 3, 11, 0),   //  5: jgt r5, r3, +11 (-> pc 17: taken checks r5 == 8!)
+            insn(0xb7, 1, 0, 0, 0),    //  6: r1 = 0 (elided!)
+            insn(0xb7, 5, 0, 0, 0),    //  7: r5 = 0 (overwrites r5!)
+            // pc 8..16: 9-insn direct QWORD copy loop (`r5 = 0..r4`, `r1 = 0, 8, ...`):
+            insn(0xbf, 7, 2, 0, 0),    //  8: r7 = src
+            insn(0x0f, 7, 1, 0, 0),    //  9: r7 += r1
+            insn(0x79, 7, 7, 0, 0),    // 10: r7 = [r7+0]
+            insn(0xbf, 8, 6, 0, 0),    // 11: r8 = dst
+            insn(0x0f, 8, 1, 0, 0),    // 12: r8 += r1
+            insn(0x7b, 8, 7, 0, 0),    // 13: [r8+0] = r7
+            insn(0x07, 1, 0, 0, 8),    // 14: r1 += 8
+            insn(0x07, 5, 0, 0, 1),    // 15: r5 += 1
+            insn(0xad, 5, 4, -9, 0),   // 16: jlt r5, r4, -9 (-> pc 8)
+            // pc 17: exit returning `r0 = r5` (equals `r4` on normal copy, or `8` on taken Pass 19D!)
+            insn(0xbf, 0, 5, 0, 0),    // 17: r0 = r5
+            insn(0x95, 0, 0, 0, 0),    // 18: exit
+        ]);
+        let is_sys = |_: u32| false;
+        let lookup = |_: u32| None;
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l =
+            SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round19_19a_19d", prog_e.machine_code_bytes());
+
+        unsafe extern "C" fn ro_miss_tramp(ctx_ptr: u64) -> u32 {
+            let c = &mut *(ctx_ptr as *mut SbpfJitContext);
+            if c.cb_kind == CB_KIND_RESOLVE_ADDR as u32 {
+                c.exit_code = SbpfExitCode::ResolveMemFault as u32;
+            } else {
+                c.exit_code = SbpfExitCode::AccessViolation as u32;
+            }
+            1
+        }
+
+        const SRC_VA: u64 = 0x4_0010_0000;
+        const DST_VA: u64 = 0x4_0020_0000;
+        let mut src_buf = vec![0u8; 64];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(13);
+        }
+        let mut stack = vec![0u8; 4096];
+
+        // 1a. Fast QWORD copy (`n_bytes = 32`, `4` qwords): 8 setup + 4*9 loop + 2 exit = 46 CU
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut dst_buf = vec![0u8; 64];
+            let mut regs = [0u64; 11];
+            regs[1] = DST_VA;
+            regs[2] = SRC_VA;
+            regs[3] = 32;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            ctx.tlb[tlb_bucket(SRC_VA)] = TlbEntry {
+                vaddr: SRC_VA,
+                read_len: 64,
+                write_len: 0,
+                host_ptr: src_buf.as_mut_ptr() as u64,
+            };
+            ctx.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                vaddr: DST_VA,
+                read_len: 64,
+                write_len: 64,
+                host_ptr: dst_buf.as_mut_ptr() as u64,
+            };
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, ro_miss_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "1a {tag}");
+            assert_eq!(ctx.regs[0], 4, "1a {tag} r0 == r5 == 4");
+            assert_eq!(ctx.regs[1], 32, "1a {tag} r1 == 32");
+            assert_eq!(&dst_buf[..32], &src_buf[..32], "1a {tag} exact copy");
+            assert_eq!(500 - ctx.cu_remaining, 46, "1a {tag} exact CU");
+        }
+
+        // 1b. Pass 19D TAKEN branch (`n_bytes = 4 < 8`): taken stub MUST materialize `r5 = 8` and refund 2 CU!
+        //     6 insns (pc 0..=5) + 2 exit (pc 17..=18) = 8 CU!
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut regs = [0u64; 11];
+            regs[1] = DST_VA;
+            regs[2] = SRC_VA;
+            regs[3] = 4;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, ro_miss_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "1b {tag}");
+            assert_eq!(ctx.regs[0], 8, "1b {tag} Pass 19D stub MUST materialize r5 = 8!");
+            assert_eq!(500 - ctx.cu_remaining, 8, "1b {tag} exact taken CU");
+        }
+
+        // 1c. Speculative CU OOC cold refund (`cu = 20`: 8 setup + 9 iter 0 + 3 insns of iter 1 -> OOC BEFORE pc 13 store!):
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut dst_buf = vec![0u8; 64];
+            let mut regs = [0u64; 11];
+            regs[1] = DST_VA;
+            regs[2] = SRC_VA;
+            regs[3] = 32;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(20, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            ctx.tlb[tlb_bucket(SRC_VA)] = TlbEntry {
+                vaddr: SRC_VA,
+                read_len: 64,
+                write_len: 0,
+                host_ptr: src_buf.as_mut_ptr() as u64,
+            };
+            ctx.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                vaddr: DST_VA,
+                read_len: 64,
+                write_len: 64,
+                host_ptr: dst_buf.as_mut_ptr() as u64,
+            };
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, ro_miss_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::OutOfCompute, "1c {tag} exact OOC");
+            // Iter 0 (8 bytes) MUST have executed in slow_loop after exact CU refund!
+            assert_eq!(&dst_buf[..8], &src_buf[..8], "1c {tag} iter 0 copied before OOC");
+            assert_eq!(&dst_buf[8..16], &[0u8; 8], "1c {tag} iter 1 did not complete");
+        }
+
+        // 1d. Speculative CU RO-destination cold refund (`sp2` bailout -> pops & refunds CU -> faults at pc 13!):
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut dst_buf = vec![0u8; 64];
+            let mut regs = [0u64; 11];
+            regs[1] = DST_VA;
+            regs[2] = SRC_VA;
+            regs[3] = 32;
+            regs[10] = 0x2_0000_1000;
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            ctx.tlb[tlb_bucket(SRC_VA)] = TlbEntry {
+                vaddr: SRC_VA,
+                read_len: 64,
+                write_len: 0,
+                host_ptr: src_buf.as_mut_ptr() as u64,
+            };
+            ctx.tlb[tlb_bucket(DST_VA)] = TlbEntry {
+                vaddr: DST_VA,
+                read_len: 64,
+                write_len: 0, // RO destination triggers `sp2` cold unwind + CU refund!
+                host_ptr: dst_buf.as_mut_ptr() as u64,
+            };
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, ro_miss_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::AccessViolation, "1d {tag} RO fault");
+            assert_eq!(ctx.next_pc, 13, "1d {tag} exact fault PC 13");
+            // 8 setup + 6 insns (pc 8..=13) = 14 CU! (If speculative CU refund was wrong, CU would be off!)
+            assert_eq!(500 - ctx.cu_remaining, 14, "1d {tag} exact CU after sp2 refund!");
+        }
+    }
+
+    // --- 2. Pass 19B (`Rcx`-preserving `LBL_MEM_*` + `LBL_MEM_MISS_HELPER` TLB miss) + Pass 19C (multi-step dead RCE) ---
+    {
+        const MEM_VA: u64 = 0x4_0050_0000;
+        let text = pack(&[
+            // Stack store (sets `rcx = host_r10`), then `LBL_MEM_R_8` (TLB miss on 1st call!),
+            // then `LBL_MEM_W_4` (TLB hit), then stack load (REUSES preserved `rcx` WITHOUT reload!)
+            insn(0x7b, 10, 3, -16, 0), // 0: [r10-16] = r3 (loads rcx = host_r10!)
+            insn(0x79, 4, 1, 0, 0),    // 1: r4 = [r1+0] (8B via LBL_MEM_R_8 -> TLB MISS!)
+            insn(0x63, 2, 4, 0, 0),    // 2: [r2+0] = r4 as u32 (4B via LBL_MEM_W_4 -> TLB MISS!)
+            insn(0x79, 5, 10, -16, 0), // 3: r5 = [r10-16] (MUST observe exact preserved rcx = host_r10!)
+            // Pass 19C multi-step dead RCE address ALU:
+            //   r9 = MEM_VA, r6 = 1, r7 = 2, r8 = 3
+            insn(0xbf, 1, 9, 0, 0),    // 4: r1 = r9
+            insn(0x0f, 1, 6, 0, 0),    // 5: r1 += r6 (MEM_VA + 1)
+            insn(0x71, 6, 1, 0, 0),    // 6: r6 = [r1+0] (RCE starts on r1!)
+            insn(0xbf, 2, 9, 0, 0),    // 7: r2 = r9  \  dead multi-step RCE addr ALU!
+            insn(0x0f, 2, 7, 0, 0),    // 8: r2 += r7 /  elided by Pass 19C!
+            insn(0x71, 7, 2, 0, 0),    // 9: r7 = [r2+0] (RCE-served from [rax+1]!)
+            insn(0x7b, 10, 7, -24, 0), // 10: [r10-24] = r7 (safe static stack!)
+            insn(0xbf, 1, 9, 0, 0),    // 11: r1 = r9 \  dead self-load RCE addr ALU!
+            insn(0x0f, 1, 8, 0, 0),    // 12: r1 += r8 /
+            insn(0x71, 1, 1, 0, 0),    // 13: r1 = [r1+0] (RCE-served from [rax+2]!)
+            insn(0x7b, 10, 1, -32, 0), // 14: [r10-32] = r1
+            insn(0xb7, 2, 0, 0, 42),   // 15: r2 = 42 (unconditionally kills r2!)
+            insn(0xbf, 0, 4, 0, 0),    // 16: r0 = r4
+            insn(0x0f, 0, 5, 0, 0),    // 17: r0 += r5
+            insn(0x0f, 0, 6, 0, 0),    // 18: r0 += r6
+            insn(0x0f, 0, 7, 0, 0),    // 19: r0 += r7
+            insn(0x0f, 0, 1, 0, 0),    // 20: r0 += r1
+            insn(0x0f, 0, 2, 0, 0),    // 21: r0 += r2
+            insn(0x95, 0, 0, 0, 0),    // 22: exit
+        ]);
+        let is_sys = |_: u32| false;
+        let lookup = |_: u32| None;
+        let prog_e = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        let prog_l =
+            SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, true, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round19_19b_19c", prog_e.machine_code_bytes());
+
+        unsafe extern "C" fn tlb_fill_tramp(ctx_ptr: u64) -> u32 {
+            let c = &mut *(ctx_ptr as *mut SbpfJitContext);
+            if c.cb_kind == CB_KIND_RESOLVE_ADDR as u32 {
+                let va = c.slow_mem_addr;
+                let is_st = ((c.syscall_or_op >> 8) & 1) != 0;
+                let w = (c.syscall_or_op & 0xFF) as u64;
+                for r in &c.regions {
+                    if r.len > 0 && va >= r.vaddr && va - r.vaddr + w <= r.len {
+                        if is_st && r.writable == 0 {
+                            c.exit_code = SbpfExitCode::ResolveMemFault as u32;
+                            return 1;
+                        }
+                        c.tlb[tlb_bucket(va)] = TlbEntry {
+                            vaddr: r.vaddr,
+                            read_len: r.len,
+                            write_len: if r.writable != 0 { r.len } else { 0 },
+                            host_ptr: r.host_ptr,
+                        };
+                        c.slow_mem_val = r.host_ptr.wrapping_add(va - r.vaddr);
+                        return 0;
+                    }
+                }
+                c.exit_code = SbpfExitCode::ResolveMemFault as u32;
+                return 1;
+            }
+            c.exit_code = SbpfExitCode::AccessViolation as u32;
+            1
+        }
+
+        let mut stack = vec![0u8; 4096];
+        let mut buf1 = vec![0u8; 32];
+        buf1[0..8].copy_from_slice(&0x0000_0000_0000_1000u64.to_le_bytes());
+        let mut rce_buf = vec![5u8, 10, 20, 30, 40, 50, 60, 70];
+        const B1_VA: u64 = 0x4_0030_0000;
+        const B2_VA: u64 = 0x4_0040_0000;
+
+        for (tag, prog) in [("eager", &prog_e), ("lazy", &prog_l)] {
+            let mut buf2 = vec![0u8; 32];
+            let mut regs = [0u64; 11];
+            regs[1] = B1_VA;
+            regs[2] = B2_VA;
+            regs[3] = 777;
+            regs[6] = 1;
+            regs[7] = 2;
+            regs[8] = 3;
+            regs[9] = MEM_VA;
+            regs[10] = 0x2_0000_1000;
+            // Deliberately leave TLB EMPTY for B1_VA & B2_VA to force `LBL_MEM_MISS_HELPER`!
+            let mut ctx = SbpfJitContext::new_for_invoke(500, 0, &regs);
+            ctx.fixed_regions[2] = TlbEntry {
+                vaddr: 0x2_0000_0000,
+                read_len: stack.len() as u64,
+                write_len: stack.len() as u64,
+                host_ptr: stack.as_mut_ptr() as u64,
+            };
+            ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+            ctx.regions[0] = lean_svm_jit::jit::JitRegion {
+                vaddr: B1_VA,
+                len: 32,
+                host_ptr: buf1.as_mut_ptr() as u64,
+                writable: 0,
+            };
+            ctx.regions[1] = lean_svm_jit::jit::JitRegion {
+                vaddr: B2_VA,
+                len: 32,
+                host_ptr: buf2.as_mut_ptr() as u64,
+                writable: 1,
+            };
+            ctx.tlb[tlb_bucket(MEM_VA)] = TlbEntry {
+                vaddr: MEM_VA,
+                read_len: rce_buf.len() as u64,
+                write_len: 0,
+                host_ptr: rce_buf.as_mut_ptr() as u64,
+            };
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, tlb_fill_tramp).unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "2 {tag}");
+            assert_eq!(ctx.regs[4], 0x1000, "2 {tag} 8B miss load");
+            assert_eq!(u32::from_le_bytes(buf2[0..4].try_into().unwrap()), 0x1000, "2 {tag} 4B miss store");
+            assert_eq!(ctx.regs[5], 777, "2 {tag} preserved rcx across LBL_MEM_MISS_HELPER!");
+            assert_eq!(ctx.regs[2], 42, "2 {tag} Pass 19C r2 overwritten");
+            assert_eq!(ctx.regs[0], 0x1000 + 777 + 10 + 20 + 30 + 42, "2 {tag} exact sum");
+            assert_eq!(500 - ctx.cu_remaining, 23, "2 {tag} exact CU");
+        }
+    }
+}

@@ -739,4 +739,56 @@ theorem r18_dead_rce_addr_alu_elision_exact {α : Type} [DecidableEq α]
   · subst hk; simp
   · simp [hk]
 
+/-- **Round 19 Theorem 3 (`r19_mem_fast_shifted_host_ptr_exact`):**
+    Soundness of Pass 19B (`Rcx`-preserving `emit_mem_resolve_fast_hot`):
+    Using ONLY `Rax` & `Rdx` (never clobbering `Rcx = host_r10`!), adding `w - 1` in-place to
+    `offset = va - vaddr`, comparing `len > offset + (w - 1)`, adding `host_ptr` to return
+    `rax = host_ptr + offset + (w - 1)`, and accessing `[rax - (w - 1)]` at the call site:
+    1. Recovers the EXACT 64-bit host pointer `host_ptr + (va - vaddr)` for ALL widths `w ∈ {1,2,4,8}`.
+    2. Whenever `va ≥ vaddr` and `offset + (w - 1) < 2^64` (wrap-free for Fixed/L1/L2),
+       `len > offset + (w - 1)` holds IFF `offset + w ≤ len`! -/
+theorem r19_mem_fast_shifted_host_ptr_exact (host va vaddr len : UInt64) (w : Nat)
+    (hw : w = 1 ∨ w = 2 ∨ w = 4 ∨ w = 8) :
+    let off := va - vaddr
+    let wm1 : UInt64 := UInt64.ofNat (w - 1)
+    let retPtr := (off + wm1) + host
+    (retPtr - wm1 = off + host) ∧
+    (off.toNat + (w - 1) < 2 ^ 64 →
+      ((off + wm1).toNat < len.toNat ↔ off.toNat + w ≤ len.toNat)) := by
+  have hwPos : 1 ≤ w ∧ w ≤ 8 := by rcases hw with rfl | rfl | rfl | rfl <;> omega
+  constructor
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have h1 : (va - vaddr).toBitVec.toNat < 2 ^ 64 := (va - vaddr).toBitVec.isLt
+    have h2 : (UInt64.ofNat (w - 1)).toBitVec.toNat < 2 ^ 64 := (UInt64.ofNat (w - 1)).toBitVec.isLt
+    have h3 : host.toBitVec.toNat < 2 ^ 64 := host.toBitVec.isLt
+    omega
+  · intro hNoWrap
+    have hWm1 : (UInt64.ofNat (w - 1)).toNat = w - 1 := by
+      change (w - 1) % 2 ^ 64 = w - 1; omega
+    have hAdd : ((va - vaddr) + UInt64.ofNat (w - 1)).toNat = (va - vaddr).toNat + (w - 1) := by
+      change ((va - vaddr).toNat + (UInt64.ofNat (w - 1)).toNat) % 2 ^ 64 = _
+      rw [hWm1]; omega
+    rw [hAdd]; omega
+
+/-- **Round 19 Theorem 4 (`r19_dead_rce_addr_multi_step_elision_exact`):**
+    Generalized Pass 19C multi-step dead RCE address-ALU elision:
+    If an RCE-tracked address register `d` is written with `deadAddr`, followed by any straight-line
+    non-faulting sequence `step` that never reads `regs d` (because all `[d + mo]` memory ops inside
+    the verified RCE window read `[Rax/Rdx + disp]` instead of `map_reg(d)`) and preserves `d` until
+    an unconditional overwrite `d ← killVal`, then eliding the write `d ← deadAddr` produces the
+    bit-exact same final register file! -/
+theorem r19_dead_rce_addr_multi_step_elision_exact {α : Type} [DecidableEq α]
+    (regs : α → UInt64) (d : α) (deadAddr killVal : UInt64)
+    (step : (α → UInt64) → (α → UInt64))
+    (hIndep : ∀ r₁ r₂, (∀ k, k ≠ d → r₁ k = r₂ k) → ∀ k, k ≠ d → step r₁ k = step r₂ k) :
+    let regsWith := fun k => if k = d then killVal else step (fun j => if j = d then deadAddr else regs j) k
+    let regsElid := fun k => if k = d then killVal else step regs k
+    regsWith = regsElid := by
+  funext k
+  by_cases hk : k = d
+  · subst hk; simp
+  · simp only [hk, ↓reduceIte]
+    exact hIndep _ _ (fun j hj => by simp [hj]) k hk
+
 end LeanSvmJit.Tier2RceLeafProofs

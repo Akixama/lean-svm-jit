@@ -355,7 +355,7 @@ private def scanByteCopyPre (insns : Array (Nat × ProdInsn × Nat)) (xtmp : X64
         else false)
       let hasShl3' := hasShl3 || (if j < insns.size then
         match insns[j]!.2.1 with
-        | .shlImm64 .rax 3 => true
+        | .shlImm64 .rax 3 | .shlImm64 .rdx 3 => true
         | _ => false
         else false)
       let hasPush' := hasPush || (if j + 1 < qi && j + 1 < insns.size then
@@ -726,5 +726,87 @@ theorem r18_signed_step1_sub_jle_exact (iv bound : UInt64)
   have hSub : (bound - iv).toNat = bound.toNat - iv.toNat := by
     rw [UInt64.toNat_sub_of_le bound iv (UInt64.le_iff_toNat_le.mpr (Nat.le_of_lt hLt))]
   refine ⟨by omega, hLt, hBdNatLt, hSub, by omega, by omega⟩
+
+/-- **Round 19 Theorem 1 (`r19_speculative_cu_deduct_refund_exact`):**
+    In `emit_loop_preheader` (Pass 19A-ii), for any non-negative remaining CU budget
+    `0 ≤ cu < 2^63` and bounded loop total cost `0 ≤ cost ≤ 2^31` (since `N ≤ 0x01FF_FFFF`
+    and `insn_count ≤ 64`):
+    1. `sub [r15], cost; js cu_refund` sets the sign bit `SF = 1` IFF `cu < cost` (zero signed
+       overflow!).
+    2. On `SF = 1` OR any subsequent stream-resolve failure, the cold refund `cu' + cost` restores
+       the EXACT original `cu` before entering the slow loop!
+    3. On success (`SF = 0` and all streams resolved), `[r15]` already holds exact `cu - cost`,
+       eliminating the duplicate post-resolve `imul` + `sub`! -/
+theorem r19_speculative_cu_deduct_refund_exact (cu cost : UInt64)
+    (hCuNonNeg : cu.toNat < 2 ^ 63)
+    (hCostBound : cost.toNat ≤ 2 ^ 31) :
+    let diff := cu - cost
+    let sf := diff.toBitVec.msb
+    (sf = true ↔ cu.toNat < cost.toNat) ∧
+    (diff + cost = cu) ∧
+    (sf = false → diff.toNat = cu.toNat - cost.toNat) := by
+  have hDiffAdd : (cu - cost) + cost = cu := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hc1 : cu.toBitVec.toNat < 2 ^ 64 := cu.toBitVec.isLt
+    have hc2 : cost.toBitVec.toNat < 2 ^ 64 := cost.toBitVec.isLt
+    omega
+  have hMsb : ∀ (x : UInt64), x.toBitVec.msb = decide (2 ^ 63 ≤ x.toNat) := by
+    intro x
+    rw [BitVec.msb_eq_decide]
+    have hx : x.toBitVec.toInt =
+        if 2 * x.toNat < 2 ^ 64 then (x.toNat : Int) else (x.toNat : Int) - (2 ^ 64 : Nat) :=
+      BitVec.toInt_eq_toNat_cond x.toBitVec
+    have hlt : x.toNat < 2 ^ 64 := x.toBitVec.isLt
+    by_cases h : 2 * x.toNat < 2 ^ 64
+    · simp only [h, ↓reduceIte] at hx
+      have h1 : ¬ (x.toBitVec.toInt < 0) := by omega
+      have h2 : ¬ (2 ^ 63 ≤ x.toNat) := by omega
+      simp [h1, h2]
+    · simp only [h, ↓reduceIte] at hx
+      have h1 : x.toBitVec.toInt < 0 := by omega
+      have h2 : 2 ^ 63 ≤ x.toNat := by omega
+      simp [h1, h2]
+  have hSubNat : (cu - cost).toNat =
+      if cost.toNat ≤ cu.toNat then cu.toNat - cost.toNat
+      else 2 ^ 64 + cu.toNat - cost.toNat := by
+    change (cu.toBitVec - cost.toBitVec).toNat = _
+    rw [BitVec.toNat_sub]
+    have h1 : cu.toBitVec.toNat = cu.toNat := rfl
+    have h2 : cost.toBitVec.toNat = cost.toNat := rfl
+    rw [h1, h2]
+    by_cases h : cost.toNat ≤ cu.toNat
+    · simp only [h, ↓reduceIte]; omega
+    · simp only [h, ↓reduceIte]; omega
+  refine ⟨?_, hDiffAdd, ?_⟩
+  · rw [hMsb, hSubNat]
+    by_cases h : cost.toNat ≤ cu.toNat
+    · simp only [h, ↓reduceIte, decide_eq_true_eq]; omega
+    · simp only [h, ↓reduceIte, decide_eq_true_eq]; omega
+  · intro hsf
+    rw [hMsb, hSubNat] at hsf
+    by_cases h : cost.toNat ≤ cu.toNat
+    · rw [hSubNat]; simp [h]
+    · simp only [h, ↓reduceIte, decide_eq_false_iff_not] at hsf
+      omega
+
+/-- **Round 19 Theorem 2 (`r19_zero_iv_base_no_carry`):**
+    1. When an indexed stream's induction variable is statically known `0` (`preheader_zero_mask`),
+       `0 + base = base` with zero unsigned carry (Pass 19A-i).
+    2. For `step == 1` bounded direct QWORD copy loops with `N = bound - iv`, the final induction
+       variable value `iv + (bound - iv) = bound`, eliminating `add iv, N` when `N * 8` is pushed
+       directly (Pass 19A-iii)! -/
+theorem r19_zero_iv_base_no_carry (base iv bound : UInt64) :
+    (0 : UInt64) + base = base ∧
+    (0 : Nat) + base.toNat < 2 ^ 64 ∧
+    iv + (bound - iv) = bound := by
+  refine ⟨?_, ?_, ?_⟩
+  · apply UInt64.eq_of_toBitVec_eq; simp
+  · have hb : base.toNat < 2 ^ 64 := base.toBitVec.isLt; omega
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hi : iv.toBitVec.toNat < 2 ^ 64 := iv.toBitVec.isLt
+    have hb : bound.toBitVec.toNat < 2 ^ 64 := bound.toBitVec.isLt
+    omega
 
 end LeanSvmJit.Tier3LoopByteCopyProofs

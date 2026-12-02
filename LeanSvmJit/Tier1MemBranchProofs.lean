@@ -1169,4 +1169,46 @@ theorem r18_redundant_mov_vn_elision_exact {α : Type} [DecidableEq α]
     (fun k => if k = dst then regs src else regs k) = regs :=
   r17_redundant_const_elision_exact regs dst (regs src) hEq
 
+/-- Commuted `JmpCond` for swapping operands `cmp a, b` ↔ `cmp b, a` (Pass 19D). -/
+def swapJmpCond : JmpCond → JmpCond
+  | .eq  => .eq
+  | .ne  => .ne
+  | .gt  => .lt
+  | .ge  => .le
+  | .lt  => .gt
+  | .le  => .ge
+  | .sgt => .slt
+  | .sge => .sle
+  | .slt => .sgt
+  | .sle => .sge
+  | .set => .set
+
+/-- **Round 19 Theorem 5 (`r19_jcc_const_lhs_sink_exact`):**
+    Soundness of Pass 19D (Superblock `mov64 rK, imm32; jcc64 rK, rY, target` constant-LHS sinking):
+    1. For every non-`set` 64-bit branch condition `c`, comparing `rY` against `sext32To64 imm`
+       with `swapJmpCond c` produces the EXACT same boolean branch decision as `evalJcc64 c (sext32To64 imm) rY`.
+    2. When `rK` is unconditionally overwritten with `ftKillVal` on the fallthrough path and
+       materialized as `sext32To64 imm` in the taken side-exit stub, BOTH taken and fallthrough
+       paths produce bit-exact `(taken, final_rK)`! -/
+theorem r19_jcc_const_lhs_sink_exact (c : JmpCond) (hc : c ≠ .set)
+    (imm : Int32) (ry ftKillVal : UInt64) :
+    let lhs := sext32To64 imm
+    let refTaken := evalJcc64 c lhs ry
+    let jitTaken := evalJcc64 (swapJmpCond c) ry lhs
+    let refRk := if refTaken then lhs else ftKillVal
+    let jitRk := if jitTaken then lhs else ftKillVal
+    jitTaken = refTaken ∧ jitRk = refRk := by
+  have hCond : evalJcc64 (swapJmpCond c) ry (sext32To64 imm) = evalJcc64 c (sext32To64 imm) ry := by
+    cases c with
+    | set => exact absurd rfl hc
+    | eq =>
+      simp only [swapJmpCond, evalJcc64]
+      exact Bool.eq_iff_iff.mpr (by simp only [beq_iff_eq]; exact eq_comm)
+    | ne =>
+      simp only [swapJmpCond, evalJcc64, bne]
+      exact Bool.eq_iff_iff.mpr (by simp only [Bool.not_eq_true', beq_eq_false_iff_ne]; exact ne_comm)
+    | gt | ge | lt | le | sgt | sge | slt | sle =>
+      rfl
+  refine ⟨hCond, by rw [hCond]⟩
+
 end LeanSvmJit.Tier1MemBranchProofs

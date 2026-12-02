@@ -751,12 +751,15 @@ fn negative_mutation_6_tier1_memory_wrong_width_offset_and_clobber() {
     assert!(!ok_a && err_a.contains("ERR_TIER1_MEM"), "expected ERR_TIER1_MEM for wrong stack offset, got ok={ok_a} err='{err_a}'");
     println!("[Mutation 6a / Tier 1 Wrong Stack Offset CAUGHT] {err_a}");
 
-    // 6b. Mutate direct-mapped 4B load after `call LBL_MEM_R4` (`r3` = `r9`: `44 8B 08` = `load32 r9, [rax]`)
-    //     into 8B load (`4C 8B 08` = `load64 r9, [rax]`) — wrong width!
+    // 6b. Mutate direct-mapped 4B load after `call LBL_MEM_R4` (`r3` = `r9`: `44 8B 48 FD` = `load32 r9, [rax-3]`
+    //     or `44 8B 08` = `load32 r9, [rax]`) into 8B load (`REX.W=1`) — wrong width!
     let mut x64_w = orig_x64.clone();
     let mut patched_w = false;
-    for pos in (b0_off + 10)..x64_w.len().saturating_sub(3) {
-        if x64_w[pos] == 0x44 && x64_w[pos + 1] == 0x8B && x64_w[pos + 2] == 0x08 {
+    for pos in (b0_off + 10)..x64_w.len().saturating_sub(4) {
+        if x64_w[pos] == 0x44
+            && x64_w[pos + 1] == 0x8B
+            && (x64_w[pos + 2] == 0x08 || (x64_w[pos + 2] == 0x48 && x64_w[pos + 3] == 0xFD))
+        {
             x64_w[pos] = 0x4C; // REX.W=1 -> 8B load instead of 4B load after LBL_MEM_R4!
             patched_w = true;
             break;

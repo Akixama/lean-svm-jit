@@ -2154,8 +2154,14 @@ private def prodWrittenReg? : ProdInsn → Option X64.Reg
   | .popReg d => some d
   | _ => none
 
+/-- Exact call-site displacement on `[rax + disp]` after `call LBL_MEM_{R,W}{w}` (Pass 19B):
+    `emit_mem_resolve_fast_hot` preserves `rcx` and returns `host_ptr + (w - 1)` in `rax`,
+    so the call site accesses `[rax - (w - 1)]` (`0` for `b1`, `-1` for `b2`, `-3` for `b4`, `-7` for `b8`). -/
+private def memHelperDisp (w : MemWidth) : Int32 :=
+  Int32.ofInt (1 - (w.bytes.toNat : Int))
+
 /-- **Tier 1 Check:** After EVERY `call LBL_MEM_{R,W}{w}` in a block, verify that the immediately
-    following access on `[rax]` matches the EXACT direction (`isStore`), width (`w`), and offset (`0`)!
+    following access on `[rax]` matches the EXACT direction (`isStore`), width (`w`), and offset (`1 - w`)!
     Catches wrong width (`load16z` after `LBL_MEM_R4`), wrong offset (`[rax + 4]`), or read/write mismatch. -/
 private def checkMemHelperCallSites (blkIdx bo sp : Nat) (h : HelperOffsets)
     (decArr : Array DecItem) : Except String Nat := do
@@ -2179,13 +2185,14 @@ private def checkMemHelperCallSites (blkIdx bo sp : Nat) (h : HelperOffsets)
         if nextIdx ≥ decArr.size then
           throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} call LBL_MEM at off={ioff} missing following [rax] access"
         let (aOff, aInsn, _) := decArr[nextIdx]!
+        let expDisp := memHelperDisp w
         match memAccessMeta aInsn with
         | some (.rax, disp, aw, aIsStore) =>
-          if aIsStore != isStore || aw != w || disp != 0 then
+          if aIsStore != isStore || aw != w || disp != expDisp then
             throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={aOff} after LBL_MEM({isStore},{repr w}) got ({aIsStore},{repr aw},disp={disp.toInt}) ({repr aInsn})"
           memCallsVerified := memCallsVerified + 1
         | _ =>
-          throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={aOff} after LBL_MEM expected [rax+0] access, got {repr aInsn}"
+          throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={aOff} after LBL_MEM expected [rax+{expDisp.toInt}] access, got {repr aInsn}"
     | _ => pure ()
   return memCallsVerified
 
@@ -2411,7 +2418,8 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
       else if match lastMem with
               | some (cb, co, cw, _) => cb == src.toNat && co == off && w.bytes ≤ cw.bytes
               | none => false then
-        if xi < endIdx && isExactLoad w xd .rax 0 decArr[xi]!.2.1 then
+        let cwDisp := match lastMem with | some (_, _, cw, _) => memHelperDisp cw | none => 0
+        if xi < endIdx && (isExactLoad w xd .rax cwDisp decArr[xi]!.2.1 || isExactLoad w xd .rax 0 decArr[xi]!.2.1) then
           xi := xi + 1
         else
           ok := false
@@ -2420,13 +2428,14 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
       else
         let mut foundCall := false
         let scanLim := min endIdx (xi + 6)
+        let expDisp := memHelperDisp w
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
           | .callRel32 rel =>
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
             if h.memHelper false w == 0 || tgt == (h.memHelper false w : Int) then
-              if k + 1 < endIdx && isExactLoad w xd .rax 0 decArr[k + 1]!.2.1 then
+              if k + 1 < endIdx && isExactLoad w xd .rax expDisp decArr[k + 1]!.2.1 then
                 xi := k + 2
                 foundCall := true
                 break
@@ -2470,14 +2479,16 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
             | .subRegMem64 .rcx .r15 _ | .addRegMem64 .rcx .r15 _ => xi := xi + 1
             | _ => pure ()
         let xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
+        let cwDisp := match lastMem with | some (_, _, cw, _) => memHelperDisp cw | none => 0
         match xs? with
         | some xs =>
-          if xi < endIdx && isExactStoreReg w .rax xs 0 decArr[xi]!.2.1 then xi := xi + 1
+          if xi < endIdx && (isExactStoreReg w .rax xs cwDisp decArr[xi]!.2.1 || isExactStoreReg w .rax xs 0 decArr[xi]!.2.1) then xi := xi + 1
           else ok := false
         | none => ok := false
       else
         let mut foundCall := false
         let scanLim := min endIdx (xi + 6)
+        let expDisp := memHelperDisp w
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
@@ -2494,7 +2505,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
               let xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
               match xs? with
               | some xs =>
-                if sk < endIdx && isExactStoreReg w .rax xs 0 decArr[sk]!.2.1 then
+                if sk < endIdx && isExactStoreReg w .rax xs expDisp decArr[sk]!.2.1 then
                   xi := sk + 1
                   foundCall := true
                   break
@@ -2520,18 +2531,20 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
       else if match lastMem with
               | some (cb, co, cw, cwr) => cb == dst.toNat && co == off && w.bytes ≤ cw.bytes && cwr
               | none => false then
-        if xi < endIdx && isExactStoreImm w .rax 0 imm decArr[xi]!.2.1 then xi := xi + 1
+        let cwDisp := match lastMem with | some (_, _, cw, _) => memHelperDisp cw | none => 0
+        if xi < endIdx && (isExactStoreImm w .rax cwDisp imm decArr[xi]!.2.1 || isExactStoreImm w .rax 0 imm decArr[xi]!.2.1) then xi := xi + 1
         else ok := false
       else
         let mut foundCall := false
         let scanLim := min endIdx (xi + 6)
+        let expDisp := memHelperDisp w
         for k in [xi : scanLim] do
           let (cOff, cInsn, cLen) := decArr[k]!
           match cInsn with
           | .callRel32 rel =>
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
             if h.memHelper true w == 0 || tgt == (h.memHelper true w : Int) then
-              if k + 1 < endIdx && isExactStoreImm w .rax 0 imm decArr[k + 1]!.2.1 then
+              if k + 1 < endIdx && isExactStoreImm w .rax expDisp imm decArr[k + 1]!.2.1 then
                 xi := k + 2
                 foundCall := true
                 break

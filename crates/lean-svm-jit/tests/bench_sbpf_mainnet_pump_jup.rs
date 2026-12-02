@@ -930,8 +930,8 @@ impl SbpfMainnetEngine {
                                     }
                                     // Classify tier hits by AddRegMem{,Sib}64 offset (fixed, L1, L2)
                                     let hit_disp = match insn {
-                                        X64Insn::AddRegMem64(Reg::Rax, Reg::Rcx, disp)
-                                        | X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, disp) => {
+                                        X64Insn::AddRegMem64(Reg::Rax, Reg::Rcx | Reg::Rdx, disp)
+                                        | X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx | Reg::Rdx, disp) => {
                                             Some(disp)
                                         }
                                         _ => None,

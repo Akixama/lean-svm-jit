@@ -212,9 +212,7 @@ fn validator_accepts_real_eager_and_lazy_alu_lea_branches_and_loops() {
         assert!(ok, "validator rejected valid prog_alu (lazy={lazy}): {stderr}");
         println!("[prog_alu lazy={lazy}] {stdout}");
         assert!(
-            stdout.contains("pure_alu=1 semantic_verified=1")
-                || stdout.contains("semantic_verified=1")
-                || stdout.contains("pure_alu_cov=100%"),
+            stdout.contains("pure_alu=1/1(100%)"),
             "expected semantic verification of pure ALU block, got: {stdout}"
         );
     }
@@ -619,7 +617,7 @@ fn negative_mutation_4_catches_p0_bug5_clobbered_guest_register() {
     let (ok0, stdout0, err0) = run_lean_validator(&art);
     assert!(ok0, "baseline must pass: {err0}");
     assert!(
-        stdout0.contains("semantic_verified=1"),
+        stdout0.contains("pure_alu=1/1(100%)"),
         "expected block 0 to be semantically verified before mutation, got: {stdout0}"
     );
 
@@ -683,4 +681,393 @@ fn negative_mutation_5_catches_p0_bug6_v3_return_0x9d_misclassification() {
         "expected ERR_V3_RETURN_CLASSIFICATION for P0 Bug #6 mutation, got ok={ok} stdout='{stdout}' stderr='{stderr}'"
     );
     println!("[Mutation 5 / P0 Bug #6 V3 0x9d Return Misclassification CAUGHT] {stderr}");
+}
+
+// ============================================================================
+// 3. TIER 1 / TIER 2 / TIER 3 NEGATIVE MUTATION TESTS
+// ============================================================================
+
+#[test]
+fn negative_mutation_6_tier1_memory_wrong_width_offset_and_clobber() {
+    // Stack-fast + direct-mapped memory block:
+    //   pc 0: stxdw [r10 - 16], r1
+    //   pc 1: ldxw  r0, [r10 - 16]   (4-byte load -> `mov r11d, [rcx - 16]`)
+    //   pc 2: ldxw  r3, [r2 + 0]     (direct-mapped 4B load -> `call LBL_MEM_R4; mov r8d, [rax]`)
+    //   pc 3: add64 r0, r3
+    //   pc 4: exit
+    let text = assemble(&[
+        insn(0x7b, 10, 1, -16, 0),  // pc 0: stxdw [r10-16], r1
+        insn(0x61, 0, 10, -16, 0),  // pc 1: ldxw  r0, [r10-16]
+        insn(0x61, 3, 2, 0, 0),     // pc 2: ldxw  r3, [r2+0]
+        insn(0x0f, 0, 3, 0, 0),     // pc 3: add64 r0, r3
+        insn(0x95, 0, 0, 0, 0),     // pc 4: exit
+    ]);
+    let cfg = cfg_for(Version::V0);
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
+        .expect("compile tier1 mem");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline tier1 mem must pass: {err0}");
+    assert!(
+        stdout0.contains("t1_mem_br=1/1"),
+        "expected baseline tier1 mem block verified, got: {stdout0}"
+    );
+
+    let blocks = parse_artifact_blocks(&art);
+    let &(b0_off, _, _) = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
+    let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+
+    // 6a. Mutate stack-fast 4B load `mov r8d, [rcx - 16]` (`r0` = `r8`: `44 8B 41 F0` or `44 8B 81 F0 FF FF FF`)
+    //     offset `-16` (`0xF0`) -> `-24` (`0xE8`)!
+    let mut x64_off = orig_x64.clone();
+    let mut load_pos = None;
+    let mut is_disp32 = false;
+    for pos in (b0_off + 10)..x64_off.len().saturating_sub(7) {
+        if x64_off[pos] == 0x44 && x64_off[pos + 1] == 0x8B && x64_off[pos + 2] == 0x41 && x64_off[pos + 3] == 0xF0 {
+            load_pos = Some(pos);
+            is_disp32 = false;
+            break;
+        }
+        if x64_off[pos] == 0x44 && x64_off[pos + 1] == 0x8B && x64_off[pos + 2] == 0x81
+            && &x64_off[pos + 3..pos + 7] == &(-16i32).to_le_bytes()
+        {
+            load_pos = Some(pos);
+            is_disp32 = true;
+            break;
+        }
+    }
+    let lpos = load_pos.expect("failed to find stack-fast load [rcx-16] to mutate");
+    if is_disp32 {
+        x64_off[lpos + 3..lpos + 7].copy_from_slice(&(-24i32).to_le_bytes());
+    } else {
+        x64_off[lpos + 3] = 0xE8;
+    }
+    let mut_off = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_off)), 1);
+    let (ok_a, _, err_a) = run_lean_validator(&mut_off);
+    assert!(!ok_a && err_a.contains("ERR_TIER1_MEM"), "expected ERR_TIER1_MEM for wrong stack offset, got ok={ok_a} err='{err_a}'");
+    println!("[Mutation 6a / Tier 1 Wrong Stack Offset CAUGHT] {err_a}");
+
+    // 6b. Mutate direct-mapped 4B load after `call LBL_MEM_R4` (`r3` = `r9`: `44 8B 08` = `load32 r9, [rax]`)
+    //     into 8B load (`4C 8B 08` = `load64 r9, [rax]`) — wrong width!
+    let mut x64_w = orig_x64.clone();
+    let mut patched_w = false;
+    for pos in (b0_off + 10)..x64_w.len().saturating_sub(3) {
+        if x64_w[pos] == 0x44 && x64_w[pos + 1] == 0x8B && x64_w[pos + 2] == 0x08 {
+            x64_w[pos] = 0x4C; // REX.W=1 -> 8B load instead of 4B load after LBL_MEM_R4!
+            patched_w = true;
+            break;
+        }
+    }
+    assert!(patched_w, "failed to find direct-mapped load32 [rax] to mutate");
+    let mut_w = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_w)), 1);
+    let (ok_b, _, err_b) = run_lean_validator(&mut_w);
+    assert!(!ok_b && err_b.contains("ERR_TIER1_MEM"), "expected ERR_TIER1_MEM for wrong load width, got ok={ok_b} err='{err_b}'");
+    println!("[Mutation 6b / Tier 1 Wrong Load Width CAUGHT] {err_b}");
+
+    // 6c. Mutate destination register of stack-fast load (`mov r8d, [rcx-16]` -> `mov r13d, [rcx-16]`),
+    //     clobbering untouched guest `r8` (`r13`) inside a memory block!
+    let mut x64_clob = orig_x64;
+    x64_clob[lpos + 2] = if is_disp32 { 0xA9 } else { 0x69 }; // reg=r13 (untouched guest r8!)
+    let mut_clob = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_clob)), 1);
+    let (ok_c, _, err_c) = run_lean_validator(&mut_clob);
+    assert!(!ok_c && err_c.contains("ERR_SEMANTIC_BLOCK"), "expected ERR_SEMANTIC_BLOCK for mem-block clobber, got ok={ok_c} err='{err_c}'");
+    println!("[Mutation 6c / Tier 1 Mem-Block Guest Reg Clobber CAUGHT] {err_c}");
+}
+
+#[test]
+fn negative_mutation_7_tier1_branch_weakened_and_signed_cond() {
+    // Unsigned `jgt r1, 10, +1` at `pc 1` falling through to join block `pc 2` (2 preds -> block[0]
+    // terminates right at `pc 1: jgt r1, 10, +1`, NOT coalesced past `pc 2`!):
+    let text = assemble(&[
+        insn(0x15, 2, 0, 1, 0),     // pc 0: jeq r2, 0, +1 (pc 2)
+        insn(0x25, 1, 0, 1, 10),    // pc 1: jgt r1, 10, +1 (pc 3) -- block-terminating Jcc!
+        insn(0xb7, 0, 0, 0, 1),     // pc 2: mov r0, 1
+        insn(0x95, 0, 0, 0, 0),     // pc 3: exit
+    ]);
+    let cfg = cfg_for(Version::V0);
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
+        .expect("compile tier1 branch");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let (ok0, _, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline branch must pass: {err0}");
+
+    let blocks = parse_artifact_blocks(&art);
+    let &(b0_off, _, _) = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
+    let b0_end = blocks
+        .iter()
+        .filter(|&&(bo, _, _)| bo > b0_off)
+        .map(|&(bo, _, _)| bo)
+        .min()
+        .unwrap_or(usize::MAX);
+    let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+
+    // Locate `0F 87` (`ja rel32`) strictly inside block `sp == 0` (note: trailing 6-byte `ja rel32`
+    // starts at `b0_end - 6`, so the upper bound must be inclusive!):
+    let mut jcc_pos = None;
+    let scan_end = b0_end.min(orig_x64.len()).saturating_sub(6);
+    for pos in (b0_off + 10)..=scan_end {
+        if orig_x64[pos] == 0x0F && orig_x64[pos + 1] == 0x87 {
+            jcc_pos = Some(pos);
+            break;
+        }
+    }
+    let jcc_pos = jcc_pos.expect("failed to locate `0F 87` (ja) in block sp=0");
+
+    // 7a. Weaken `ja` (`0F 87`) -> `jae` (`0F 83`, strict -> non-strict!)
+    let mut x64_ae = orig_x64.clone();
+    x64_ae[jcc_pos + 1] = 0x83;
+    let mut_ae = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_ae)), 1);
+    let (ok_ae, _, err_ae) = run_lean_validator(&mut_ae);
+    assert!(!ok_ae && err_ae.contains("ERR_TIER1_BRANCH"), "expected ERR_TIER1_BRANCH for ja->jae, got ok={ok_ae} err='{err_ae}'");
+    println!("[Mutation 7a / Tier 1 Weakened ja->jae CAUGHT] {err_ae}");
+
+    // 7b. Signedness bug: `ja` (`0F 87`, unsigned) -> `jg` (`0F 8F`, signed!)
+    let mut x64_g = orig_x64;
+    x64_g[jcc_pos + 1] = 0x8F;
+    let mut_g = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_g)), 1);
+    let (ok_g, _, err_g) = run_lean_validator(&mut_g);
+    assert!(!ok_g && err_g.contains("ERR_TIER1_BRANCH"), "expected ERR_TIER1_BRANCH for ja->jg, got ok={ok_g} err='{err_g}'");
+    println!("[Mutation 7b / Tier 1 Unsigned->Signed ja->jg CAUGHT] {err_g}");
+}
+
+#[test]
+fn negative_mutation_8_tier2_rce_oob_span_and_missing_write_check() {
+    // RCE window over `r1` offsets `[0, 16)` with BOTH a load (`[r1+0]`) and a store (`[r1+8]`):
+    let text = assemble(&[
+        insn(0x79, 0, 1, 0, 0),     // pc 0: ldxdw r0, [r1+0]
+        insn(0x7b, 1, 2, 8, 0),     // pc 1: stxdw [r1+8], r2
+        insn(0x0f, 0, 2, 0, 0),     // pc 2: add64 r0, r2
+        insn(0x95, 0, 0, 0, 0),     // pc 3: exit
+    ]);
+    let cfg = cfg_for(Version::V0);
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
+        .expect("compile tier2 rce");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline RCE must pass: {err0}");
+    assert!(
+        stdout0.contains("t2_rce=1/1"),
+        "expected baseline RCE window verified, got: {stdout0}"
+    );
+
+    let blocks = parse_artifact_blocks(&art);
+    let &(b0_off, _, _) = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
+    let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+
+    // 8a. Off-by-one RCE span mutation: locate `mov edx, 16` (`BA 10 00 00 00`) -> `mov edx, 15` (`BA 0F 00 00 00`)!
+    let mut x64_span = orig_x64.clone();
+    let mut patched_span = false;
+    for pos in (b0_off + 10)..x64_span.len().saturating_sub(5) {
+        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &16u32.to_le_bytes() {
+            x64_span[pos + 1..pos + 5].copy_from_slice(&15u32.to_le_bytes());
+            patched_span = true;
+            break;
+        }
+    }
+    assert!(patched_span, "failed to locate `mov edx, 16` RCE span immediate");
+    let mut_span = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_span)), 1);
+    let (ok_s, _, err_s) = run_lean_validator(&mut_span);
+    assert!(!ok_s && err_s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for off-by-one span, got ok={ok_s} err='{err_s}'");
+    println!("[Mutation 8a / Tier 2 RCE Off-By-One Span CAUGHT] {err_s}");
+
+    // 8b. Missing CoW write check mutation: redirect `call LBL_RCE_RESOLVE_W` -> `call LBL_RCE_RESOLVE_R`!
+    let helpers_str = parse_artifact_field(&art, "helpers");
+    let h_nums: Vec<i64> = helpers_str.split(',').map(|s| s.parse().unwrap()).collect();
+    let rce_r = h_nums[8];
+    let rce_w = h_nums[9];
+    assert!(rce_r > 0 && rce_w > 0 && rce_r != rce_w);
+    let mut x64_cow = orig_x64;
+    let mut patched_cow = false;
+    for pos in (b0_off + 10)..x64_cow.len().saturating_sub(5) {
+        if x64_cow[pos] == 0xE8 {
+            let rel = i32::from_le_bytes(x64_cow[pos + 1..pos + 5].try_into().unwrap()) as i64;
+            if (pos as i64) + 5 + rel == rce_w {
+                let bad_rel = (rce_r - ((pos as i64) + 5)) as i32;
+                x64_cow[pos + 1..pos + 5].copy_from_slice(&bad_rel.to_le_bytes());
+                patched_cow = true;
+                break;
+            }
+        }
+    }
+    assert!(patched_cow, "failed to locate `call LBL_RCE_RESOLVE_W`");
+    let mut_cow = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_cow)), 1);
+    let (ok_c, _, err_c) = run_lean_validator(&mut_cow);
+    assert!(!ok_c && err_c.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for missing CoW write check, got ok={ok_c} err='{err_c}'");
+    println!("[Mutation 8b / Tier 2 RCE Missing Write/CoW Check CAUGHT] {err_c}");
+}
+
+#[test]
+fn negative_mutation_9_tier2_pure_leaf_superblock_wrong_cu() {
+    // Use real mainnet Jupiter v6 ELF #3 (sBPF v3, which emits 3 real `PureLeafSuperblock`s!)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let gz_path = manifest_dir.join("tests/fixtures/jup6.bin.gz");
+    let out = Command::new("gzip")
+        .args(["-dc", gz_path.to_str().unwrap()])
+        .output()
+        .expect("gzip -dc jup6");
+    assert!(out.status.success());
+    let buf = out.stdout;
+    let mut off = 56usize;
+    let n_progs = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+    off += 4;
+    let mut elf3 = None;
+    for pi in 0..n_progs {
+        off += 32;
+        let elf_len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if pi == 3 {
+            elf3 = Some(&buf[off..off + elf_len]);
+            break;
+        }
+        off += elf_len;
+    }
+    let loaded = parse_elf(elf3.expect("jup6 elf#3")).expect("parse jup6 elf#3");
+    let cfg = SbpfCompileConfig {
+        version: loaded.version,
+        text_vaddr: loaded.text_vaddr,
+        stack_frame_size: 4096,
+        max_call_depth: 64,
+    };
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &loaded.text, loaded.entry_pc, false, &|_| true, &|_| None)
+        .expect("compile jup6 elf#3");
+    let art = prog.export_validation_artifact(&loaded.text).expect("export");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline jup6[3] must pass: {err0}");
+    assert!(
+        stdout0.contains("t2_leaf=3/3"),
+        "expected 3 PureLeafSuperblocks verified on jup6[3], got: {stdout0}"
+    );
+
+    // Find the first `PureLeafSuperblock` block (`49 8B 97 30 0D 00 00` = `mov rdx, [r15+3376]`)
+    // and corrupt its merged `sub qword [r15], sb_k` immediate (`49 83 2F sb_k`) by +1!
+    let blocks = parse_artifact_blocks(&art);
+    let mut x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched = false;
+    for &(bo, _, _) in &blocks {
+        if bo + 27 < x64.len()
+            && x64[bo] == 0x49
+            && x64[bo + 1] == 0x8B
+            && x64[bo + 2] == 0x97
+            && x64[bo + 23] == 0x49
+            && x64[bo + 24] == 0x83
+            && x64[bo + 25] == 0x2F
+        {
+            x64[bo + 26] = x64[bo + 26].wrapping_add(1); // wrong sb_k!
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "failed to locate PureLeafSuperblock `sub [r15], sb_k`");
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+    let mutated = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64)), 1);
+    let (ok, _, err) = run_lean_validator(&mutated);
+    assert!(!ok && err.contains("ERR_TIER2_PURE_LEAF"), "expected ERR_TIER2_PURE_LEAF for wrong sb_k, got ok={ok} err='{err}'");
+    println!("[Mutation 9 / Tier 2 PureLeafSuperblock Wrong sb_k CAUGHT] {err}");
+}
+
+#[test]
+fn negative_mutation_10_tier3_bytecopy_weakened_overlap_guard() {
+    // 1-byte forward `memcpy` loop that triggers `ByteCopyPlan` (8-byte QWORD + overlap guard!):
+    //   r1 = src, r2 = dst, r3 = len
+    let text = assemble(&[
+        insn(0xb7, 4, 0, 0, 0),     // pc 0: mov r4, 0 (idx)
+        // Loop header (pc 1..7):
+        insn(0xbf, 5, 1, 0, 0),     // pc 1: mov r5, r1
+        insn(0x0f, 5, 4, 0, 0),     // pc 2: add r5, r4
+        insn(0x71, 0, 5, 0, 0),     // pc 3: ldxb r0, [r5+0]
+        insn(0xbf, 6, 2, 0, 0),     // pc 4: mov r6, r2
+        insn(0x0f, 6, 4, 0, 0),     // pc 5: add r6, r4
+        insn(0x73, 6, 0, 0, 0),     // pc 6: stxb [r6+0], r0
+        insn(0x07, 4, 0, 0, 1),     // pc 7: add r4, 1
+        insn(0xad, 4, 3, -8, 0),    // pc 8: jlt r4, r3, -8 (pc 1)
+        insn(0x95, 0, 0, 0, 0),     // pc 9: exit
+    ]);
+    let cfg = cfg_for(Version::V0);
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
+        .expect("compile bytecopy loop");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline ByteCopyPlan must pass: {err0}");
+    assert!(
+        stdout0.contains("t3_loops=1/1 t3_bytecopy=1"),
+        "expected ByteCopyPlan loop verified, got: {stdout0}"
+    );
+
+    // Mutate the exact overlap guard `sub r8, 1; cmp r8, 7` (`r0` = `r8`:
+    // imm32 `49 81 E8 01 00 00 00; 49 81 F8 07 00 00 00`) -> `cmp r8, 3` (allowing 4..7B overlaps!).
+    let mut x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
+    let mut patched = false;
+    for pos in 0..x64.len().saturating_sub(14) {
+        if x64[pos] == 0x49
+            && x64[pos + 1] == 0x81
+            && x64[pos + 2] == 0xE8
+            && &x64[pos + 3..pos + 7] == &1u32.to_le_bytes()
+            && x64[pos + 7] == 0x49
+            && x64[pos + 8] == 0x81
+            && x64[pos + 9] == 0xF8
+            && &x64[pos + 10..pos + 14] == &7u32.to_le_bytes()
+        {
+            x64[pos + 10..pos + 14].copy_from_slice(&3u32.to_le_bytes());
+            patched = true;
+            break;
+        }
+    }
+    assert!(patched, "failed to locate ByteCopyPlan overlap guard `sub r8, 1; cmp r8, 7`");
+    let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
+    let mutated = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64)), 1);
+    let (ok, _, err) = run_lean_validator(&mutated);
+    assert!(
+        !ok && err.contains("ERR_BYTECOPY_OVERLAP_GUARD"),
+        "expected ERR_BYTECOPY_OVERLAP_GUARD for weakened overlap guard, got ok={ok} err='{err}'"
+    );
+    println!("[Mutation 10 / Tier 3 ByteCopyPlan Weakened Overlap Guard CAUGHT] {err}");
+}
+
+#[test]
+fn negative_mutation_11_tier3_hoisted_loop_wrong_exit_target() {
+    // 1-block hoisted sum loop (`pc 2..7`, exit `pc 8`), verifying that redirecting the hoisted
+    // loop's exit target to a wrong block (`pc 0` instead of `pc 8`) is caught with `ERR_LOOP_EXIT`!
+    let text = assemble(&[
+        insn(0xb7, 0, 0, 0, 0),     // pc 0: mov r0, 0
+        insn(0xb7, 3, 0, 0, 0),     // pc 1: mov r3, 0
+        insn(0xbf, 4, 1, 0, 0),     // pc 2: mov r4, r1
+        insn(0x0f, 4, 3, 0, 0),     // pc 3: add r4, r3
+        insn(0x71, 5, 4, 0, 0),     // pc 4: ldxb r5, [r4+0]
+        insn(0x0f, 0, 5, 0, 0),     // pc 5: add r0, r5
+        insn(0x07, 3, 0, 0, 1),     // pc 6: add r3, 1
+        insn(0xad, 3, 2, -6, 0),    // pc 7: jlt r3, r2, -6 (pc 2)
+        insn(0x95, 0, 0, 0, 0),     // pc 8: exit
+    ]);
+    let cfg = cfg_for(Version::V0);
+    let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
+        .expect("compile hoisted loop");
+    let art = prog.export_validation_artifact(&text).expect("export");
+    let (ok0, stdout0, err0) = run_lean_validator(&art);
+    assert!(ok0, "baseline hoisted loop must pass: {err0}");
+    assert!(
+        stdout0.contains("t3_loops=1/1"),
+        "expected hoisted loop verified, got: {stdout0}"
+    );
+
+    // Find the hoisted loop preheader (`pc_off=2,<off>`) and its immediate exit block (`sp == 8`)
+    // right at `loop_end`. Mutate the exit block's `start_pc` in `block_entries` + `pc_off` to
+    // point to wrong PC `1` (simulating a hoisted loop falling through into the wrong successor block!).
+    let blocks = parse_artifact_blocks(&art);
+    let &(exit_off, exit_sp, exit_ic) = blocks.iter().find(|&&(_, sp, _)| sp == 8).expect("block sp=8");
+    let old_blk = format!("block={exit_off},{exit_sp},{exit_ic}");
+    let bad_blk = format!("block={exit_off},1,{exit_ic}");
+    let old_pc = format!("pc_off=8,{exit_off}");
+    let bad_pc = format!("pc_off=1,{exit_off}");
+    let mutated = art
+        .replacen(&old_blk, &bad_blk, 1)
+        .replacen(&old_pc, &bad_pc, 1);
+    let (ok, _, err) = run_lean_validator(&mutated);
+    assert!(
+        !ok && err.contains("ERR_LOOP_EXIT"),
+        "expected ERR_LOOP_EXIT for wrong loop exit target, got ok={ok} err='{err}'"
+    );
+    println!("[Mutation 11 / Tier 3 Hoisted Loop Wrong Exit Target CAUGHT] {err}");
 }

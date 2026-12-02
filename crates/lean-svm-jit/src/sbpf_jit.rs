@@ -14443,6 +14443,8 @@ impl SbpfCompiledProgram {
         let mut out = String::with_capacity(text.len() * 2 + 4096);
         let _ = writeln!(out, "version={ver_num}");
         let _ = writeln!(out, "num_slots={}", self.num_slots);
+        let _ = writeln!(out, "stack_frame_size={}", self.cfg.stack_frame_size);
+        let _ = writeln!(out, "max_call_depth={}", self.cfg.max_call_depth);
 
         if let Some(unit) = self.eager_unit.as_ref() {
             let code = unit.code_bytes();
@@ -14450,6 +14452,21 @@ impl SbpfCompiledProgram {
             let _ = writeln!(out, "used_bytes={}", code.len());
             let _ = writeln!(out, "code_bytes={}", code.len());
             let _ = writeln!(out, "hot_len={}", unit.hot_len);
+            let h = &unit.global_offs;
+            let _ = writeln!(
+                out,
+                "helpers={},{},{},{},{},{},{},{},{},{}",
+                h[LBL_MEM_R_1 as usize],
+                h[LBL_MEM_R_2 as usize],
+                h[LBL_MEM_R_4 as usize],
+                h[LBL_MEM_R_8 as usize],
+                h[LBL_MEM_W_1 as usize],
+                h[LBL_MEM_W_2 as usize],
+                h[LBL_MEM_W_4 as usize],
+                h[LBL_MEM_W_8 as usize],
+                h[LBL_RCE_RESOLVE_R as usize],
+                h[LBL_RCE_RESOLVE_W as usize],
+            );
             out.push_str("sbpf_hex=");
             push_hex(&mut out, text);
             out.push('\n');
@@ -14480,6 +14497,24 @@ impl SbpfCompiledProgram {
         let _ = writeln!(out, "used_bytes={used}");
         let _ = writeln!(out, "code_bytes={code_bytes}");
         let _ = writeln!(out, "hot_len={used}");
+        let rel_h = |lbl: u32| -> u64 {
+            let a = lazy.helper_addrs[lbl as usize];
+            if a >= base { a - base } else { 0 }
+        };
+        let _ = writeln!(
+            out,
+            "helpers={},{},{},{},{},{},{},{},{},{}",
+            rel_h(LBL_MEM_R_1),
+            rel_h(LBL_MEM_R_2),
+            rel_h(LBL_MEM_R_4),
+            rel_h(LBL_MEM_R_8),
+            rel_h(LBL_MEM_W_1),
+            rel_h(LBL_MEM_W_2),
+            rel_h(LBL_MEM_W_4),
+            rel_h(LBL_MEM_W_8),
+            rel_h(LBL_RCE_RESOLVE_R),
+            rel_h(LBL_RCE_RESOLVE_W),
+        );
         out.push_str("sbpf_hex=");
         push_hex(&mut out, text);
         out.push('\n');

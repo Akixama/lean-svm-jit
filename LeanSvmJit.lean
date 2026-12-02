@@ -16,5 +16,8 @@ import LeanSvmJit.SyscallAndEpochTlbProofs
 import LeanSvmJit.AdversarialProofs
 import LeanSvmJit.Conformance
 import LeanSvmJit.X64Decoder
+import LeanSvmJit.Tier1MemBranchProofs
+import LeanSvmJit.Tier2RceLeafProofs
+import LeanSvmJit.Tier3LoopByteCopyProofs
 import LeanSvmJit.TranslationValidator
 import LeanSvmJit.LazyArenaConcurrency

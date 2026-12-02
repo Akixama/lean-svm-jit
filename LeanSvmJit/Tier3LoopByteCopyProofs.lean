@@ -523,4 +523,57 @@ theorem loop_preheader_fast_cu_and_span_sound (n k step : Nat)
   · have h2 : n * step ≤ 0x01FF_FFFF * 32 := Nat.mul_le_mul hnMax hStepMax
     omega
 
+/-- **Round 12 Theorem 1 (`qwordCopyPlan_tmp_addr_exact`):**
+    In a direct full-`N` 8-byte `ByteCopyPlan` (`N ≥ 1`), after advancing an 8-byte induction
+    variable `iv` to `iv_final = iv + 8 * N`, restoring a loop-body temp address register
+    `tmp = base + iv_k` (computed on the final iteration `k = N - 1` before `iv += 8`) via
+    1-instruction `LeaSib64(tmp, base, iv_final, 0, -8)` produces the bit-exact 64-bit value
+    `base + (iv + 8 * (N - 1))` modulo `2^64`! -/
+theorem qwordCopyPlan_tmp_addr_exact (base iv : UInt64) (n : Nat) (hn : 1 ≤ n) :
+    base + (iv + UInt64.ofNat (8 * n)) + ((0 : UInt64) - 8) =
+      base + (iv + UInt64.ofNat (8 * (n - 1))) := by
+  cases n with
+  | zero => omega
+  | succ m =>
+    have hsub : m + 1 - 1 = m := by omega
+    rw [hsub]
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change (base + (iv + UInt64.ofNat (8 * (m + 1))) + (0 - 8)).toNat =
+      (base + (iv + UInt64.ofNat (8 * m))).toNat
+    simp only [UInt64.toNat_add, UInt64.toNat_sub]
+    have h0 : (0 : UInt64).toNat = 0 := rfl
+    have h8 : (8 : UInt64).toNat = 8 := rfl
+    have h1 : (UInt64.ofNat (8 * (m + 1))).toNat = (8 * (m + 1)) % 2 ^ 64 := rfl
+    have h2 : (UInt64.ofNat (8 * m)).toNat = (8 * m) % 2 ^ 64 := rfl
+    rw [h0, h8, h1, h2]
+    omega
+
+/-- **Round 12 Theorem 2 (`exact_stack_slot_interval_disjoint`):**
+    If a loop preheader verifies for a writable stream `[lo, lo + span_m1]` and a hoisted
+    stack-slot interval `[sLo, sHi)` (`sLo < sHi`) that EITHER:
+    - `sHi ≤ lo` (stream starts at or above `sHi`), OR
+    - `span_m1 ≤ sLo ∧ lo < sLo - span_m1` (stream ends strictly below `sLo` without overflow),
+    then NO address `a ∈ [lo, lo + span_m1]` overlaps `[sLo, sHi)`, allowing safe hoisting
+    even when writing into disjoint stack-local buffers (e.g. `spl_token` 32B stack memcpy)
+    while rejecting any aliasing or boundary-crossing write! -/
+theorem exact_stack_slot_interval_disjoint (lo span_m1 sLo sHi a : Nat)
+    (hLo : lo ≤ a) (hHi : a ≤ lo + span_m1)
+    (hGuard : sHi ≤ lo ∨ (span_m1 ≤ sLo ∧ lo < sLo - span_m1)) :
+    ¬ (sLo ≤ a ∧ a < sHi) := by
+  rcases hGuard with hAbove | ⟨hLe, hBelow⟩ <;> omega
+
+/-- **Round 12 Theorem 3 (`early_exit_blk1_iv_cu_exact`):**
+    In a 2-block early-exit loop (`k1` insns in Block 1, `k2` insns in Block 2) whose
+    control IV is incremented once in Block 1 (`writes_blk1[ctrl_iv] == 1`), when an early
+    exit fires on iteration `iters` (`0 ≤ iters`), `ctrl_iv` has been stepped `iters + 1`
+    times, and deducting `(iters + 1) * (k1 + k2) - k2` CUs never underflows and equals
+    the exact dynamic cost `iters * (k1 + k2) + k1`! -/
+theorem early_exit_blk1_iv_cu_exact (iters k1 k2 : Nat) :
+    k2 ≤ (iters + 1) * (k1 + k2) ∧
+    (iters + 1) * (k1 + k2) - k2 = iters * (k1 + k2) + k1 := by
+  have hmul : (iters + 1) * (k1 + k2) = iters * (k1 + k2) + k1 + k2 := by
+    rw [Nat.add_mul, Nat.one_mul, Nat.add_assoc]
+  omega
+
 end LeanSvmJit.Tier3LoopByteCopyProofs

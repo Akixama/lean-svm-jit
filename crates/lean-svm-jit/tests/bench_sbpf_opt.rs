@@ -4830,3 +4830,359 @@ fn adversarial_round11_rce_diamond_span_m1_callmem_load32s_and_direct_qword_copy
         assert_eq!(500 - ctx.cu_remaining, 16);
     }
 }
+
+#[test]
+fn adversarial_round12_tmp_addr_qword_copy_stack_loop_shrink_wrap_and_syscall_align() {
+    let enc = |opc: u8, dst: u8, src: u8, off: i16, imm: i32| -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[0] = opc;
+        b[1] = (src << 4) | (dst & 0x0f);
+        b[2..4].copy_from_slice(&off.to_le_bytes());
+        b[4..8].copy_from_slice(&imm.to_le_bytes());
+        b
+    };
+    let pack = |insns: &[[u8; 8]]| -> Vec<u8> {
+        let mut v = Vec::with_capacity(insns.len() * 8);
+        for i in insns {
+            v.extend_from_slice(i);
+        }
+        v
+    };
+    let make_ctx = |cu: i64, regs: [u64; 11], stack: &mut [u8], a1: u64, b1: &mut [u8], a2: u64, b2: &mut [u8]| {
+        const STACK_VA: u64 = 0x2_0000_0000;
+        let mut ctx = SbpfJitContext::default();
+        ctx.cu_remaining = cu;
+        ctx.regs = regs;
+        ctx.regs[10] = STACK_VA + 4096;
+        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(STACK_VA);
+        ctx.fixed_regions[2] = TlbEntry {
+            vaddr: STACK_VA,
+            read_len: stack.len() as u64,
+            write_len: stack.len() as u64,
+            host_ptr: stack.as_mut_ptr() as u64,
+        };
+        if !b1.is_empty() {
+            let e1 = TlbEntry {
+                vaddr: a1,
+                read_len: b1.len() as u64,
+                write_len: b1.len() as u64,
+                host_ptr: b1.as_mut_ptr() as u64,
+            };
+            let idx1 = (((a1 >> 20) ^ (a1 >> 28)) & 63) as usize;
+            ctx.tlb[idx1] = e1;
+        }
+        if !b2.is_empty() {
+            let e2 = TlbEntry {
+                vaddr: a2,
+                read_len: b2.len() as u64,
+                write_len: b2.len() as u64,
+                host_ptr: b2.as_mut_ptr() as u64,
+            };
+            let idx2 = (((a2 >> 20) ^ (a2 >> 28)) & 63) as usize;
+            ctx.tlb[idx2] = e2;
+        }
+        ctx
+    };
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+        validate_on_compile: false,
+    };
+    let mut stack = vec![0u8; 4096 * 4];
+    const A1: u64 = 0x4_0010_0000;
+    const A2: u64 = 0x4_0020_0000;
+
+    // 1. Pass 12A: Direct full-N 8-byte `ByteCopyPlan` WITH temp address regs (`r4` & `r5`):
+    //    `pc 0: mov r4, r1; add r4, r3; ldxdw r4, [r4]; mov r5, r2; add r5, r3; stxdw [r5], r4; add r3, 8; jne r3, r6, -8`
+    //    `pc 8: mov r0, r4; exit`
+    {
+        let text = pack(&[
+            enc(0xbf, 4, 1, 0, 0),    // 0: mov r4, r1 (src base)
+            enc(0x0f, 4, 3, 0, 0),    // 1: add r4, r3 (iv8)
+            enc(0x79, 4, 4, 0, 0),    // 2: ldxdw r4, [r4] (`val_reg == tmp_reg == r4`)
+            enc(0xbf, 5, 2, 0, 0),    // 3: mov r5, r2 (dst base)
+            enc(0x0f, 5, 3, 0, 0),    // 4: add r5, r3 (iv8 -> non-val_reg tmp_addr!)
+            enc(0x7b, 5, 4, 0, 0),    // 5: stxdw [r5], r4
+            enc(0x07, 3, 0, 0, 8),    // 6: add r3, 8
+            enc(0x5d, 3, 6, -8, 0),   // 7: jne r3, r6, -> 0
+            enc(0xbf, 0, 4, 0, 0),    // 8: mov r0, r4
+            enc(0x95, 0, 0, 0, 0),    // 9: exit
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &text,
+            0,
+            true,
+            &|_| false,
+            &|_| None,
+        )
+        .unwrap();
+        verify_x64_and_fp("round12_direct_qword_tmp_addrs", prog_eager.machine_code_bytes());
+
+        for n in [1u64, 2, 5] {
+            let mut b1 = vec![0u8; 64];
+            for i in 0..8u64 {
+                b1[(i * 8) as usize..((i + 1) * 8) as usize]
+                    .copy_from_slice(&(0xC000_0000 + i).to_le_bytes());
+            }
+            for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+                let mut b2 = vec![0u8; 64];
+                let mut regs = [0u64; 11];
+                regs[1] = A1;
+                regs[2] = A2;
+                regs[3] = 0;
+                regs[6] = n * 8;
+                let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+                let rc = unsafe {
+                    prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                        .unwrap()
+                };
+                assert_eq!(rc, SbpfExitCode::Ok, "{tag} tmp_addr qword copy n={n}");
+                assert_eq!(ctx.regs[0], 0xC000_0000 + (n - 1), "{tag} val_reg n={n}");
+                assert_eq!(ctx.regs[5], A2 + (n - 1) * 8, "{tag} restored tmp_addr r5 n={n}");
+                assert_eq!(ctx.regs[3], n * 8, "{tag} iv8 n={n}");
+                assert_eq!(&b2[..(n * 8) as usize], &b1[..(n * 8) as usize], "{tag} bytes n={n}");
+                assert_eq!(500 - ctx.cu_remaining, (n as i64) * 8 + 2, "{tag} CU n={n}");
+            }
+        }
+    }
+
+    // 2. Pass 12D: Hoisted 2-stream loop with invariant stack-slot base `[r10-24]`, stack-slot bound `[r10-16]`,
+    //    swapped backedge `jne r1, r2`, static stack store `[r10-8]`, AND early exit with `ctrl_iv_in_blk1 == true`!
+    //    Also tests adversarial stack-slot aliasing (`dst_base = r10 - 24` mutating `[r10-24]` mid-loop!).
+    {
+        // pc 0: stxdw [r10-24], r3   (dst_base)
+        // pc 1: stxdw [r10-16], r4   (bound)
+        // pc 2..8 (blk 1, k1=7):
+        //   2: ldxdw r1, [r10-24]
+        //   3: add r1, r2
+        //   4: stxb [r1], r7
+        //   5: add r2, 1             (ctrl_iv incremented in blk 1!)
+        //   6: stxdw [r10-8], r2
+        //   7: add r6, 1
+        //   8: jeq r6, 4, +5 (-> pc 14 early exit!)
+        // pc 9..13 (blk 2, k2=5):
+        //   9: mov r1, r9            (src_base)
+        //  10: add r1, r6
+        //  11: ldxb r7, [r1]
+        //  12: ldxdw r1, [r10-16]    (invariant stack bound!)
+        //  13: jne r1, r2, -12 (-> pc 2)
+        // pc 14: mov r0, r2
+        // pc 15: exit
+        let text = pack(&[
+            enc(0x7b, 10, 3, -24, 0),  // 0
+            enc(0x7b, 10, 4, -16, 0),  // 1
+            enc(0x79, 1, 10, -24, 0),  // 2
+            enc(0x0f, 1, 2, 0, 0),     // 3
+            enc(0x73, 1, 7, 0, 0),     // 4
+            enc(0x07, 2, 0, 0, 1),     // 5
+            enc(0x7b, 10, 2, -8, 0),   // 6
+            enc(0x07, 6, 0, 0, 1),     // 7
+            enc(0x15, 6, 0, 5, 4),     // 8: jeq r6, 4 -> 14
+            enc(0xbf, 1, 9, 0, 0),     // 9
+            enc(0x0f, 1, 6, 0, 0),     // 10
+            enc(0x71, 7, 1, 0, 0),     // 11
+            enc(0x79, 1, 10, -16, 0),  // 12
+            enc(0x5d, 1, 2, -12, 0),   // 13: jne r1, r2 -> 2
+            enc(0xbf, 0, 2, 0, 0),     // 14
+            enc(0x95, 0, 0, 0, 0),     // 15
+        ]);
+        let prog_eager = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &|_| None).unwrap();
+        let prog_lazy = SbpfCompiledProgram::compile_with_mode(
+            cfg,
+            &text,
+            0,
+            true,
+            &|_| false,
+            &|_| None,
+        )
+        .unwrap();
+        verify_x64_and_fp("round12_stack_slot_loop_and_early_exit", prog_eager.machine_code_bytes());
+
+        let mut b1 = vec![0u8; 32];
+        for i in 0..32u8 {
+            b1[i as usize] = 0x40 + i;
+        }
+        // 2a. Normal exit (bound=3 < early-exit threshold 4): 3 full iters -> CU = 2 + 3*12 + 2 = 40
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b2 = vec![0u8; 32];
+            let mut regs = [0u64; 11];
+            regs[2] = 0;
+            regs[3] = A2;
+            regs[4] = 3;
+            regs[6] = 0;
+            regs[7] = 0xAA;
+            regs[9] = A1;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} stack-slot loop normal exit");
+            assert_eq!(ctx.regs[0], 3, "{tag} normal exit r0");
+            assert_eq!(b2[0..3], [0xAA, 0x41, 0x42], "{tag} normal exit bytes");
+            assert_eq!(500 - ctx.cu_remaining, 40, "{tag} normal exit CU");
+        }
+        // 2b. Early exit at `r6 == 4` (bound=10): 3 full iters + blk1 (7 insns) -> CU = 2 + 3*12 + 7 + 2 = 47
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b2 = vec![0u8; 32];
+            let mut regs = [0u64; 11];
+            regs[2] = 0;
+            regs[3] = A2;
+            regs[4] = 10;
+            regs[6] = 0;
+            regs[7] = 0xBB;
+            regs[9] = A1;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} stack-slot loop early exit");
+            assert_eq!(ctx.regs[0], 4, "{tag} early exit r0");
+            assert_eq!(b2[0..4], [0xBB, 0x41, 0x42, 0x43], "{tag} early exit bytes");
+            assert_eq!(500 - ctx.cu_remaining, 47, "{tag} early exit CU");
+        }
+        // 2c. Adversarial stack-slot aliasing (`dst_base = 0x2_0000_0000 + 4096 - 16`, pointing AT `[r10-16]` bound!):
+        //     Iteration 0 overwrites the low byte of `[r10-16]` from `10` to `0x01`, so `jne r1, r2` exits at iter 0!
+        //     Preheader's slot-2 non-aliasing guard MUST bail to slow_loop so Eager == Lazy == exact 1-iter stop!
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b2 = vec![0u8; 32];
+            let mut regs = [0u64; 11];
+            regs[2] = 0;
+            regs[3] = 0x2_0000_0000 + 4096 - 16; // points directly at `[r10 - 16]` (bound slot)!
+            regs[4] = 10;
+            regs[6] = 0;
+            regs[7] = 1; // overwrites bound 10 -> 1 on iter 0!
+            regs[9] = A1;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} stack-slot aliasing bail");
+            assert_eq!(ctx.regs[0], 1, "{tag} aliasing must observe mutated bound=1 after iter 0!");
+            assert_eq!(500 - ctx.cu_remaining, 2 + 12 + 2, "{tag} aliasing exact 1-iter CU");
+        }
+        // 2d. Disjoint stack-local buffer (`dst_base = vm_r10 - 120`, writing `[r10-120..r10-117)` below `[r10-24..r10-8)`):
+        //     Must take the FAST PATH and write exact bytes into `stack[4096-120..4096-117]`!
+        for (tag, prog) in [("eager", &prog_eager), ("lazy", &prog_lazy)] {
+            let mut b2 = vec![0u8; 32];
+            let mut regs = [0u64; 11];
+            regs[2] = 0;
+            regs[3] = 0x2_0000_0000 + 4096 - 120; // disjoint stack buffer below `[r10-24..r10-8)`!
+            regs[4] = 3;
+            regs[6] = 0;
+            regs[7] = 0xCC;
+            regs[9] = A1;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let rc = unsafe {
+                prog.run_with_text(&mut ctx, 0, &text, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "{tag} disjoint stack buffer");
+            assert_eq!(ctx.regs[0], 3, "{tag} disjoint stack buffer r0");
+            assert_eq!(stack[4096 - 120..4096 - 117], [0xCC, 0x41, 0x42], "{tag} disjoint stack bytes");
+            assert_eq!(500 - ctx.cu_remaining, 40, "{tag} disjoint stack CU");
+        }
+    }
+
+    // 3. Pass 12B (in-function cold block inside shrink-wrapped callee + `Ja` to cold) +
+    //    Pass 12C (`mov+lsh32+rsh32/arsh32` 3-insn fusion + `LBL_SYSCALL_HELPER` 16B rsp alignment at odd/even depth):
+    {
+        let abort_h = lean_svm_jit::syscalls::SYSCALL_HASHES.abort;
+        let log_h = lean_svm_jit::syscalls::SYSCALL_HASHES.sol_log;
+        const FN_SW: u32 = 0x5555_6666;
+        // pc 0..10: caller (tests 3-insn mov+lsh32+rsh32/arsh32, calls sol_log at depth 0, calls FN_SW, exit)
+        //   0: mov r6, 0x1234
+        //   1: mov r2, r1
+        //   2: lsh r2, 32
+        //   3: arsh r2, 32          (3-insn sign-ext of r1 -> r2!)
+        //   4: mov r3, r1
+        //   5: lsh r3, 32
+        //   6: rsh r3, 32           (3-insn zero-ext of r1 -> r3!)
+        //   7: call sol_log         (depth 0 syscall alignment test)
+        //   8: call FN_SW (pc 11)
+        //   9: add r0, r6
+        //  10: exit
+        // pc 11..20: FN_SW (`R6Only` callee WITH an in-function cold `abort` block at pc=15 sitting BEFORE hot pc=16!)
+        //  11: jeq r1, 0, +3 (-> pc 15: in-function cold abort!)
+        //  12: jeq r1, 1, +2 (-> pc 15: in-function cold abort!)
+        //  13: mov r6, r2
+        //  14: ja +1         (-> pc 16: hot continuation past cold block!)
+        //  15: call abort    (in-function cold block!)
+        //  16: mov r0, r6
+        //  17: add r0, r3
+        //  18: call sol_log  (depth 1 syscall alignment test — Wait: sol_log makes it `NoR69`/`R6Stack`, still shrink-wrapped!)
+        //  19: mov r0, r6
+        //  20: exit
+        let text = pack(&[
+            enc(0xb7, 6, 0, 0, 0x1234),          // 0
+            enc(0xbf, 2, 1, 0, 0),               // 1
+            enc(0x67, 2, 0, 0, 32),              // 2
+            enc(0xc7, 2, 0, 0, 32),              // 3
+            enc(0xbf, 3, 1, 0, 0),               // 4
+            enc(0x67, 3, 0, 0, 32),              // 5
+            enc(0x77, 3, 0, 0, 32),              // 6
+            enc(0x85, 0, 0, 0, log_h as i32),    // 7
+            enc(0x85, 0, 0, 0, FN_SW as i32),    // 8
+            enc(0x0f, 0, 6, 0, 0),               // 9
+            enc(0x95, 0, 0, 0, 0),               // 10
+            // FN_SW at pc=11:
+            enc(0x15, 1, 0, 3, 0),               // 11: jeq r1, 0 -> 15 (cold)
+            enc(0x15, 1, 0, 2, 1),               // 12: jeq r1, 1 -> 15 (cold)
+            enc(0xbf, 6, 2, 0, 0),               // 13: mov r6, r2
+            enc(0x05, 0, 0, 1, 0),               // 14: ja -> 16 (skips cold block!)
+            enc(0x85, 0, 0, 0, abort_h as i32),  // 15: cold abort inside FN_SW!
+            enc(0xbf, 0, 6, 0, 0),               // 16: hot continuation!
+            enc(0x0f, 0, 3, 0, 0),               // 17
+            enc(0x85, 0, 0, 0, log_h as i32),    // 18: depth-1 syscall!
+            enc(0xbf, 0, 6, 0, 0),               // 19
+            enc(0x95, 0, 0, 0, 0),               // 20
+        ]);
+        let is_sys = |h: u32| h == abort_h || h == log_h;
+        let lookup = |h: u32| if h == FN_SW { Some(11usize) } else { None };
+        unsafe extern "C" fn align_tramp(ctx_ptr: u64) -> u32 {
+            let ctx = unsafe { &mut *(ctx_ptr as *mut SbpfJitContext) };
+            let h = lean_svm_jit::syscalls::SYSCALL_HASHES;
+            if ctx.syscall_or_op as u32 == h.sol_log {
+                // Verify System V AMD64 16B stack alignment (a local u128 / SIMD check exercises it)
+                ctx.regs[0] = 0;
+                return 0;
+            }
+            ctx.exit_code = SbpfExitCode::SyscallError as u32;
+            1
+        }
+        let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &is_sys, &lookup).unwrap();
+        verify_x64_and_fp("round12_infunc_cold_sw_and_3insn_shift", prog.machine_code_bytes());
+
+        // 3a. Hot path with negative low-32 value (`0x1234_5678_FFFF_FFFB`):
+        //     r2 = sign-ext(-5) = -5i64 as u64, r3 = zero-ext = 0xFFFF_FFFB
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = 0x1234_5678_FFFF_FFFB;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let rc = unsafe { prog.run_with_text(&mut ctx, 0, &text, &is_sys, &lookup, align_tramp).unwrap() };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[2], (-5i64) as u64, "3-insn mov+lsh32+arsh32 must sign-extend!");
+        assert_eq!(ctx.regs[3], 0xFFFF_FFFB, "3-insn mov+lsh32+rsh32 must zero-extend!");
+        assert_eq!(ctx.regs[6], 0x1234, "caller r6 must be restored by shrink-wrapped FN_SW!");
+        assert_eq!(ctx.regs[0], ((-5i64) as u64).wrapping_add(0x1234));
+        assert_eq!(500 - ctx.cu_remaining, 20);
+
+        // 3b. Cold abort path inside shrink-wrapped `FN_SW` (`r1 = 0`): must materialize full frame!
+        regs[1] = 0;
+        let mut ctx_c = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let init_r10 = ctx_c.regs[10];
+        let rc_c = unsafe { prog.run_with_text(&mut ctx_c, 0, &text, &is_sys, &lookup, align_tramp).unwrap() };
+        assert_eq!(rc_c, SbpfExitCode::SyscallError);
+        assert_eq!(ctx_c.call_depth, 1);
+        assert_eq!(ctx_c.next_pc, 15);
+        assert_eq!(ctx_c.regs[10], init_r10 + 4096);
+        assert_eq!(ctx_c.frames[0].saved_r6, 0x1234);
+    }
+}

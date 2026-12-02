@@ -324,6 +324,51 @@ def matchFused2Alu (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
     checkReg d1 xd && checkReg s1 xs && checkReg t2 xt
   | _, _, _ => false
 
+/-- Match 2-instruction `sbpf_jit.rs` shift zero/sign-ext fusion (`lsh64 d, 32; rsh64/arsh64 d, 32`,
+    `lsh64 d, 48/56; rsh64 d, 48/56`). -/
+def matchFusedShiftExt2 (sb1 sb2 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
+  match sb1, sb2, xi with
+  | .alu64Imm .lsh d1 32, .alu64Imm .rsh d2 32, .movRR32 xd xs =>
+    d1 == d2 && checkReg d1 xd && xs == xd
+  | .alu64Imm .lsh d1 32, .alu64Imm .arsh d2 32, .movsx64_32 xd xs =>
+    d1 == d2 && checkReg d1 xd && xs == xd
+  | .alu64Imm .lsh d1 48, .alu64Imm .rsh d2 48, .andImm32 xd 0xFFFF =>
+    d1 == d2 && checkReg d1 xd
+  | .alu64Imm .lsh d1 56, .alu64Imm .rsh d2 56, .andImm32 xd 0xFF =>
+    d1 == d2 && checkReg d1 xd
+  | _, _, _ => false
+
+/-- Match 3-instruction `sbpf_jit.rs` copy + 32-bit zero/sign-ext fusion:
+    `mov64 d, s; lsh64 d, 32; rsh64 d, 32` → `movRR32 d, s` and
+    `mov64 d, s; lsh64 d, 32; arsh64 d, 32` → `movsx64_32 d, s`. -/
+def matchFused3ShiftExt (sb1 sb2 sb3 : Sbpf.Insn) (xi : ProdInsn) : Bool :=
+  match sb1, sb2, sb3, xi with
+  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 32, .alu64Imm .rsh d3 32, .movRR32 xd xs =>
+    d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
+  | .alu64Reg .mov d1 s1, .alu64Imm .lsh d2 32, .alu64Imm .arsh d3 32, .movsx64_32 xd xs =>
+    d1 == d2 && d1 == d3 && checkReg d1 xd && checkReg s1 xs
+  | _, _, _, _ => false
+
+/-- **Round 12 Theorem 4 (`lsh32_rsh32_zext32_exact`):**
+    `(x <<< 32) >>> 32 = x.toUInt32.toUInt64`, proving both 2-insn `lsh64 d, 32; rsh64 d, 32 -> mov32 d, d`
+    and 3-insn `mov64 d, s; lsh64 d, 32; rsh64 d, 32 -> mov32 d, s` are bit-exact for ALL `x : UInt64`! -/
+theorem lsh32_rsh32_zext32_exact (x : UInt64) :
+    ((x <<< 32) >>> 32) = x.toUInt32.toUInt64 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  change (((x.toBitVec <<< (32 : Nat)) >>> (32 : Nat))).getLsbD i =
+    ((x.toBitVec.setWidth 32).setWidth 64).getLsbD i
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  by_cases h32 : i < 32
+  · have h1 : ¬(32 + i < 32) := by omega
+    have h2 : 32 + i < 64 := by omega
+    have h3 : 32 + i - 32 = i := by omega
+    simp [h32, h1, h2, h3]
+  · have h2 : ¬(32 + i < 64) := by omega
+    simp [h32, h2]
+
 /-- Match 2-instruction V0/V1/V3 sign-extended ALU32 (`add32`/`sub32`/`mul32` → `alu32_x64; movsx64_32`). -/
 def matchSextAlu32Pair (ver : Sbpf.Version) (sb : Sbpf.Insn) (x1 x2 : ProdInsn) : Bool :=
   if ver.explicitSignExt then false
@@ -2373,6 +2418,27 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
               si := si + 1
               matched := true
       | _ => pure ()
+      if !matched && si + 2 < bodyLen && xi < endIdx then
+        let sb2 := sbpfArr[si + 1]!.2.2
+        let sb3 := sbpfArr[si + 2]!.2.2
+        if matchFused3ShiftExt sb sb2 sb3 decArr[xi]!.2.1 then
+          match sb with
+          | .alu64Reg .mov d _ =>
+            if d.toNat < 10 then
+              stackOff := stackOff.set! d.toNat none
+              if let some (cb, _, _, _) := lastMem then if cb == d.toNat then lastMem := none
+          | _ => pure ()
+          xi := xi + 1; si := si + 3; matched := true
+      if !matched && si + 1 < bodyLen && xi < endIdx then
+        let sb2 := sbpfArr[si + 1]!.2.2
+        if matchFusedShiftExt2 sb sb2 decArr[xi]!.2.1 then
+          match sb with
+          | .alu64Imm .lsh d _ =>
+            if d.toNat < 10 then
+              stackOff := stackOff.set! d.toNat none
+              if let some (cb, _, _, _) := lastMem then if cb == d.toNat then lastMem := none
+          | _ => pure ()
+          xi := xi + 1; si := si + 2; matched := true
       if !matched && si + 1 < bodyLen && xi < endIdx then
         let sb2 := sbpfArr[si + 1]!.2.2
         if matchFused2Alu sb sb2 decArr[xi]!.2.1 then

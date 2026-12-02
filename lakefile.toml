@@ -1,6 +1,6 @@
 name = "lean-svm-jit"
 version = "0.1.0"
-defaultTargets = ["LeanSvmJit", "lean-svm-jit-conformance", "lean-svm-jit-build"]
+defaultTargets = ["LeanSvmJit", "lean-svm-jit-conformance", "lean-svm-jit-build", "lean-jit-validate"]
 
 [[lean_lib]]
 name = "LeanSvmJit"
@@ -13,4 +13,9 @@ supportInterpreter = true
 [[lean_exe]]
 name = "lean-svm-jit-build"
 root = "LeanSvmJit.BuildSo"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "lean-jit-validate"
+root = "LeanSvmJit.ValidatorCli"
 supportInterpreter = true

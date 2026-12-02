@@ -731,6 +731,7 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         pc_offsets,
         dirty_pcs: Vec::with_capacity(512),
         block_entries: Vec::with_capacity(512),
+        batch_spans: Vec::with_capacity(64),
         pending_nodes: Vec::with_capacity(1024),
         sym_cache: [SymCacheEntry::EMPTY; 256],
         batch_count: 0,
@@ -745,6 +746,7 @@ fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     }
     a.dirty_pcs.clear();
     a.block_entries.clear();
+    a.batch_spans.clear();
     a.pending_nodes.clear();
     a.sym_cache.fill(SymCacheEntry::EMPTY);
     a.batch_count = 0;
@@ -2568,7 +2570,7 @@ fn scan_leaders(
                 if pc + 1 < num_slots {
                     set_bit(leaders, pc + 1);
                 }
-            } else if opc == 0x8d || opc == 0x95 {
+            } else if opc == 0x8d || opc == 0x95 || opc == 0x9d {
                 if pc + 1 < num_slots {
                     set_bit(leaders, pc + 1);
                 }
@@ -2817,7 +2819,7 @@ fn compute_root_reachable(
                 }
             }
         };
-        if opc == 0x95 {
+        if opc == 0x95 || opc == 0x9d {
             continue;
         }
         if opc == 0x05 {
@@ -6972,8 +6974,8 @@ fn emit_sbpf_insn(
             (1, true)
         }
 
-        // ---- EXIT ----
-        0x95 => {
+        // ---- EXIT / sBPF v3 RETURN (`0x9d`) ----
+        0x95 | 0x9d => {
             let bump_r10 = !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0;
             match e.callee_body_kind {
                 CalleeFrameKind::PureLeaf => {
@@ -11396,7 +11398,7 @@ fn classify_cold_block(
             }
             return ColdBlockKind::Normal;
         }
-        if opc == 0x95 && steps < 6 {
+        if (opc == 0x95 || opc == 0x9d) && steps < 6 {
             return ColdBlockKind::EarlyExit;
         }
         if opc == 0x85 {
@@ -11439,6 +11441,9 @@ struct LazySbpfArena {
     dirty_pcs: Vec<usize>,
     /// `(arena_rel_hot_off, start_pc, insn_count)` strictly increasing by `arena_rel_hot_off`.
     block_entries: Vec<(u32, u32, u32)>,
+    /// Per-batch `(batch_start, batch_hot_end, batch_total_end)` arena-relative offsets (used by
+    /// the Lean 4 translation validator to bound each batch's hot/cold regions cleanly).
+    batch_spans: Vec<(u32, u32, u32)>,
     /// Flat intrusive linked-list nodes `(caller_arena_rel_off, next_tagged_head)`.
     pending_nodes: Vec<(u32, u32)>,
     /// 4 KB L1-resident direct-mapped cache `(hash -> syscall target | internal pc | unresolved)`.
@@ -12252,6 +12257,10 @@ impl LazySbpfArena {
             self.batch_count += 1;
 
             let batch_base_off = (dst_addr - arena_base) as u32;
+            let batch_hot_end = batch_base_off + (e.hot.len() as u32);
+            let batch_total_end = batch_hot_end + (e.cold.len() as u32);
+            self.batch_spans
+                .push((batch_base_off, batch_hot_end, batch_total_end));
             for &(local_off, b_start, insn_cnt) in &e.block_entries {
                 self.block_entries
                     .push((batch_base_off + local_off, b_start, insn_cnt));
@@ -12309,6 +12318,7 @@ impl LazySbpfArena {
                 }
                 self.dirty_pcs.clear();
                 self.block_entries.clear();
+                self.batch_spans.clear();
                 self.pending_nodes.clear();
                 self.compile_region_batch(
                     cfg,
@@ -13368,7 +13378,7 @@ impl SbpfCompiledProgram {
             if e.has_pending_warm_stubs() && sb_end > start_pc {
                 let last_pc = sb_end - 1;
                 let last_opc = text[last_pc * 8];
-                let can_flush = if last_opc == 0x95 {
+                let can_flush = if last_opc == 0x95 || last_opc == 0x9d {
                     true
                 } else if last_opc == 0x05 {
                     let o16 = i16::from_le_bytes([text[last_pc * 8 + 2], text[last_pc * 8 + 3]]);
@@ -14404,6 +14414,91 @@ impl SbpfCompiledProgram {
                 other => return Ok(other),
             }
         }
+    }
+
+    /// Export a self-contained line-based verification artifact of the ACTUAL emitted x86-64
+    /// machine code (for either `Eager` or `LazyArena` mode) for the Lean 4 Verified Translation
+    /// Validator (`lean-jit-validate`). Zero runtime overhead in normal execution paths.
+    #[doc(hidden)]
+    pub fn export_validation_artifact(&self, text: &[u8]) -> Option<String> {
+        use std::fmt::Write as _;
+
+        fn push_hex(out: &mut String, bytes: &[u8]) {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.reserve(bytes.len() * 2);
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+
+        let ver_num: u32 = match self.cfg.version {
+            Version::V0 => 0,
+            Version::V1 => 1,
+            Version::V2 => 2,
+            Version::V3 => 3,
+            Version::V4 => 4,
+        };
+
+        let mut out = String::with_capacity(text.len() * 2 + 4096);
+        let _ = writeln!(out, "version={ver_num}");
+        let _ = writeln!(out, "num_slots={}", self.num_slots);
+
+        if let Some(unit) = self.eager_unit.as_ref() {
+            let code = unit.code_bytes();
+            let _ = writeln!(out, "mode=eager");
+            let _ = writeln!(out, "used_bytes={}", code.len());
+            let _ = writeln!(out, "code_bytes={}", code.len());
+            let _ = writeln!(out, "hot_len={}", unit.hot_len);
+            out.push_str("sbpf_hex=");
+            push_hex(&mut out, text);
+            out.push('\n');
+            out.push_str("x64_hex=");
+            push_hex(&mut out, code);
+            out.push('\n');
+            for &(bo, sp, ic) in &unit.block_entries {
+                let _ = writeln!(out, "block={bo},{sp},{ic}");
+            }
+            for (pc, &off) in unit.pc_offsets.iter().enumerate() {
+                if off != 0 {
+                    let _ = writeln!(out, "pc_off={pc},{off}");
+                }
+            }
+            return Some(out);
+        }
+
+        let guard = self.lazy_arena.lock().ok()?;
+        let lazy = guard.as_ref()?;
+        let used = lazy.arena.used_bytes();
+        let code_bytes = lazy.arena.code_bytes();
+        let base = lazy.arena.base_addr();
+        if base == 0 || used == 0 {
+            return None;
+        }
+        let code = unsafe { std::slice::from_raw_parts(base as *const u8, used) };
+        let _ = writeln!(out, "mode=lazy");
+        let _ = writeln!(out, "used_bytes={used}");
+        let _ = writeln!(out, "code_bytes={code_bytes}");
+        let _ = writeln!(out, "hot_len={used}");
+        out.push_str("sbpf_hex=");
+        push_hex(&mut out, text);
+        out.push('\n');
+        out.push_str("x64_hex=");
+        push_hex(&mut out, code);
+        out.push('\n');
+        for &(bs, bhe, bte) in &lazy.batch_spans {
+            let _ = writeln!(out, "batch_span={bs},{bhe},{bte}");
+        }
+        for &(bo, sp, ic) in &lazy.block_entries {
+            let _ = writeln!(out, "block={bo},{sp},{ic}");
+        }
+        for (pc, slot) in lazy.pc_offsets.iter().enumerate() {
+            let off = slot.load(std::sync::atomic::Ordering::Acquire);
+            if (off as i32) > 0 {
+                let _ = writeln!(out, "pc_off={pc},{off}");
+            }
+        }
+        Some(out)
     }
 }
 

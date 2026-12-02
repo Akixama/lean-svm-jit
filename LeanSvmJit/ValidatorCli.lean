@@ -1,0 +1,60 @@
+/-
+  LeanSvmJit.ValidatorCli
+  =======================
+
+  Zero-dependency CLI executable (`lean-jit-validate`) wrapping the kernel-verified
+  Translation Validator (`LeanSvmJit.TranslationValidator`).
+
+  Usage:
+    lean-jit-validate <artifact-file>
+    lean-jit-validate --stdin
+
+  Exit codes:
+    0 : PASS (prints machine-readable `OK mode=... version=... blocks=... insns=... pure_alu=... semantic_verified=... coverage=...%`)
+    1 : FAIL (prints specific error tag e.g. `ERR_HEADER_BOUNDS`, `ERR_HEADER_CU`,
+              `ERR_X64_DECODE`, `ERR_UNRESOLVED_FIXUP`, `ERR_RBP_CLOBBER`,
+              `ERR_V3_RETURN_CLASSIFICATION`, `ERR_CFG_FALLTHROUGH`, `ERR_CFG_TARGET`,
+              `ERR_SEMANTIC_BLOCK`)
+    2 : Usage / IO error
+-/
+
+import LeanSvmJit.TranslationValidator
+
+open LeanSvmJit.TranslationValidator
+
+def runValidateText (content : String) : IO UInt32 := do
+  match parseArtifact content with
+  | .error e =>
+    IO.eprintln e
+    return 1
+  | .ok art =>
+    match validateArtifact art with
+    | .error e =>
+      IO.eprintln e
+      return 1
+    | .ok rep =>
+      let pct : Nat :=
+        if rep.pureAluBlocks == 0 then 100
+        else (rep.semanticVerifiedBlocks * 100) / rep.pureAluBlocks
+      let totalPct : Nat :=
+        if rep.blocksTotal == 0 then 100
+        else (rep.semanticVerifiedBlocks * 100) / rep.blocksTotal
+      IO.println s!"OK mode={rep.mode} version={rep.version} blocks={rep.blocksTotal} insns={rep.insnsTotal} pure_alu={rep.pureAluBlocks} semantic_verified={rep.semanticVerifiedBlocks} pure_alu_cov={pct}% total_semantic_cov={totalPct}%"
+      return 0
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["--stdin"] =>
+    let stdin ← IO.getStdin
+    let content ← stdin.readToEnd
+    runValidateText content
+  | [path] =>
+    try
+      let content ← IO.FS.readFile path
+      runValidateText content
+    catch e =>
+      IO.eprintln s!"ERR_IO: {e}"
+      return 2
+  | _ =>
+    IO.eprintln "Usage: lean-jit-validate <artifact-file> | --stdin"
+    return 2

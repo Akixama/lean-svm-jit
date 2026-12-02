@@ -15,3 +15,6 @@ import LeanSvmJit.AgaveDirectMapProofs
 import LeanSvmJit.SyscallAndEpochTlbProofs
 import LeanSvmJit.AdversarialProofs
 import LeanSvmJit.Conformance
+import LeanSvmJit.X64Decoder
+import LeanSvmJit.TranslationValidator
+import LeanSvmJit.LazyArenaConcurrency

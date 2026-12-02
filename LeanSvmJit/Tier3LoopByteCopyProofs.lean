@@ -576,4 +576,85 @@ theorem early_exit_blk1_iv_cu_exact (iters k1 k2 : Nat) :
     rw [Nat.add_mul, Nat.one_mul, Nat.add_assoc]
   omega
 
+/-- **Round 13 Theorem 1 (`early_exit_bounded_blk1_iv_trip_and_cu_exact`):**
+    In a 2-block early-exit-bounded loop (`k1` insns in Block 1 with `non_stack_mem_blk1 = 0`,
+    `k2` insns in Block 2, `ctrl_iv` incremented by `step > 0` once in Block 1 before the early-exit
+    `Jcc`, e.g. `spl_token` `memcmp` at `jup6[2] pc=11080..11088`), let `ivEff = iv0 + step`.
+    1. For `UpperLt` / `SignedUpperLt` (`ivEff < bound`), `nBlk2 = (bound - 1 - ivEff) / step + 1 ≥ 1`
+       is the exact maximum number of Block-2 executions: every `t < nBlk2` satisfies
+       `ivEff + t * step < bound`, while `t = nBlk2` satisfies `bound ≤ ivEff + nBlk2 * step`
+       (firing the early exit before Block 2!).
+    2. For `UpperLe` / `SignedUpperLe` (`ivEff ≤ bound`), `nBlk2 = (bound - ivEff) / step + 1 ≥ 1`
+       satisfies `ivEff + t * step ≤ bound` for all `t < nBlk2` and `bound < ivEff + nBlk2 * step`!
+    3. Across BOTH exit paths, the preheader CU bound `nBlk2 * (k1 + k2) + k1` upper-bounds every
+       normal exit `(iters + 1) * (k1 + k2)` (for `iters < nBlk2`) AND equals the exact final
+       early-exit deferred CU `(nBlk2 + 1) * (k1 + k2) - k2`! -/
+theorem early_exit_bounded_blk1_iv_trip_and_cu_exact
+    (iv0 step bound k1 k2 : Nat) (hStep : step > 0) :
+    (∀ (_ : iv0 + step < bound),
+      let ivEff := iv0 + step
+      let nBlk2 := (bound - 1 - ivEff) / step + 1
+      1 ≤ nBlk2 ∧
+      (∀ t, t < nBlk2 → ivEff + t * step < bound) ∧
+      bound ≤ ivEff + nBlk2 * step ∧
+      (∀ iters, iters < nBlk2 → (iters + 1) * (k1 + k2) ≤ nBlk2 * (k1 + k2) + k1) ∧
+      (nBlk2 + 1) * (k1 + k2) - k2 = nBlk2 * (k1 + k2) + k1) ∧
+    (∀ (_ : iv0 + step ≤ bound),
+      let ivEff := iv0 + step
+      let nBlk2 := (bound - ivEff) / step + 1
+      1 ≤ nBlk2 ∧
+      (∀ t, t < nBlk2 → ivEff + t * step ≤ bound) ∧
+      bound < ivEff + nBlk2 * step ∧
+      (∀ iters, iters < nBlk2 → (iters + 1) * (k1 + k2) ≤ nBlk2 * (k1 + k2) + k1) ∧
+      (nBlk2 + 1) * (k1 + k2) - k2 = nBlk2 * (k1 + k2) + k1) := by
+  refine ⟨?_, ?_⟩
+  · intro hLt
+    dsimp only
+    have hDivMod : step * ((bound - 1 - (iv0 + step)) / step) +
+        (bound - 1 - (iv0 + step)) % step = bound - 1 - (iv0 + step) :=
+      Nat.div_add_mod (bound - 1 - (iv0 + step)) step
+    have hModLt : (bound - 1 - (iv0 + step)) % step < step := Nat.mod_lt _ hStep
+    refine ⟨Nat.succ_le_succ (Nat.zero_le _), ?_, ?_, ?_, ?_⟩
+    · intro t ht
+      have htLe : t ≤ (bound - 1 - (iv0 + step)) / step := Nat.le_of_lt_succ ht
+      have hMul : t * step ≤ ((bound - 1 - (iv0 + step)) / step) * step :=
+        Nat.mul_le_mul_right step htLe
+      have hComm : ((bound - 1 - (iv0 + step)) / step) * step =
+          step * ((bound - 1 - (iv0 + step)) / step) := Nat.mul_comm _ _
+      omega
+    · have hMul : ((bound - 1 - (iv0 + step)) / step + 1) * step =
+          step * ((bound - 1 - (iv0 + step)) / step) + step := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+      omega
+    · intro iters hIt
+      have hLe : iters + 1 ≤ (bound - 1 - (iv0 + step)) / step + 1 := Nat.succ_le_of_lt hIt
+      have hMul : (iters + 1) * (k1 + k2) ≤ ((bound - 1 - (iv0 + step)) / step + 1) * (k1 + k2) :=
+        Nat.mul_le_mul_right (k1 + k2) hLe
+      omega
+    · exact (early_exit_blk1_iv_cu_exact ((bound - 1 - (iv0 + step)) / step + 1) k1 k2).2
+  · intro hLe
+    dsimp only
+    have hDivMod : step * ((bound - (iv0 + step)) / step) +
+        (bound - (iv0 + step)) % step = bound - (iv0 + step) :=
+      Nat.div_add_mod (bound - (iv0 + step)) step
+    have hModLt : (bound - (iv0 + step)) % step < step := Nat.mod_lt _ hStep
+    refine ⟨Nat.succ_le_succ (Nat.zero_le _), ?_, ?_, ?_, ?_⟩
+    · intro t ht
+      have htLe : t ≤ (bound - (iv0 + step)) / step := Nat.le_of_lt_succ ht
+      have hMul : t * step ≤ ((bound - (iv0 + step)) / step) * step :=
+        Nat.mul_le_mul_right step htLe
+      have hComm : ((bound - (iv0 + step)) / step) * step =
+          step * ((bound - (iv0 + step)) / step) := Nat.mul_comm _ _
+      omega
+    · have hMul : ((bound - (iv0 + step)) / step + 1) * step =
+          step * ((bound - (iv0 + step)) / step) + step := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+      omega
+    · intro iters hIt
+      have hLe : iters + 1 ≤ (bound - (iv0 + step)) / step + 1 := Nat.succ_le_of_lt hIt
+      have hMul : (iters + 1) * (k1 + k2) ≤ ((bound - (iv0 + step)) / step + 1) * (k1 + k2) :=
+        Nat.mul_le_mul_right (k1 + k2) hLe
+      omega
+    · exact (early_exit_blk1_iv_cu_exact ((bound - (iv0 + step)) / step + 1) k1 k2).2
+
 end LeanSvmJit.Tier3LoopByteCopyProofs

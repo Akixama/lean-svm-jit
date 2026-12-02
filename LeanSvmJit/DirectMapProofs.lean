@@ -549,12 +549,12 @@ private theorem fixed_slot_addr (ctxPtr vmAddr : UInt64) (hLt : vmAddr >>> 32 < 
   exact u64_ofNat_add 7488 (32 * (vmAddr >>> 32).toNat)
 
 private theorem l1_slot_addr (ctxPtr vmAddr : UInt64) :
-    ((((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63) <<< 5) + ctxPtr +
+    (((vmAddr >>> 20) &&& 63) <<< 5) + ctxPtr +
       Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt) =
     ctxPtr + UInt64.ofNat (3384 + 32 * tlbBucket vmAddr) := by
   have hSext : Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt) = 3384 := by decide
   rw [hSext]
-  let idx := ((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63
+  let idx := (vmAddr >>> 20) &&& 63
   have hLt : idx.toNat < 64 := Nat.lt_succ_of_le (u64_and_63_le _)
   change (idx <<< 5) + ctxPtr + 3384 = ctxPtr + UInt64.ofNat (3384 + 32 * idx.toNat)
   rw [u64_shl5_eq_mul32 idx hLt, u64_add_comm3]
@@ -1070,9 +1070,9 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
   have hLenStage  : (if isStore then 11 else 18) + 52 = if isStore then 63 else 70 := by
     cases isStore <;> rfl
   have hLenS1Rest : (encodeInsns b.s1_restore).length = 10 := by cases w <;> cases isStore <;> rfl
-  have hLenS2Hash : (encodeInsns [.movRR64 .rcx .rax, .shrImm64 .rcx 20, .movRR64 .rdx .rax,
-      .shrImm64 .rdx 28, .xorRR64 .rcx .rdx, .andImm64 .rcx TLB_MASK,
-      .shlImm64 .rcx 5, .addRR64 .rcx .r15]).length = 31 := rfl
+  have hLenS2Hash : (encodeInsns [.movRR64 .rcx .rax, .shrImm64 .rcx 20,
+      .andImm64 .rcx TLB_MASK,
+      .shlImm64 .rcx 5, .addRR64 .rcx .r15]).length = 21 := rfl
   have hLenS3Hash : (encodeInsns [.load64 .rdx .rcx CTX_TLB_OFF, .addRR64 .rax .rdx,
       .movRR64 .rcx .rax, .shrImm64 .rcx 7, .movRR64 .rdx .rax,
       .shrImm64 .rdx 13, .xorRR64 .rcx .rdx, .andImm64 .rcx TLB_MASK,
@@ -1080,7 +1080,7 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
   have hLenS4Miss : (encodeInsns b.s4_miss).length = 16 := by cases w <;> cases isStore <;> rfl
   let stageBytes : Nat := if isStore then 63 else 70
   let acctOff : Nat := 14 + 6 + 7 + stageBytes + 10
-  let l2Off   : Nat := acctOff + 31 + stageBytes
+  let l2Off   : Nat := acctOff + 21 + stageBytes
   let slowOff : Nat := l2Off + 41 + stageBytes
   let totalBytes : Nat := slowOff + 16 + 5
 
@@ -1134,8 +1134,8 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
               st'.mem = st.mem ∧ (∀ r : Sbpf.Reg, st'.regs (mapReg r) = st.regs (mapReg r)) := by
     intro stA hRipA hRaxA hRspA hR15A hMemA hGuestA
     let l1Hash : List X64.Insn := [
-      .movRR64 .rcx .rax, .shrImm64 .rcx 20, .movRR64 .rdx .rax, .shrImm64 .rdx 28,
-      .xorRR64 .rcx .rdx, .andImm64 .rcx TLB_MASK, .shlImm64 .rcx 5, .addRR64 .rcx .r15
+      .movRR64 .rcx .rax, .shrImm64 .rcx 20,
+      .andImm64 .rcx TLB_MASK, .shlImm64 .rcx 5, .addRR64 .rcx .r15
     ]
     let l2Hash : List X64.Insn := [
       .load64 .rdx .rcx CTX_TLB_OFF, .addRR64 .rax .rdx,
@@ -1200,9 +1200,8 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
     -- Execute `l1Hash`
     have hSextMask : Int64.toUInt64 (Int64.ofInt TLB_MASK.toInt) = 63 := by decide
     have hShift20 : ((20 : UInt8).toUInt64 &&& 63) = 20 := by decide
-    have hShift28 : ((28 : UInt8).toUInt64 &&& 63) = 28 := by decide
     have hShift5  : ((5 : UInt8).toUInt64 &&& 63) = 5 := by decide
-    let rcxL1 : UInt64 := ((((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63) <<< 5) + ctxPtr
+    let rcxL1 : UInt64 := (((vmAddr >>> 20) &&& 63) <<< 5) + ctxPtr
     have hSeqL1Hash : ∃ stL1, execSeq stA l1Hash = .ok stL1 ∧
         stL1.regs .rax = vmAddr ∧ stL1.regs .rcx = rcxL1 ∧
         stL1.regs .rsp = st.regs .rsp ∧ stL1.regs .r15 = ctxPtr ∧ stL1.mem = st.mem ∧
@@ -1210,19 +1209,19 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
       refine ⟨_, rfl, ?_, ?_, ?_, ?_, ?_, ?_⟩
       all_goals
         simp only [MachineState.setReg, hRaxA, hRspA, hR15A, hMemA,
-          hSextMask, hShift20, hShift28, hShift5, rcxL1, x64_reg_beq_iff]
+          hSextMask, hShift20, hShift5, rcxL1, x64_reg_beq_iff]
         try rfl
       · intro r
         have hD := mapReg_disjoint_runtime r
-        simp [hD.2.1, hD.2.2.1, hGuestA r]
+        simp [hD.2.1, hGuestA r]
     rcases hSeqL1Hash with ⟨stL1, hSeqL1, hRaxL1, hRcxL1, hRspL1, hR15L1, hMemL1, hGuestL1⟩
-    have hLenL1H : (encodeInsns l1Hash).length = 31 := hLenS2Hash
+    have hLenL1H : (encodeInsns l1Hash).length = 21 := hLenS2Hash
     have ⟨hExecL1Hash, hRipL1⟩ := execCode_linear_seq codeBase code acctOff l1Hash _ stA stL1
       hRipA (by rw [hLenL1H]; dsimp only [acctOff, stageBytes]; cases isStore <;> (simp only [Bool.false_eq_true, ↓reduceIte]; omega))
       (by simpa [List.append_assoc] using hCodeParts)
-      (by intro i hi; simp [l1Hash] at hi; rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl)
+      (by intro i hi; simp [l1Hash] at hi; rcases hi with rfl | rfl | rfl | rfl | rfl <;> rfl)
       hSeqL1
-    have hDropL1Stage : code.drop (acctOff + 31) = encodeInsns l1StageInsns ++
+    have hDropL1Stage : code.drop (acctOff + 21) = encodeInsns l1StageInsns ++
         (encodeInsns l2Hash ++ encodeInsns l2StageInsns ++ encodeInsns b.s4_miss ++ X64.encodeInsn b.s4_jmp_miss) := by
       rw [drop_add_eq, hCodeParts, ← hLenL1H]
       simp only [List.append_assoc]
@@ -1233,9 +1232,9 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
         (dm.tlb.l1 (tlbBucket vmAddr)) := by
       rw [hMemL1, hRcxL1, l1_slot_addr]
       exact hInv.l1Mem (tlbBucket vmAddr) hL1IdxLt
-    have hRipL1' : stL1.rip = codeBase + UInt64.ofNat (acctOff + 31) := by
+    have hRipL1' : stL1.rip = codeBase + UInt64.ofNat (acctOff + 21) := by
       rw [hLenL1H] at hRipL1; exact hRipL1
-    have hStageL1 := execCode_mem_resolve_stage codeBase code (acctOff + 31)
+    have hStageL1 := execCode_mem_resolve_stage codeBase code (acctOff + 21)
       CTX_TLB_OFF (by decide) w isStore (dm.tlb.l1 (tlbBucket vmAddr)) vmAddr retAddr _ stL1
       hRipL1' hRaxL1 hL1Entry (by rw [hMemL1, hRspL1]; exact hRetSlot)
       (by dsimp only [acctOff, stageBytes]; cases isStore <;> (simp only [Bool.false_eq_true, ↓reduceIte]; omega))
@@ -1270,7 +1269,7 @@ theorem emitted_mem_resolve_helper_exec_sound_and_exact
       -- Execute `l2Hash` (which first restores `rax = (vmAddr - l1.vaddr) + l1.vaddr = vmAddr`!)
       have hDropL2 : code.drop l2Off = encodeInsns l2Hash ++
           (encodeInsns l2StageInsns ++ encodeInsns b.s4_miss ++ X64.encodeInsn b.s4_jmp_miss) := by
-        have : l2Off = (acctOff + 31) + (encodeInsns l1StageInsns).length := by
+        have : l2Off = (acctOff + 21) + (encodeInsns l1StageInsns).length := by
           simp only [l2Off, hStageL1Len]
         rw [this, drop_add_eq, hDropL1Stage, List.drop_left]
         simp only [List.append_assoc]
@@ -2436,24 +2435,24 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
     apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq; have := rsp0.toBitVec.isLt; simp [BitVec.toNat_add, BitVec.toNat_sub]; omega
   have hAdd8_8 : (rsp0 - 8) + 8 = rsp0 := u64_sub_add_cancel rsp0 8
 
-  -- Concrete offsets inside `emitLoopResolveRegionHelper` (total 397 bytes!)
+  -- Concrete offsets inside `emitLoopResolveRegionHelper` (total 387 bytes!)
   -- prologue (15B): 0..15
   -- fixedPrefix (14B) + jae 97 (6B): 15..35
   -- fixedAddr (7B) + fixedCheck (90B): 35..132
-  -- l1Hash (31B) + l1Check (90B): 132..253
-  -- l2Hash (31B) + l2Check (90B): 253..374
-  -- missBlock (10B): 374..384
-  -- hitBlock  (13B): 384..397
+  -- l1Hash (21B) + l1Check (90B): 132..243
+  -- l2Hash (31B) + l2Check (90B): 243..364
+  -- missBlock (10B): 364..374
+  -- hitBlock  (13B): 374..387
   let prologue : List X64.Insn := [
     .pushReg .rbx, .pushReg .r12, .pushReg .r13,
     .movRR64 .rbx .rax, .movRR64 .r12 .rcx, .movRR64 .r13 .rdx
   ]
   let fixedPrefix : List X64.Insn := [.movRR64 .rcx .rbx, .shrImm64 .rcx 32, .cmpImm64 .rcx 4]
   let fixedAddr : List X64.Insn := [.shlImm64 .rcx 5, .addRR64 .rcx .r15]
-  let fixedCheck := buildLoopCheckEntry CTX_FIXED_REGIONS_OFF 252
+  let fixedCheck := buildLoopCheckEntry CTX_FIXED_REGIONS_OFF 242
   let l1Hash : List X64.Insn := [
-    .movRR64 .rcx .rbx, .shrImm64 .rcx 20, .movRR64 .rdx .rbx, .shrImm64 .rdx 28,
-    .xorRR64 .rcx .rdx, .andImm64 .rcx TLB_MASK, .shlImm64 .rcx 5, .addRR64 .rcx .r15
+    .movRR64 .rcx .rbx, .shrImm64 .rcx 20,
+    .andImm64 .rcx TLB_MASK, .shlImm64 .rcx 5, .addRR64 .rcx .r15
   ]
   let l1Check := buildLoopCheckEntry CTX_TLB_OFF 131
   let l2Hash : List X64.Insn := [
@@ -2470,7 +2469,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
     dsimp only [fixedCheck, buildLoopCheckEntry]
     simp only [encodeInsns_append, encodeInsns_cons, List.length_append,
       encodeInsn_jccRel32_len, encodeInsn_jmpRel32_len]; rfl
-  have hLenL1H  : (encodeInsns l1Hash).length = 31 := rfl
+  have hLenL1H  : (encodeInsns l1Hash).length = 21 := rfl
   have hLenL1C  : (encodeInsns l1Check).length = 90 := by
     dsimp only [l1Check, buildLoopCheckEntry]
     simp only [encodeInsns_append, encodeInsns_cons, List.length_append,
@@ -2491,9 +2490,9 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       l1Hash, l1Check, l2Hash, l2Check, missBlock, hitBlock,
       encodeInsns_append, encodeInsns_singleton, List.append_assoc]
 
-  -- Helper: finish from `hitBlock` (off 384) or `missBlock` (off 374) restoring `r13, r12, rbx` and `ret`!
+  -- Helper: finish from `hitBlock` (off 374) or `missBlock` (off 364) restoring `r13, r12, rbx` and `ret`!
   have hFinishHit : ∀ (stH : MachineState) (bias : UInt64),
-      stH.rip = codeBase + UInt64.ofNat 384 →
+      stH.rip = codeBase + UInt64.ofNat 374 →
       stH.regs .rdx = bias →
       stH.regs .rsp = rsp0 - 24 →
       stH.regs .r15 = ctxPtr →
@@ -2506,11 +2505,11 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
         st'.regs .rsp = rsp0 + 8 ∧ st'.regs .r15 = ctxPtr ∧
         (∀ r : Sbpf.Reg, st'.regs (mapReg r) = st.regs (mapReg r)) := by
     intro stH bias hRipH hRdxH hRspH hR15H hMemH hOtherH
-    have hDropHit : code.drop 384 = encodeInsns [.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx] ++ X64.encodeInsn .ret := by
+    have hDropHit : code.drop 374 = encodeInsns [.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx] ++ X64.encodeInsn .ret := by
       have hPre : (encodeInsns prologue ++ encodeInsns fixedPrefix ++ X64.encodeInsn (.jccRel32 .ae 97) ++
           encodeInsns fixedAddr ++ encodeInsns fixedCheck ++
           encodeInsns l1Hash ++ encodeInsns l1Check ++
-          encodeInsns l2Hash ++ encodeInsns l2Check ++ encodeInsns missBlock).length = 384 := by
+          encodeInsns l2Hash ++ encodeInsns l2Check ++ encodeInsns missBlock).length = 374 := by
         simp only [List.length_append, hLenPro, hLenFP, encodeInsn_jccRel32_len, hLenFA, hLenFC,
           hLenL1H, hLenL1C, hLenL2H, hLenL2C, hLenMiss]
       rw [hCodeSplit, ← hPre, List.drop_left]
@@ -2525,15 +2524,15 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       have hL4 : (X64.encodeInsn (.popReg .rbx)).length = 2 := rfl
       simp [execSeq, X64.execInsn, stP, MachineState.setReg, hRspH, hMemH, hR3, hR2, hR1, rsp0,
         hAdd24_8, hAdd16_8, hAdd8_8, hL1, hL2, hL3, hL4, x64_reg_beq_iff]
-    have ⟨hEP, hRipP⟩ := execCode_linear_seq codeBase code 384 [.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx] _
+    have ⟨hEP, hRipP⟩ := execCode_linear_seq codeBase code 374 [.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx] _
       stH stP hRipH (by decide) hDropHit (by intro i hi; simp at hi; rcases hi with rfl | rfl | rfl | rfl <;> rfl) hSeqP
     have hLHitPre : (encodeInsns [.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx]).length = 12 := rfl
-    have hDropRet : code.drop 396 = X64.encodeInsn .ret ++ [] := by
-      have : (396 : Nat) = 384 + 12 := rfl
+    have hDropRet : code.drop 386 = X64.encodeInsn .ret ++ [] := by
+      have : (386 : Nat) = 374 + 12 := rfl
       rw [this, drop_add_eq, hDropHit, ← hLHitPre, List.drop_left, List.append_nil]
-    have hRipPVal : stP.rip = codeBase + UInt64.ofNat 396 := by
+    have hRipPVal : stP.rip = codeBase + UInt64.ofNat 386 := by
       rw [hLHitPre] at hRipP; exact hRipP
-    have hStepRet := stepCode_at_off codeBase code 396 .ret [] stP hRipPVal (by omega) hDropRet
+    have hStepRet := stepCode_at_off codeBase code 386 .ret [] stP hRipPVal (by omega) hDropRet
     refine ⟨{ stP.setReg .rsp (rsp0 + 8) with rip := retAddr }, ?_, rfl, ?_, ?_, rfl, ?_, ?_⟩
     · change execCode codeBase code (([.movImm32 .rax 1, .popReg .r13, .popReg .r12, .popReg .rbx] : List X64.Insn).length + 1) stH = _
       rw [execCode_add_ok _ _ _ _ _ _ hEP]
@@ -2555,7 +2554,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
               hOtherH r hb h12 h13]
 
   have hFinishMiss : ∀ (stM : MachineState),
-      stM.rip = codeBase + UInt64.ofNat 374 →
+      stM.rip = codeBase + UInt64.ofNat 364 →
       stM.regs .rsp = rsp0 - 24 →
       stM.regs .r15 = ctxPtr →
       stM.mem = m3 →
@@ -2567,12 +2566,12 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
         st'.regs .rsp = rsp0 + 8 ∧ st'.regs .r15 = ctxPtr ∧
         (∀ r : Sbpf.Reg, st'.regs (mapReg r) = st.regs (mapReg r)) := by
     intro stM hRipM hRspM hR15M hMemM hOtherM
-    have hDropMiss : code.drop 374 = encodeInsns [.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx] ++
+    have hDropMiss : code.drop 364 = encodeInsns [.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx] ++
         (X64.encodeInsn .ret ++ encodeInsns hitBlock) := by
       have hPre : (encodeInsns prologue ++ encodeInsns fixedPrefix ++ X64.encodeInsn (.jccRel32 .ae 97) ++
           encodeInsns fixedAddr ++ encodeInsns fixedCheck ++
           encodeInsns l1Hash ++ encodeInsns l1Check ++
-          encodeInsns l2Hash ++ encodeInsns l2Check).length = 374 := by
+          encodeInsns l2Hash ++ encodeInsns l2Check).length = 364 := by
         simp only [List.length_append, hLenPro, hLenFP, encodeInsn_jccRel32_len, hLenFA, hLenFC,
           hLenL1H, hLenL1C, hLenL2H, hLenL2C]
       rw [hCodeSplit, List.append_assoc, ← hPre, List.drop_left]
@@ -2590,15 +2589,15 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       have hL4 : (X64.encodeInsn (.popReg .rbx)).length = 2 := rfl
       simp [execSeq, X64.execInsn, stP, MachineState.setReg, hRspM, hMemM, hR3, hR2, hR1, rsp0,
         hAdd24_8, hAdd16_8, hAdd8_8, hL1, hL2, hL3, hL4, x64_reg_beq_iff]
-    have ⟨hEP, hRipP⟩ := execCode_linear_seq codeBase code 374 [.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx] _
+    have ⟨hEP, hRipP⟩ := execCode_linear_seq codeBase code 364 [.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx] _
       stM stP hRipM (by decide) hDropMiss (by intro i hi; simp at hi; rcases hi with rfl | rfl | rfl | rfl <;> rfl) hSeqP
     have hLMissPre : (encodeInsns [.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx]).length = 9 := rfl
-    have hDropRet : code.drop 383 = X64.encodeInsn .ret ++ encodeInsns hitBlock := by
-      have : (383 : Nat) = 374 + 9 := rfl
+    have hDropRet : code.drop 373 = X64.encodeInsn .ret ++ encodeInsns hitBlock := by
+      have : (373 : Nat) = 364 + 9 := rfl
       rw [this, drop_add_eq, hDropMiss, ← hLMissPre, List.drop_left]
-    have hRipPVal : stP.rip = codeBase + UInt64.ofNat 383 := by
+    have hRipPVal : stP.rip = codeBase + UInt64.ofNat 373 := by
       rw [hLMissPre] at hRipP; exact hRipP
-    have hStepRet := stepCode_at_off codeBase code 383 .ret (encodeInsns hitBlock) stP hRipPVal (by omega) hDropRet
+    have hStepRet := stepCode_at_off codeBase code 373 .ret (encodeInsns hitBlock) stP hRipPVal (by omega) hDropRet
     refine ⟨{ stP.setReg .rsp (rsp0 + 8) with rip := retAddr }, ?_, rfl, ?_, rfl, ?_, ?_⟩
     · change execCode codeBase code (([.xorRR32 .rax .rax, .popReg .r13, .popReg .r12, .popReg .rbx] : List X64.Insn).length + 1) stM = _
       rw [execCode_add_ok _ _ _ _ _ _ hEP]
@@ -2694,9 +2693,8 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       rw [hSplit132, ← hPre, List.drop_left]
     have hSextMask : Int64.toUInt64 (Int64.ofInt TLB_MASK.toInt) = 63 := by decide
     have hSh20 : ((20 : UInt8).toUInt64 &&& 63) = 20 := by decide
-    have hSh28 : ((28 : UInt8).toUInt64 &&& 63) = 28 := by decide
     have hSh5  : ((5 : UInt8).toUInt64 &&& 63) = 5 := by decide
-    let rcxL1 : UInt64 := ((((loVm >>> 20) ^^^ (loVm >>> 28)) &&& 63) <<< 5) + ctxPtr
+    let rcxL1 : UInt64 := (((loVm >>> 20) &&& 63) <<< 5) + ctxPtr
     have hSeqL1H : ∃ st1, execSeq stL l1Hash = .ok st1 ∧
         st1.regs .rcx = rcxL1 ∧ st1.regs .rbx = loVm ∧ st1.regs .r12 = spanLen ∧
         st1.regs .r13 = needsWrite ∧ st1.regs .rsp = rsp0 - 24 ∧ st1.regs .r15 = ctxPtr ∧
@@ -2713,23 +2711,23 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       · simp [MachineState.setReg, hR15L, x64_reg_beq_iff]
       · simp [MachineState.setReg, hMemL]
       · intro r hb h12 h13; have hD := mapReg_disjoint_runtime r
-        simp [MachineState.setReg, x64_reg_beq_false hD.2.1, x64_reg_beq_false hD.2.2.1, hOtherL r hb h12 h13]
+        simp [MachineState.setReg, x64_reg_beq_false hD.2.1, hOtherL r hb h12 h13]
     rcases hSeqL1H with ⟨st1, hSL1H, hRcx1, hRbx1, hR121, hR131, hRsp1, hR151, hMem1, hOther1⟩
     have ⟨hEL1H, hRip1⟩ := execCode_linear_seq codeBase code 132 l1Hash _ stL st1
       hRipL (by rw [hLenL1H]; omega) hDrop132
-      (by intro i hi; simp [l1Hash] at hi; rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl) hSL1H
-    have hRip1Val : st1.rip = codeBase + UInt64.ofNat 163 := by
+      (by intro i hi; simp [l1Hash] at hi; rcases hi with rfl | rfl | rfl | rfl | rfl <;> rfl) hSL1H
+    have hRip1Val : st1.rip = codeBase + UInt64.ofNat 153 := by
       rw [hLenL1H] at hRip1; exact hRip1
-    have hDropL1C : code.drop 163 = encodeInsns l1Check ++
+    have hDropL1C : code.drop 153 = encodeInsns l1Check ++
         (encodeInsns l2Hash ++ (encodeInsns l2Check ++ (encodeInsns missBlock ++ encodeInsns hitBlock))) := by
-      have : (163 : Nat) = 132 + 31 := rfl
+      have : (153 : Nat) = 132 + 21 := rfl
       rw [this, drop_add_eq, hDrop132, ← hLenL1H, List.drop_left]
     have hL1IdxLt : tlbBucket loVm < 64 := by
       unfold tlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
     have hL1Ent : TlbEntryAt st1.mem (st1.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_TLB_OFF.toInt))
         (dm.tlb.l1 (tlbBucket loVm)) := by
       rw [hMem1, hRcx1, l1_slot_addr]; exact hInv3.l1Mem _ hL1IdxLt
-    have hL1C := execCode_loop_check_entry codeBase code 163 CTX_TLB_OFF (by decide) 131 (by omega)
+    have hL1C := execCode_loop_check_entry codeBase code 153 CTX_TLB_OFF (by decide) 131 (by omega)
       (dm.tlb.l1 (tlbBucket loVm)) loVm spanLen needsWrite _ st1
       hRip1Val hRbx1 hR121 hR131 hL1Ent (by omega) hDropL1C
     dsimp only [] at hL1C
@@ -2737,7 +2735,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
     | some hp =>
       rw [hP1] at hL1C
       rcases hL1C with ⟨s1, stH, hEC1, hRipH, hRdxH, _, _, _, hRspH, hR15H, hMemH, hGH⟩
-      have hRipHVal : stH.rip = codeBase + UInt64.ofNat 384 := by
+      have hRipHVal : stH.rip = codeBase + UInt64.ofNat 374 := by
         rw [hLenL1C] at hRipH; exact hRipH
       have ⟨st', hFH, hRest⟩ := hFinishHit stH _ hRipHVal hRdxH (by rw [hRspH, hRsp1])
         (by rw [hR15H, hR151]) (by rw [hMemH, hMem1])
@@ -2747,12 +2745,12 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
     | none =>
       rw [hP1] at hL1C
       rcases hL1C with ⟨s1, st2, hEC1, hRip2, hRbx2, hR122, hR132, hRsp2, hR152, hMem2, hG2⟩
-      have hRip2Val : st2.rip = codeBase + UInt64.ofNat 253 := by
+      have hRip2Val : st2.rip = codeBase + UInt64.ofNat 243 := by
         rw [hLenL1C] at hRip2; exact hRip2
-      -- L2 hash + check (off 253..374)
-      have hDrop253 : code.drop 253 = encodeInsns l2Hash ++ (encodeInsns l2Check ++
+      -- L2 hash + check (off 243..364)
+      have hDrop243 : code.drop 243 = encodeInsns l2Hash ++ (encodeInsns l2Check ++
           (encodeInsns missBlock ++ encodeInsns hitBlock)) := by
-        have : (253 : Nat) = 163 + 90 := rfl
+        have : (243 : Nat) = 153 + 90 := rfl
         rw [this, drop_add_eq, hDropL1C, ← hLenL1C, List.drop_left]
       have hSh7  : ((7 : UInt8).toUInt64 &&& 63) = 7 := by decide
       have hSh13 : ((13 : UInt8).toUInt64 &&& 63) = 13 := by decide
@@ -2775,20 +2773,20 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
         · intro r hb h12 h13; have hD := mapReg_disjoint_runtime r
           simp [MachineState.setReg, x64_reg_beq_false hD.2.1, x64_reg_beq_false hD.2.2.1, hG2 r, hOther1 r hb h12 h13]
       rcases hSeqL2H with ⟨st3, hSL2H, hRcx3, hRbx3, hR123, hR133, hRsp3, hR153, hMem3, hOther3⟩
-      have ⟨hEL2H, hRip3⟩ := execCode_linear_seq codeBase code 253 l2Hash _ st2 st3
-        hRip2Val (by rw [hLenL2H]; omega) hDrop253
+      have ⟨hEL2H, hRip3⟩ := execCode_linear_seq codeBase code 243 l2Hash _ st2 st3
+        hRip2Val (by rw [hLenL2H]; omega) hDrop243
         (by intro i hi; simp [l2Hash] at hi; rcases hi with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl) hSL2H
-      have hRip3Val : st3.rip = codeBase + UInt64.ofNat 284 := by
+      have hRip3Val : st3.rip = codeBase + UInt64.ofNat 274 := by
         rw [hLenL2H] at hRip3; exact hRip3
-      have hDropL2C : code.drop 284 = encodeInsns l2Check ++ (encodeInsns missBlock ++ encodeInsns hitBlock) := by
-        have : (284 : Nat) = 253 + 31 := rfl
-        rw [this, drop_add_eq, hDrop253, ← hLenL2H, List.drop_left]
+      have hDropL2C : code.drop 274 = encodeInsns l2Check ++ (encodeInsns missBlock ++ encodeInsns hitBlock) := by
+        have : (274 : Nat) = 243 + 31 := rfl
+        rw [this, drop_add_eq, hDrop243, ← hLenL2H, List.drop_left]
       have hL2IdxLt : smallTlbBucket loVm < 64 := by
         unfold smallTlbBucket; exact Nat.lt_succ_of_le (u64_and_63_le _)
       have hL2Ent : TlbEntryAt st3.mem (st3.regs .rcx + Int64.toUInt64 (Int64.ofInt CTX_SMALL_TLB_OFF.toInt))
           (dm.tlb.l2 (smallTlbBucket loVm)) := by
         rw [hMem3, hRcx3, l2_slot_addr]; exact hInv3.l2Mem _ hL2IdxLt
-      have hL2C := execCode_loop_check_entry codeBase code 284 CTX_SMALL_TLB_OFF (by decide) 10 (by omega)
+      have hL2C := execCode_loop_check_entry codeBase code 274 CTX_SMALL_TLB_OFF (by decide) 10 (by omega)
         (dm.tlb.l2 (smallTlbBucket loVm)) loVm spanLen needsWrite _ st3
         hRip3Val hRbx3 hR123 hR133 hL2Ent (by omega) hDropL2C
       dsimp only [] at hL2C
@@ -2796,7 +2794,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       | some hp =>
         rw [hP2] at hL2C
         rcases hL2C with ⟨s2, stH, hEC2, hRipH, hRdxH, _, _, _, hRspH, hR15H, hMemH, hGH⟩
-        have hRipHVal : stH.rip = codeBase + UInt64.ofNat 384 := by
+        have hRipHVal : stH.rip = codeBase + UInt64.ofNat 374 := by
           rw [hLenL2C] at hRipH; exact hRipH
         have ⟨st', hFH, hRest⟩ := hFinishHit stH _ hRipHVal hRdxH (by rw [hRspH, hRsp3])
           (by rw [hR15H, hR153]) (by rw [hMemH, hMem3])
@@ -2808,7 +2806,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
       | none =>
         rw [hP2] at hL2C
         rcases hL2C with ⟨s2, stM, hEC2, hRipM, _, _, _, hRspM, hR15M, hMemM, hGM⟩
-        have hRipMVal : stM.rip = codeBase + UInt64.ofNat 374 := by
+        have hRipMVal : stM.rip = codeBase + UInt64.ofNat 364 := by
           rw [hLenL2C] at hRipM; exact hRipM
         have ⟨st', hFM, hRest⟩ := hFinishMiss stM hRipMVal (by rw [hRspM, hRsp3])
           (by rw [hR15M, hR153]) (by rw [hMemM, hMem3])
@@ -2889,7 +2887,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
         (dm.fixedRegions (loVm >>> 32).toNat) := by
       change TlbEntryAt m3 ((((loVm >>> 32) <<< 5) + ctxPtr) + Int64.toUInt64 (Int64.ofInt CTX_FIXED_REGIONS_OFF.toInt)) _
       rw [fixed_slot_addr ctxPtr loVm hFix]; exact hInv3.fixedMem _ hFix
-    have hFC := execCode_loop_check_entry codeBase code 42 CTX_FIXED_REGIONS_OFF (by decide) 252 (by omega)
+    have hFC := execCode_loop_check_entry codeBase code 42 CTX_FIXED_REGIONS_OFF (by decide) 242 (by omega)
       (dm.fixedRegions (loVm >>> 32).toNat) loVm spanLen needsWrite _ stF1
       hRipF1Val (by simp [stF1, stF0, stFP, stPro, MachineState.setReg, x64_reg_beq_iff])
       (by simp [stF1, stF0, stFP, stPro, MachineState.setReg, x64_reg_beq_iff])
@@ -2904,7 +2902,7 @@ theorem emitted_loop_resolve_region_helper_exec_sound_and_exact
     | some hp =>
       rw [hPF] at hFC; simp only [Option.map_some]
       rcases hFC with ⟨sf, stH, hEFC, hRipH, hRdxH, _, _, _, hRspH, hR15H, hMemH, hGH⟩
-      have hRipHVal : stH.rip = codeBase + UInt64.ofNat 384 := by
+      have hRipHVal : stH.rip = codeBase + UInt64.ofNat 374 := by
         rw [hLenFC] at hRipH; exact hRipH
       have ⟨st', hFH, hR1, hR2, hR3, hR4, hR5, hR6⟩ := hFinishHit stH _ hRipHVal hRdxH
         hRspH hR15H hMemH (fun r hb h12 h13 => by rw [hGH r, hOtherF1 r hb h12 h13])

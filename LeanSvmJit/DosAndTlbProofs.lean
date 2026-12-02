@@ -88,9 +88,9 @@ def TlbEntry.probe (e : TlbEntry) (isStore : Bool) (vmAddr width : UInt64) : Opt
     else if off > lim - width then none
     else some (e.hostPtr + off)
 
-/-- Level-1 bucket index (`((va >>> 20) ^^^ (va >>> 28)) &&& 63`). -/
+/-- Level-1 bucket index (`(va >>> 20) &&& 63`, Pass 24A). -/
 def tlbBucket (vmAddr : UInt64) : Nat :=
-  (((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63).toNat
+  ((vmAddr >>> 20) &&& 63).toNat
 
 /-- Level-2 bucket index (`((va >>> 7) ^^^ (va >>> 13)) &&& 63`). -/
 def smallTlbBucket (vmAddr : UInt64) : Nat :=

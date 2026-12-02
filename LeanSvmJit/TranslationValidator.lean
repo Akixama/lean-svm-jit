@@ -3334,6 +3334,7 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
   let mut activeRax : Option (Nat × Int × Bool) := none
   let mut activeRdx : Option (Nat × Int × Bool) := none
   let mut pushedRax : Option (Nat × Int × Bool) := none
+  let mut savedRcx  : Option (Nat × Int × Bool) := none
   let mut bypassDepth : Nat := 0
   while k < decArr.size do
     let (ioff, xi, _) := decArr[k]!
@@ -3344,6 +3345,8 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
       if slowTgt ≥ usedBytes then
         throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} RCE slow target {slowTgt} >= used_bytes={usedBytes}"
       foundRce := true
+      -- Generic `LBL_RCE_RESOLVE_{R,W}` (`bias == 0`) clobbers `Rcx`; specialized (`bias < 0`) preserves `Rcx`!
+      if bias == 0 then savedRcx := none
       activeRax := some (span, bias, isW)
       k := nextK
       continue
@@ -3363,8 +3366,21 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
         activeRax := pushedRax
         pushedRax := none
         if bypassDepth > 0 then bypassDepth := bypassDepth - 1
+    | .movRR64 .rcx .rax =>
+      if activeRax.isSome then
+        savedRcx := activeRax
+        activeRax := none
+      else
+        savedRcx := none
+    | .movRR64 .rdx .rcx =>
+      if savedRcx.isSome then
+        activeRdx := savedRcx
+        savedRcx := none
+      else
+        activeRdx := none
     | .callRel32 _ | .callReg _ | .callMem64 _ _ | .jmpRel32 _ | .ret =>
       activeRax := none
+      savedRcx := none
       if bypassDepth == 0 then activeRdx := none
     | _ =>
       if let some (base, disp, w, isStore) := memAccessMeta xi then
@@ -3385,6 +3401,7 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
       if let some wr := prodWrittenReg? xi then
         if wr == .rax then activeRax := none
         if wr == .rdx then activeRdx := none
+        if wr == .rcx then savedRcx := none
     k := k + 1
   return foundRce
 

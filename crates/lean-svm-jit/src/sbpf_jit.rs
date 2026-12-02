@@ -67,10 +67,13 @@ pub struct TlbEntry {
 }
 
 /// Level-1 bucket index for large regions (`rodata`, `stack`, `heap`, and 1 MiB+ direct-mapped
-/// accounts at arbitrary unaligned offsets): `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63`.
+/// accounts at arbitrary unaligned offsets): `(vm_addr >> 20) & 63`.
+/// Pass 24A: Bit-exact identical to `((vm_addr >> 20) ^ (vm_addr >> 28)) & 63` across the entire
+/// 256 MiB Solana `MM_INPUT_START` window `[0x4_0000_0000, 0x4_0FFF_FFFF)` (since `(va >> 28) & 63 == 0`),
+/// while cutting 2 instructions and 3 serial rotate-xor dependency cycles from every L1 TLB hit!
 #[inline]
 pub const fn tlb_bucket(vm_addr: u64) -> usize {
-    (((vm_addr >> 20) ^ (vm_addr >> 28)) as usize) & (TLB_SIZE - 1)
+    ((vm_addr >> 20) as usize) & (TLB_SIZE - 1)
 }
 
 /// Level-2 bucket index for small direct-mapped accounts (< 64 KiB, e.g., 165-byte SPL Token
@@ -363,31 +366,55 @@ const LBL_RCE_W_63: u32 = 64;
 const LBL_RCE_W_71: u32 = 65;
 const LBL_RCE_W_87: u32 = 66;
 const LBL_RCE_DEOPT_RIP: u32 = 67;
-const NUM_GLOBAL_LBLS: usize = 68;
+const LBL_RCE_R_2: u32 = 68;
+const LBL_RCE_R_3: u32 = 69;
+const LBL_RCE_R_5: u32 = 70;
+const LBL_RCE_R_16: u32 = 71;
+const LBL_RCE_R_41: u32 = 72;
+const LBL_RCE_R_42: u32 = 73;
+const LBL_RCE_R_95: u32 = 74;
+const LBL_RCE_R_4095: u32 = 75;
+const LBL_RCE_W_32: u32 = 76;
+const LBL_RCE_W_33: u32 = 77;
+const LBL_RCE_W_42: u32 = 78;
+const LBL_RCE_W_51: u32 = 79;
+const NUM_GLOBAL_LBLS: usize = 80;
 
 /// Return the specialized `Rcx`-preserving RCE helper label for common Rust/Anchor/Borsh ABI
-/// object spans (`span_m1 ∈ {7, 11, 15, 23, 31, 39, 47, 55, 63, 71, 87}`), or `None` for generic.
+/// object spans (Pass 20A + Pass 21B + Pass 24B), or `None` for generic `LBL_RCE_RESOLVE_{R,W}`.
 #[inline(always)]
 fn specialized_rce_helper(span_m1: u32, is_store: bool) -> Option<u32> {
     match (is_store, span_m1) {
+        (false, 2) => Some(LBL_RCE_R_2),
+        (false, 3) => Some(LBL_RCE_R_3),
+        (false, 5) => Some(LBL_RCE_R_5),
         (false, 7) => Some(LBL_RCE_R_7),
         (false, 11) => Some(LBL_RCE_R_11),
         (false, 15) => Some(LBL_RCE_R_15),
+        (false, 16) => Some(LBL_RCE_R_16),
         (false, 23) => Some(LBL_RCE_R_23),
         (false, 31) => Some(LBL_RCE_R_31),
         (false, 39) => Some(LBL_RCE_R_39),
+        (false, 41) => Some(LBL_RCE_R_41),
+        (false, 42) => Some(LBL_RCE_R_42),
         (false, 47) => Some(LBL_RCE_R_47),
         (false, 55) => Some(LBL_RCE_R_55),
         (false, 63) => Some(LBL_RCE_R_63),
         (false, 71) => Some(LBL_RCE_R_71),
         (false, 87) => Some(LBL_RCE_R_87),
+        (false, 95) => Some(LBL_RCE_R_95),
+        (false, 4095) => Some(LBL_RCE_R_4095),
         (true, 7) => Some(LBL_RCE_W_7),
         (true, 11) => Some(LBL_RCE_W_11),
         (true, 15) => Some(LBL_RCE_W_15),
         (true, 23) => Some(LBL_RCE_W_23),
         (true, 31) => Some(LBL_RCE_W_31),
+        (true, 32) => Some(LBL_RCE_W_32),
+        (true, 33) => Some(LBL_RCE_W_33),
         (true, 39) => Some(LBL_RCE_W_39),
+        (true, 42) => Some(LBL_RCE_W_42),
         (true, 47) => Some(LBL_RCE_W_47),
+        (true, 51) => Some(LBL_RCE_W_51),
         (true, 55) => Some(LBL_RCE_W_55),
         (true, 63) => Some(LBL_RCE_W_63),
         (true, 71) => Some(LBL_RCE_W_71),
@@ -4441,14 +4468,11 @@ fn emit_mem_resolve_helper_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool)
         X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
     ]);
 
-    // 2. Level-1 64-entry account software TLB (`((va>>20)^(va>>28)) & 63`).
+    // 2. Level-1 64-entry account software TLB (`(va>>20) & 63`, Pass 24A).
     e.define_hot(acct_tlb_lbl);
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rcx, 20),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 28),
-        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
         X64Insn::AndImm64(Reg::Rcx, TLB_MASK),
         X64Insn::ShlImm64(Reg::Rcx, 5),
         X64Insn::AddRR64(Reg::Rcx, Reg::R15),
@@ -4592,14 +4616,11 @@ fn emit_loop_resolve_region_helper_hot(e: &mut FastEmitter) {
     ]);
     emit_check_entry(e, CTX_FIXED_REGIONS_OFF, try_l1);
 
-    // 2. L1 account TLB `((lo_vm >> 20) ^ (lo_vm >> 28)) & 63`
+    // 2. L1 account TLB `(lo_vm >> 20) & 63` (Pass 24A)
     e.define_hot(try_l1);
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rbx),
         X64Insn::ShrImm64(Reg::Rcx, 20),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rbx),
-        X64Insn::ShrImm64(Reg::Rdx, 28),
-        X64Insn::XorRR64(Reg::Rcx, Reg::Rdx),
         X64Insn::AndImm64(Reg::Rcx, TLB_MASK),
         X64Insn::ShlImm64(Reg::Rcx, 5),
         X64Insn::AddRR64(Reg::Rcx, Reg::R15),
@@ -4662,16 +4683,16 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     let l2_miss_undo_lbl = e.fresh_local();
     let slow_miss_lbl = e.fresh_local();
 
-    // 1. Non-account direct dispatch (`vm_addr >> 27 < 128` <=> `vm_addr >> 32 < 4`).
-    //    `rdx & 0x60` directly produces `(vm_addr >> 32) << 5` as SIB index against `R15`!
+    // 1. Non-account direct dispatch (`vm_addr >> 32 < 4`, Pass 24A: 4B `cmp rdx, 4`!).
+    //    `shl rdx, 5` produces `(vm_addr >> 32) * 32` as SIB index against `R15`!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
-        X64Insn::CmpImm64(Reg::Rdx, 128),
+        X64Insn::ShrImm64(Reg::Rdx, 32),
+        X64Insn::CmpImm64(Reg::Rdx, 4),
     ]);
     e.jcc_hot(Cond::Ae, acct_tlb_lbl);
     e.emit_hot_all(&[
-        X64Insn::AndImm64(Reg::Rdx, 0x60),
+        X64Insn::ShlImm64(Reg::Rdx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     if width_i32 == 1 {
@@ -4699,19 +4720,14 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, -(width_i32 - 1)));
     }
     e.define_hot(fixed_miss_lbl);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
-    ]);
+    e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
 
-    // 2. Level-1 64-entry account software TLB (`((va>>15)^(va>>23)) & 0x7E0`; Rdx = va >> 27; 0 Rcx clobber!).
+    // 2. Level-1 64-entry account software TLB (`((va>>15) & 0x7E0) == ((va>>20) & 63) * 32`,
+    //    Pass 24A: 3 insns vs 5, zero `ror`/`rol` serial dependency on `Rax`, 0 `Rcx` clobber!).
     e.define_hot(acct_tlb_lbl);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 4),
-        X64Insn::Ror64Imm(Reg::Rax, 15),
-        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::Rol64Imm(Reg::Rax, 15),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 15),
         X64Insn::AndImm64(Reg::Rdx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
     ]);
@@ -4800,15 +4816,15 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let l1_miss = e.fresh_local();
     let miss_lbl = e.fresh_local();
 
-    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 push/pop!
+    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 push/pop, 4B `cmp rcx, 4` (Pass 24A)!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rcx, 27),
-        X64Insn::CmpImm64(Reg::Rcx, 128),
+        X64Insn::ShrImm64(Reg::Rcx, 32),
+        X64Insn::CmpImm64(Reg::Rcx, 4),
     ]);
     e.jcc_hot(Cond::Ae, try_l1);
     e.emit_hot_all(&[
-        X64Insn::AndImm64(Reg::Rcx, 0x60),
+        X64Insn::ShlImm64(Reg::Rcx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -4827,23 +4843,14 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     e.define_hot(fixed_miss_undo);
     e.emit_hot(X64Insn::SubRR64(Reg::Rdx, Reg::Rax));
     e.define_hot(fixed_miss);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
-        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rcx, 27),
-    ]);
+    e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF));
 
-    // 2. L1 account TLB (`Rcx = lo_vm >> 27`; 0 push/pop via bit-exact `ror`/`rol` hash AND
-    //    1-branch wrap-free bounds check proved in `Tier2RceLeafProofs.rce_l1_span_m1_bounds_exact`:
-    //    - Empty/RO slot (`len == 0`): `cmp 0, rdx; jbe` ALWAYS rejects for all `rdx : u64`.
-    //    - Valid account slot (`len > 0`, `vaddr >= 0x4_0000_0000`): `rax = lo_vm - vaddr <= 2^64 - 1 - 0x4_0000_0000`,
-    //      so `rax + (span_len - 1)` NEVER wraps `u64` since `span_len - 1 <= 0x3FFF_FFFE < 0x4_0000_0000`!)
+    // 2. L1 account TLB (Pass 24A: 3-insn `(lo_vm >> 15) & 0x7E0`, zero `ror`/`rol` dependency,
+    //    AND 1-branch wrap-free bounds check proved in `Tier2RceLeafProofs.rce_l1_span_m1_bounds_exact`).
     e.define_hot(try_l1);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rcx, 4),
-        X64Insn::Ror64Imm(Reg::Rax, 15),
-        X64Insn::XorRR64(Reg::Rcx, Reg::Rax),
-        X64Insn::Rol64Imm(Reg::Rax, 15),
+        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rcx, 15),
         X64Insn::AndImm64(Reg::Rcx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
     ]);
@@ -4900,7 +4907,7 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
 /// - Miss: jumps to shared `LBL_RCE_MISS_RET` (`Rax = 0`, `ZF = 1`).
 /// Formally proved in `Tier2RceLeafProofs.r20_rce_specialized_span_shifted_ptr_exact`.
 fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: i32, lbl: u32) {
-    debug_assert!(span_m1 >= 0 && span_m1 <= 127);
+    debug_assert!(span_m1 >= 0 && span_m1 <= 0x3FFF_FFFE);
     e.define_hot(lbl);
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
@@ -4912,15 +4919,15 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     let l1_miss_undo = e.fresh_local();
     let l1_miss = e.fresh_local();
 
-    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 Rcx clobber!
+    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 Rcx clobber, 4B `cmp rdx, 4` (Pass 24A)!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
-        X64Insn::CmpImm64(Reg::Rdx, 128),
+        X64Insn::ShrImm64(Reg::Rdx, 32),
+        X64Insn::CmpImm64(Reg::Rdx, 4),
     ]);
     e.jcc_hot(Cond::Ae, try_l1);
     e.emit_hot_all(&[
-        X64Insn::AndImm64(Reg::Rdx, 0x60),
+        X64Insn::ShlImm64(Reg::Rdx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -4937,19 +4944,13 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     e.define_hot(fixed_miss_undo);
     e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
     e.define_hot(fixed_miss);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
-    ]);
+    e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
 
-    // 2. L1 account TLB (`Rdx = lo_vm >> 27`): 16 insns, 0 Rcx clobber!
+    // 2. L1 account TLB (Pass 24A: 3-insn `(lo_vm >> 15) & 0x7E0`, 14 insns total, 0 Rcx clobber!).
     e.define_hot(try_l1);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 4),
-        X64Insn::Ror64Imm(Reg::Rax, 15),
-        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::Rol64Imm(Reg::Rax, 15),
+        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShrImm64(Reg::Rdx, 15),
         X64Insn::AndImm64(Reg::Rdx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
     ]);
@@ -5152,24 +5153,36 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         X64Insn::Ret,
     ]);
     for &(is_store, span_m1, lbl) in &[
+        (false, 2, LBL_RCE_R_2),
+        (false, 3, LBL_RCE_R_3),
+        (false, 5, LBL_RCE_R_5),
         (false, 7, LBL_RCE_R_7),
         (false, 11, LBL_RCE_R_11),
         (false, 15, LBL_RCE_R_15),
+        (false, 16, LBL_RCE_R_16),
         (false, 23, LBL_RCE_R_23),
         (false, 31, LBL_RCE_R_31),
         (false, 39, LBL_RCE_R_39),
+        (false, 41, LBL_RCE_R_41),
+        (false, 42, LBL_RCE_R_42),
         (false, 47, LBL_RCE_R_47),
         (false, 55, LBL_RCE_R_55),
         (false, 63, LBL_RCE_R_63),
         (false, 71, LBL_RCE_R_71),
         (false, 87, LBL_RCE_R_87),
+        (false, 95, LBL_RCE_R_95),
+        (false, 4095, LBL_RCE_R_4095),
         (true, 7, LBL_RCE_W_7),
         (true, 11, LBL_RCE_W_11),
         (true, 15, LBL_RCE_W_15),
         (true, 23, LBL_RCE_W_23),
         (true, 31, LBL_RCE_W_31),
+        (true, 32, LBL_RCE_W_32),
+        (true, 33, LBL_RCE_W_33),
         (true, 39, LBL_RCE_W_39),
+        (true, 42, LBL_RCE_W_42),
         (true, 47, LBL_RCE_W_47),
+        (true, 51, LBL_RCE_W_51),
         (true, 55, LBL_RCE_W_55),
         (true, 63, LBL_RCE_W_63),
         (true, 71, LBL_RCE_W_71),
@@ -11648,7 +11661,9 @@ fn emit_block_body(
 
                 let has_stack_alias = win.stack_alias_min < win.stack_alias_max;
                 let (rax_bias, rdx_bias, rcx_preserved) = if win.base_r2 != 0xFF {
-                    // 2-base RCE: resolve `base_r2` -> `Push(Rax)`, resolve `base_r` -> `Rax`, `Pop(Rdx)`!
+                    // 2-base RCE: resolve `base_r2`, save in `Rcx` (Pass 24C: zero stack traffic +
+                    // 0 `PopReg` in cold deopt when `!rcx_is_host_r10` and base_r preserves `Rcx`!)
+                    // or `Push(Rax)`/`Pop(Rdx)`, resolve `base_r` -> `Rax`!
                     let const_span2 = (win.max_end2 - win.min_off2) as u32;
                     let mut rcx_ok = true;
                     if has_stack_alias && win.needs_write2 {
@@ -11673,31 +11688,49 @@ fn emit_block_body(
                         &mut slow0_patches,
                         &mut slow0_cnt,
                     );
-                    e.emit_hot(X64Insn::PushReg(Reg::Rax));
-                    if has_stack_alias && win.needs_write {
-                        emit_rce_stack_disjoint(
+                    let use_rcx_save = !e.rcx_is_host_r10
+                        && !(has_stack_alias && win.needs_write)
+                        && specialized_rce_helper(const_span - 1, win.needs_write).is_some();
+                    if use_rcx_save {
+                        e.emit_hot(X64Insn::MovRR64(Reg::Rcx, Reg::Rax));
+                        let (b1, _p1) = emit_rce_check(
                             e,
                             win.base_r,
                             win.min_off,
                             const_span,
-                            win.stack_alias_min,
-                            win.stack_alias_max,
+                            win.needs_write,
+                            &mut slow0_patches,
+                            &mut slow0_cnt,
+                        );
+                        e.emit_hot(X64Insn::MovRR64(Reg::Rdx, Reg::Rcx));
+                        (b1, b2, false)
+                    } else {
+                        e.emit_hot(X64Insn::PushReg(Reg::Rax));
+                        if has_stack_alias && win.needs_write {
+                            emit_rce_stack_disjoint(
+                                e,
+                                win.base_r,
+                                win.min_off,
+                                const_span,
+                                win.stack_alias_min,
+                                win.stack_alias_max,
+                                &mut slow1_patches,
+                                &mut slow1_cnt,
+                            );
+                            rcx_ok = false;
+                        }
+                        let (b1, p1) = emit_rce_check(
+                            e,
+                            win.base_r,
+                            win.min_off,
+                            const_span,
+                            win.needs_write,
                             &mut slow1_patches,
                             &mut slow1_cnt,
                         );
-                        rcx_ok = false;
+                        e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+                        (b1, b2, rcx_ok && p1 && p2)
                     }
-                    let (b1, p1) = emit_rce_check(
-                        e,
-                        win.base_r,
-                        win.min_off,
-                        const_span,
-                        win.needs_write,
-                        &mut slow1_patches,
-                        &mut slow1_cnt,
-                    );
-                    e.emit_hot(X64Insn::PopReg(Reg::Rdx));
-                    (b1, b2, rcx_ok && p1 && p2)
                 } else {
                     let mut rcx_ok = true;
                     if has_stack_alias && win.needs_write {
@@ -19513,24 +19546,36 @@ impl SbpfCompiledProgram {
             (LBL_RCE_RESOLVE_R, "RCE_RESOLVE_R"),
             (LBL_RCE_RESOLVE_W, "RCE_RESOLVE_W"),
             (LBL_RCE_MISS_RET, "RCE_MISS_RET"),
+            (LBL_RCE_R_2, "RCE_R_2"),
+            (LBL_RCE_R_3, "RCE_R_3"),
+            (LBL_RCE_R_5, "RCE_R_5"),
             (LBL_RCE_R_7, "RCE_R_7"),
             (LBL_RCE_R_11, "RCE_R_11"),
             (LBL_RCE_R_15, "RCE_R_15"),
+            (LBL_RCE_R_16, "RCE_R_16"),
             (LBL_RCE_R_23, "RCE_R_23"),
             (LBL_RCE_R_31, "RCE_R_31"),
             (LBL_RCE_R_39, "RCE_R_39"),
+            (LBL_RCE_R_41, "RCE_R_41"),
+            (LBL_RCE_R_42, "RCE_R_42"),
             (LBL_RCE_R_47, "RCE_R_47"),
             (LBL_RCE_R_55, "RCE_R_55"),
             (LBL_RCE_R_63, "RCE_R_63"),
             (LBL_RCE_R_71, "RCE_R_71"),
             (LBL_RCE_R_87, "RCE_R_87"),
+            (LBL_RCE_R_95, "RCE_R_95"),
+            (LBL_RCE_R_4095, "RCE_R_4095"),
             (LBL_RCE_W_7, "RCE_W_7"),
             (LBL_RCE_W_11, "RCE_W_11"),
             (LBL_RCE_W_15, "RCE_W_15"),
             (LBL_RCE_W_23, "RCE_W_23"),
             (LBL_RCE_W_31, "RCE_W_31"),
+            (LBL_RCE_W_32, "RCE_W_32"),
+            (LBL_RCE_W_33, "RCE_W_33"),
             (LBL_RCE_W_39, "RCE_W_39"),
+            (LBL_RCE_W_42, "RCE_W_42"),
             (LBL_RCE_W_47, "RCE_W_47"),
+            (LBL_RCE_W_51, "RCE_W_51"),
             (LBL_RCE_W_55, "RCE_W_55"),
             (LBL_RCE_W_63, "RCE_W_63"),
             (LBL_RCE_W_71, "RCE_W_71"),
@@ -20684,24 +20729,36 @@ impl SbpfCompiledProgram {
                 ("push_r6r7r8", LBL_PUSH_R6R7R8_HELPER),
                 ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
                 ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+                ("rce_r_2", LBL_RCE_R_2),
+                ("rce_r_3", LBL_RCE_R_3),
+                ("rce_r_5", LBL_RCE_R_5),
                 ("rce_r_7", LBL_RCE_R_7),
                 ("rce_r_11", LBL_RCE_R_11),
                 ("rce_r_15", LBL_RCE_R_15),
+                ("rce_r_16", LBL_RCE_R_16),
                 ("rce_r_23", LBL_RCE_R_23),
                 ("rce_r_31", LBL_RCE_R_31),
                 ("rce_r_39", LBL_RCE_R_39),
+                ("rce_r_41", LBL_RCE_R_41),
+                ("rce_r_42", LBL_RCE_R_42),
                 ("rce_r_47", LBL_RCE_R_47),
                 ("rce_r_55", LBL_RCE_R_55),
                 ("rce_r_63", LBL_RCE_R_63),
                 ("rce_r_71", LBL_RCE_R_71),
                 ("rce_r_87", LBL_RCE_R_87),
+                ("rce_r_95", LBL_RCE_R_95),
+                ("rce_r_4095", LBL_RCE_R_4095),
                 ("rce_w_7", LBL_RCE_W_7),
                 ("rce_w_11", LBL_RCE_W_11),
                 ("rce_w_15", LBL_RCE_W_15),
                 ("rce_w_23", LBL_RCE_W_23),
                 ("rce_w_31", LBL_RCE_W_31),
+                ("rce_w_32", LBL_RCE_W_32),
+                ("rce_w_33", LBL_RCE_W_33),
                 ("rce_w_39", LBL_RCE_W_39),
+                ("rce_w_42", LBL_RCE_W_42),
                 ("rce_w_47", LBL_RCE_W_47),
+                ("rce_w_51", LBL_RCE_W_51),
                 ("rce_w_55", LBL_RCE_W_55),
                 ("rce_w_63", LBL_RCE_W_63),
                 ("rce_w_71", LBL_RCE_W_71),
@@ -20779,24 +20836,36 @@ impl SbpfCompiledProgram {
             ("push_r6r7r8", LBL_PUSH_R6R7R8_HELPER),
             ("trap_unsupported", LBL_TRAP_UNSUPPORTED),
             ("trap_call_outside", LBL_TRAP_CALL_OUTSIDE),
+            ("rce_r_2", LBL_RCE_R_2),
+            ("rce_r_3", LBL_RCE_R_3),
+            ("rce_r_5", LBL_RCE_R_5),
             ("rce_r_7", LBL_RCE_R_7),
             ("rce_r_11", LBL_RCE_R_11),
             ("rce_r_15", LBL_RCE_R_15),
+            ("rce_r_16", LBL_RCE_R_16),
             ("rce_r_23", LBL_RCE_R_23),
             ("rce_r_31", LBL_RCE_R_31),
             ("rce_r_39", LBL_RCE_R_39),
+            ("rce_r_41", LBL_RCE_R_41),
+            ("rce_r_42", LBL_RCE_R_42),
             ("rce_r_47", LBL_RCE_R_47),
             ("rce_r_55", LBL_RCE_R_55),
             ("rce_r_63", LBL_RCE_R_63),
             ("rce_r_71", LBL_RCE_R_71),
             ("rce_r_87", LBL_RCE_R_87),
+            ("rce_r_95", LBL_RCE_R_95),
+            ("rce_r_4095", LBL_RCE_R_4095),
             ("rce_w_7", LBL_RCE_W_7),
             ("rce_w_11", LBL_RCE_W_11),
             ("rce_w_15", LBL_RCE_W_15),
             ("rce_w_23", LBL_RCE_W_23),
             ("rce_w_31", LBL_RCE_W_31),
+            ("rce_w_32", LBL_RCE_W_32),
+            ("rce_w_33", LBL_RCE_W_33),
             ("rce_w_39", LBL_RCE_W_39),
+            ("rce_w_42", LBL_RCE_W_42),
             ("rce_w_47", LBL_RCE_W_47),
+            ("rce_w_51", LBL_RCE_W_51),
             ("rce_w_55", LBL_RCE_W_55),
             ("rce_w_63", LBL_RCE_W_63),
             ("rce_w_71", LBL_RCE_W_71),

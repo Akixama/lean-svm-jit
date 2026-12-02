@@ -187,9 +187,6 @@ def buildMemResolveBlocks (w : MemWidth) (isStore : Bool) (missTargetOff : Int32
   let s2_probe : List X64.Insn := [
     .movRR64 .rcx .rax,
     .shrImm64 .rcx 20,
-    .movRR64 .rdx .rax,
-    .shrImm64 .rdx 28,
-    .xorRR64 .rcx .rdx,
     .andImm64 .rcx TLB_MASK,
     .shlImm64 .rcx 5,
     .addRR64 .rcx .r15,
@@ -268,10 +265,10 @@ def buildMemResolveBlocks (w : MemWidth) (isStore : Bool) (missTargetOff : Int32
 
   -- Total byte length up to and including `s4_jmp_miss`:
   -- Stage 1: 14+6+7+stageLen+10 = 37+stageLen
-  -- Stage 2: 31+stageLen
+  -- Stage 2: 21+stageLen (Pass 24A single-shift L1 hash)
   -- Stage 3: 41+stageLen
   -- Stage 4: 16+5 = 21
-  let totalLen : Int := 130 + 3 * stageLen
+  let totalLen : Int := 120 + 3 * stageLen
   let s4_rel_miss : Int32 := Int32.ofInt (missTargetOff.toInt - totalLen)
 
   { s1_prefix
@@ -394,9 +391,6 @@ def emitLoopResolveRegionHelper : List X64.Insn :=
   let l1Hash : List X64.Insn := [
     .movRR64 .rcx .rbx,
     .shrImm64 .rcx 20,
-    .movRR64 .rdx .rbx,
-    .shrImm64 .rdx 28,
-    .xorRR64 .rcx .rdx,
     .andImm64 .rcx TLB_MASK,
     .shlImm64 .rcx 5,
     .addRR64 .rcx .r15
@@ -411,7 +405,7 @@ def emitLoopResolveRegionHelper : List X64.Insn :=
     .shlImm64 .rcx 5,
     .addRR64 .rcx .r15
   ]
-  let fixedCheck := buildLoopCheckEntry CTX_FIXED_REGIONS_OFF 252
+  let fixedCheck := buildLoopCheckEntry CTX_FIXED_REGIONS_OFF 242
   prologue ++
   fixedPrefix ++ [.jccRel32 .ae 97] ++
   fixedAddr ++ fixedCheck ++

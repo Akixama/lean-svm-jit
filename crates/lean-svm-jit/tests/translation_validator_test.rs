@@ -411,17 +411,11 @@ fn validator_accepts_real_mainnet_lazy_arena_execution() {
         regs[1] = 0x4_0000_0000;
         regs[10] = 0x2_0000_0000 + 4096;
         let mut ctx = SbpfJitContext::new_for_invoke(50_000, 0, &regs);
-        ctx.fixed_regions[0] = TlbEntry {
+        ctx.fixed_regions[1] = TlbEntry {
             vaddr: loaded.rodata_vaddr,
             read_len: rodata.len() as u64,
             write_len: 0,
             host_ptr: rodata.as_mut_ptr() as u64,
-        };
-        ctx.fixed_regions[1] = TlbEntry {
-            vaddr: 0x3_0000_0000,
-            read_len: heap.len() as u64,
-            write_len: heap.len() as u64,
-            host_ptr: heap.as_mut_ptr() as u64,
         };
         ctx.fixed_regions[2] = TlbEntry {
             vaddr: 0x2_0000_0000,
@@ -430,18 +424,18 @@ fn validator_accepts_real_mainnet_lazy_arena_execution() {
             host_ptr: stack.as_mut_ptr() as u64,
         };
         ctx.fixed_regions[3] = TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
+        ctx.tlb[tlb_bucket(0x4_0000_0000)] = TlbEntry {
             vaddr: 0x4_0000_0000,
             read_len: input.len() as u64,
             write_len: input.len() as u64,
             host_ptr: input.as_mut_ptr() as u64,
         };
-        ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
-        for r in ctx.fixed_regions {
-            if r.read_len > 0 {
-                let b = tlb_bucket(r.vaddr);
-                ctx.tlb[b] = r;
-            }
-        }
         let _ec = unsafe {
             prog.run_with_text_resolved_syscalls(
                 &mut ctx,
@@ -1671,35 +1665,31 @@ fn runtime_validator_lazy_synthetic_and_mainnet_pump_jup() {
         regs[1] = 0x4_0000_0000;
         regs[10] = 0x2_0000_0000 + 4096;
         let mut ctx = SbpfJitContext::new_for_invoke(50_000, 0, &regs);
-        ctx.fixed_regions[0] = TlbEntry {
+        ctx.fixed_regions[1] = TlbEntry {
             vaddr: loaded.rodata_vaddr,
             read_len: rodata.len() as u64,
             write_len: 0,
             host_ptr: rodata.as_mut_ptr() as u64,
         };
-        ctx.fixed_regions[1] = TlbEntry {
-            vaddr: 0x3_0000_0000,
-            read_len: heap.len() as u64,
-            write_len: heap.len() as u64,
-            host_ptr: heap.as_mut_ptr() as u64,
-        };
         ctx.fixed_regions[2] = TlbEntry {
-            vaddr: 0x4_0000_0000,
-            read_len: input.len() as u64,
-            write_len: input.len() as u64,
-            host_ptr: input.as_mut_ptr() as u64,
-        };
-        ctx.fixed_regions[3] = TlbEntry {
             vaddr: 0x2_0000_0000,
             read_len: stack.len() as u64,
             write_len: stack.len() as u64,
             host_ptr: stack.as_mut_ptr() as u64,
         };
+        ctx.fixed_regions[3] = TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
         ctx.stack_bias = (stack.as_mut_ptr() as u64).wrapping_sub(0x2_0000_0000);
-        for r in ctx.fixed_regions {
-            let b = tlb_bucket(r.vaddr);
-            ctx.tlb[b] = r;
-        }
+        ctx.tlb[tlb_bucket(0x4_0000_0000)] = TlbEntry {
+            vaddr: 0x4_0000_0000,
+            read_len: input.len() as u64,
+            write_len: input.len() as u64,
+            host_ptr: input.as_mut_ptr() as u64,
+        };
         let res = unsafe {
             prog.run_with_text(
                 &mut ctx,

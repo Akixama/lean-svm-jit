@@ -1009,4 +1009,112 @@ theorem r23_rce_deopt_rip_cu_and_state_exact {Reg : Type}
   · omega
   · funext r; exact hScratchPreservesGuest guestRegs r
 
+/-- **Round 24 Theorem 1 (`r24_l1_tlb_hash_shift15_mask_exact`):**
+    Soundness of Pass 24A single-shift L1 software TLB hash (`mov rdx, rax; shr rdx, 15; and rdx, 0x7E0`):
+    1. For EVERY 64-bit address `vmAddr`, `((vmAddr >>> 15) &&& 0x7E0).toNat = 32 * ((vmAddr >>> 20) &&& 63).toNat`,
+       producing the exact 32-byte-scaled SIB byte offset into `ctx.tlb[0..64]` without `ror`/`xor`/`rol`.
+    2. Across the entire 256 MiB Solana `MM_INPUT_START` account segment `[0x4_0000_0000, 0x4_1000_0000)`,
+       `(vmAddr >>> 28) &&& 63 = 0`, so `(vmAddr >>> 20) &&& 63` is bit-for-bit identical to the legacy
+       XOR hash `((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& 63`. -/
+theorem r24_l1_tlb_hash_shift15_mask_exact (vmAddr : UInt64) :
+    ((vmAddr >>> 15) &&& (0x7E0 : UInt64)).toNat = 32 * ((vmAddr >>> 20) &&& (63 : UInt64)).toNat ∧
+    (0x400000000 ≤ vmAddr.toNat → vmAddr.toNat < 0x410000000 →
+      ((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& (63 : UInt64) = (vmAddr >>> 20) &&& (63 : UInt64)) := by
+  constructor
+  · have hA : ((vmAddr >>> 15) &&& (0x7E0 : UInt64)).toNat = (vmAddr.toNat / 2 ^ 15) &&& 2016 := by
+      simp [UInt64.toNat_and, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    have hB : ((vmAddr >>> 20) &&& (63 : UInt64)).toNat = (vmAddr.toNat / 2 ^ 20) &&& 63 := by
+      simp [UInt64.toNat_and, UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+    rw [hA, hB]
+    have hDiv : vmAddr.toNat / 2 ^ 20 = (vmAddr.toNat / 2 ^ 15) / 32 := by
+      rw [Nat.div_div_eq_div_mul]
+    rw [hDiv]
+    have hMod64 : ∀ n : Nat, n &&& 63 = n % 64 := fun n => by
+      have := Nat.and_two_pow_sub_one_eq_mod n 6; simpa using this
+    have hAnd2016 : ∀ n : Nat, n &&& 2016 = 32 * ((n / 32) % 64) := by
+      intro n
+      have h2016 : (2016 : Nat) = 63 <<< 5 := rfl
+      have hMul : 32 * ((n / 32) % 64) = ((n >>> 5) &&& 63) <<< 5 := by
+        rw [Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow, hMod64]; omega
+      rw [h2016, hMul]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      simp only [Nat.testBit_and, Nat.testBit_shiftLeft, Nat.testBit_shiftRight]
+      by_cases hi : 5 ≤ i
+      · have hSub : 5 + (i - 5) = i := by omega
+        simp [hi, hSub]
+      · simp [hi]
+    rw [hAnd2016, hMod64]
+  · intro hLo hHi
+    have hSh28 : (vmAddr >>> 28).toNat = 64 := by
+      have h1 : (vmAddr >>> 28).toNat = vmAddr.toNat / 2 ^ 28 := by
+        simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+      rw [h1]; omega
+    have hXor : (((vmAddr >>> 20) ^^^ (vmAddr >>> 28)) &&& (63 : UInt64)).toNat =
+        ((vmAddr >>> 20) &&& (63 : UInt64)).toNat := by
+      simp only [UInt64.toNat_and, UInt64.toNat_xor, hSh28]
+      apply Nat.eq_of_testBit_eq
+      intro i
+      simp only [Nat.testBit_and, Nat.testBit_xor]
+      match i with
+      | 0 | 1 | 2 | 3 | 4 | 5 => simp [Nat.testBit]
+      | k + 6 =>
+        have hPow : 63 < 2 ^ (k + 6) := by
+          have hGe : 2 ^ 6 ≤ 2 ^ (k + 6) := Nat.pow_le_pow_right (by omega) (by omega)
+          omega
+        have h63 : Nat.testBit 63 (k + 6) = false := Nat.testBit_lt_two_pow hPow
+        simp [h63]
+    exact UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq hXor)
+
+/-- **Round 24 Theorem 2 (`r24_fixed_shr32_cmp4_exact`):**
+    Soundness of Pass 24A compact Fixed-region dispatch (`shr rdx, 32; cmp rdx, 4; jae; shl rdx, 5`):
+    `(vmAddr >>> 32) < 4` iff `vmAddr < 4 * 2^32`, and whenever `(vmAddr >>> 32) < 4`,
+    `((vmAddr >>> 32) <<< 5).toNat = 32 * (vmAddr >>> 32).toNat < 128`, producing the exact
+    32-byte SIB offset into `ctx.fixed_regions[0..4]`. -/
+theorem r24_fixed_shr32_cmp4_exact (vmAddr : UInt64) :
+    ((vmAddr >>> 32).toNat < 4 ↔ vmAddr.toNat < 4 * 2 ^ 32) ∧
+    ((vmAddr >>> 32).toNat < 4 →
+      ((vmAddr >>> 32) <<< 5).toNat = 32 * (vmAddr >>> 32).toNat ∧
+      32 * (vmAddr >>> 32).toNat < 128) := by
+  have hDiv : (vmAddr >>> 32).toNat = vmAddr.toNat / 2 ^ 32 := by
+    simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  constructor
+  · rw [hDiv]; omega
+  · intro hLt
+    have hShl : ((vmAddr >>> 32) <<< 5).toNat = ((vmAddr >>> 32).toNat * 2 ^ 5) % 2 ^ 64 := by
+      simp [UInt64.toNat_shiftLeft, Nat.shiftLeft_eq]
+    rw [hShl]
+    omega
+
+/-- **Round 24 Theorem 3 (`r24_two_base_rce_rcx_save_sound`):**
+    Soundness of Pass 24C zero-stack-traffic `Rcx` register save on 2-base specialized RCE:
+    When `!rcx_is_host_r10` and the second RCE helper (`base_r`) is specialized (hence preserves
+    `Rcx` and `Rsp`), saving `base_r2`'s host pointer via `mov rcx, rax` before calling the
+    second helper and restoring `mov rdx, rcx` after produces the exact `(rax = ptr1, rdx = ptr2)`
+    pair with zero stack-pointer modification (`rsp' = rsp`), so any failure of `base_r` jumps
+    directly to `slow0` with balanced stack depth `0`. -/
+theorem r24_two_base_rce_rcx_save_sound {State : Type}
+    (getRax getRcx getRdx getRsp : State → UInt64)
+    (setRcx setRdx : State → UInt64 → State)
+    (callSpecRce1 : State → State)
+    (ptr2 ptr1 : UInt64) (s0 : State)
+    (hInit : getRax s0 = ptr2)
+    (hSetRcx : ∀ s v, getRcx (setRcx s v) = v ∧ getRsp (setRcx s v) = getRsp s)
+    (hSpec1 : ∀ s, getRax (callSpecRce1 s) = ptr1 ∧
+                   getRcx (callSpecRce1 s) = getRcx s ∧
+                   getRsp (callSpecRce1 s) = getRsp s)
+    (hSetRdx : ∀ s v, getRax (setRdx s v) = getRax s ∧
+                      getRdx (setRdx s v) = v ∧
+                      getRsp (setRdx s v) = getRsp s) :
+    let s1 := setRcx s0 (getRax s0)
+    let s2 := callSpecRce1 s1
+    let s3 := setRdx s2 (getRcx s2)
+    getRax s3 = ptr1 ∧ getRdx s3 = ptr2 ∧ getRsp s3 = getRsp s0 ∧ getRsp s2 = getRsp s0 := by
+  dsimp only
+  have h1 := hSetRcx s0 (getRax s0)
+  have h2 := hSpec1 (setRcx s0 (getRax s0))
+  have h3 := hSetRdx (callSpecRce1 (setRcx s0 (getRax s0))) (getRcx (callSpecRce1 (setRcx s0 (getRax s0))))
+  exact ⟨by rw [h3.1, h2.1], by rw [h3.2.1, h2.2.1, h1.1, hInit],
+         by rw [h3.2.2, h2.2.2, h1.2], by rw [h2.2.2, h1.2]⟩
+
 end LeanSvmJit.Tier2RceLeafProofs

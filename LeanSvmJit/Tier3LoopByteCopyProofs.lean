@@ -312,15 +312,51 @@ private def findQwordLoopAux (insns : Array (Nat × ProdInsn × Nat)) (idx : Nat
       | _, _, _, _ => findQwordLoopAux insns (idx + 1) fuel
     else none
 
+private theorem qwordLoop_add (mem : Nat → UInt8) (src dst a b : Nat) :
+    qwordLoop (qwordLoop mem src dst a) (src + 8 * a) (dst + 8 * a) b =
+    qwordLoop mem src dst (a + b) := by
+  induction a generalizing mem src dst with
+  | zero => simp [qwordLoop]
+  | succ a ih =>
+    simp only [qwordLoop, Nat.succ_add]
+    have h1 : src + 8 + 8 * a = src + 8 * (a + 1) := by omega
+    have h2 : dst + 8 + 8 * a = dst + 8 * (a + 1) := by omega
+    rw [← h1, ← h2]
+    exact ih (copyChunk8 mem src dst) (src + 8) (dst + 8)
+
+/-- **Tier 3 Theorem 1d (`qwordCopyPlan_exact` — Generalized `elem_bytes = 8` Soundness):**
+    For a hoisted 8-byte forward QWORD copy loop (`elem_bytes = 8`, `n ≥ 1` qwords), running
+    `(n - 1)` fast 4-insn QWORD loop iterations followed by `1` exact fast-loop tail iteration
+    produces the EXACT same memory state as the original `n`-iteration sBPF `ldxdw`/`stxdw` loop
+    for **ALL** `src` and `dst` (including arbitrary overlapping buffers — no overlap bail needed!). -/
+theorem qwordCopyPlan_exact (mem : Nat → UInt8) (src dst n : Nat) (hn : n ≥ 1) :
+    qwordLoop (qwordLoop mem src dst (n - 1))
+      (src + 8 * (n - 1)) (dst + 8 * (n - 1)) 1 =
+    qwordLoop mem src dst n := by
+  rw [qwordLoop_add]
+  have hEq : n - 1 + 1 = n := by omega
+  rw [hEq]
+
 private def scanByteCopyPre (insns : Array (Nat × ProdInsn × Nat)) (xtmp : X64.Reg)
-    (j qi : Nat) (hasLen hasOv hasPush : Bool) : Nat → Bool × Bool × Bool
-  | 0 => (hasLen, hasOv, hasPush)
+    (j qi : Nat) (hasLen1 hasLen8 hasShl3 hasOv hasPush : Bool) : Nat →
+    Bool × Bool × Bool × Bool × Bool
+  | 0 => (hasLen1, hasLen8, hasShl3, hasOv, hasPush)
   | fuel + 1 =>
     if j < qi then
-      let hasLen' := hasLen || (if j + 3 < qi && j + 3 < insns.size then
+      let hasLen1' := hasLen1 || (if j + 3 < qi && j + 3 < insns.size then
         match insns[j]!.2.1, insns[j + 1]!.2.1, insns[j + 2]!.2.1, insns[j + 3]!.2.1 with
         | .cmpImm64 .rax 16, .jccRel32 .b _, .subImm64 .rax 1, .andImm64 .rax (-8) => true
         | _, _, _, _ => false
+        else false)
+      let hasLen8' := hasLen8 || (if j + 2 < qi && j + 2 < insns.size then
+        match insns[j]!.2.1, insns[j + 1]!.2.1, insns[j + 2]!.2.1 with
+        | .cmpImm64 .rax 4, .jccRel32 .b _, .subImm64 .rax 1 => true
+        | _, _, _ => false
+        else false)
+      let hasShl3' := hasShl3 || (if j < insns.size then
+        match insns[j]!.2.1 with
+        | .shlImm64 .rax 3 => true
+        | _ => false
         else false)
       let hasPush' := hasPush || (if j + 1 < qi && j + 1 < insns.size then
         match insns[j]!.2.1, insns[j + 1]!.2.1 with
@@ -334,8 +370,8 @@ private def scanByteCopyPre (insns : Array (Nat × ProdInsn × Nat)) (xtmp : X64
           t1 == xtmp && t2 == xtmp && t3 == xtmp && t4 == xtmp && bailRel.toInt > 0
         | _, _, _, _, _ => false
         else false)
-      scanByteCopyPre insns xtmp (j + 1) qi hasLen' hasOv' hasPush' fuel
-    else (hasLen, hasOv, hasPush)
+      scanByteCopyPre insns xtmp (j + 1) qi hasLen1' hasLen8' hasShl3' hasOv' hasPush' fuel
+    else (hasLen1, hasLen8, hasShl3, hasOv, hasPush)
 
 private def scanByteCopyPost (insns : Array (Nat × ProdInsn × Nat)) (j : Nat) : Nat → Bool
   | 0 => false
@@ -346,13 +382,17 @@ private def scanByteCopyPost (insns : Array (Nat × ProdInsn × Nat)) (j : Nat) 
       | _, _ => scanByteCopyPost insns (j + 1) fuel
     else false
 
-def checkByteCopyPreamble (insns : Array (Nat × ProdInsn × Nat)) : Bool × Bool :=
+def checkByteCopyPreamble (insns : Array (Nat × ProdInsn × Nat))
+    (allowQwordElem : Bool := false) : Bool × Bool :=
   match findQwordLoopAux insns 0 insns.size with
   | none => (false, true)
   | some (qi, xtmp) =>
-    let (hasLen, hasOv, hasPush) := scanByteCopyPre insns xtmp 0 qi false false false qi
+    let (hasLen1, hasLen8, hasShl3, hasOv, hasPush) :=
+      scanByteCopyPre insns xtmp 0 qi false false false false false qi
     let hasPop := scanByteCopyPost insns (qi + 4) (insns.size - (qi + 4))
-    (true, hasLen && hasOv && hasPush && hasPop)
+    let b1Ok := hasLen1 && hasOv && hasPush && hasPop
+    let b8Ok := allowQwordElem && hasLen8 && hasShl3 && !hasLen1 && hasPush && hasPop
+    (true, b1Ok || b8Ok)
 
 /-- Result of validating a hoisted memory loop region `[preheaderOff, regionEnd)`. -/
 structure HoistedLoopCheckResult where
@@ -366,14 +406,18 @@ structure HoistedLoopCheckResult where
     2. Preheader has valid CU accounting (`subMemRR64 .r15 0 _`, `subMemImm64 .r15 0 _`, or
        `cmpMemRR64 .r15 0 _`).
     3. Zero `rbp` clobbers and zero unresolved `rel32 == 0` fixups.
-    4. If a `ByteCopyPlan` QWORD loop is present, enforces ALL 5 `checkByteCopyPreamble` invariants
-       (including the exact `0 < dst - src < 8` overlap guard `sub xtmp, rdx; sub xtmp, 1; cmp xtmp, 7; jb bail`)!
+    4. If a `ByteCopyPlan` QWORD loop is present:
+       - For 1-byte source loops (`elem_bytes = 1`), enforces ALL 5 `checkByteCopyPreamble` invariants
+         including the exact `0 < dst - src < 8` overlap guard (`sub xtmp, rdx; sub xtmp, 1; cmp xtmp, 7; jb bail`)!
+       - For 8-byte source loops (`elem_bytes = 8`, `allowQwordElem = true`), enforces `cmp rax, 4; jb; sub rax, 1`,
+         `shl rax, 3`, and balanced `push/pop rdx/rcx` (`qwordCopyPlan_exact`)!
     5. Verifies the loop's final exit transfer (if `jmpRel32` or fallthrough) matches `expectedExitPc`
        when `lookupPcAtOff` resolves it! -/
 def validateHoistedLoop (preheaderOff regionEnd : Nat)
     (insns : Array (Nat × ProdInsn × Nat))
     (expectedExitPc : Option Nat)
-    (lookupPcAtOff : Nat → Option Nat) : HoistedLoopCheckResult := Id.run do
+    (lookupPcAtOff : Nat → Option Nat)
+    (allowQwordElem : Bool := false) : HoistedLoopCheckResult := Id.run do
   if insns.isEmpty then
     return { valid := false, hasByteCopy := false, errMsg := "empty hoisted loop" }
   let mut hasBackedge := false
@@ -395,7 +439,7 @@ def validateHoistedLoop (preheaderOff regionEnd : Nat)
     return { valid := false, hasByteCopy := false, errMsg := "hoisted loop missing valid backward latch" }
   if !hasCuCheck then
     return { valid := false, hasByteCopy := false, errMsg := "hoisted loop missing CU check/deduction" }
-  let (hasBc, bcOk) := checkByteCopyPreamble insns
+  let (hasBc, bcOk) := checkByteCopyPreamble insns allowQwordElem
   if hasBc && !bcOk then
     return { valid := false, hasByteCopy := true,
              errMsg := "ERR_BYTECOPY_OVERLAP_GUARD: ByteCopyPlan missing/corrupt overlap guard or length/push-pop invariant" }

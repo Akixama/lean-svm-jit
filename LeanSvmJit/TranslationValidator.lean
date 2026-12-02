@@ -1748,9 +1748,25 @@ private def decodeSbpfBlock (ver : Sbpf.Version) (text : ByteArray) (numSlots st
     match Sbpf.decodeAt ver text pc with
     | .error _ => return none
     | .ok insn =>
-      out := out.push (pc, raw.opc, insn)
-      pc := pc + insn.slots
-      rem := rem - 1
+      -- Pass 9F (`Ja`-to-tiny-`exit` / `Ja -> Ja` epilogue folding): when an unconditional `ja off`
+      -- occurs strictly BEFORE the end of the `ic`-instruction trace (`rem > 1`), follow `pc + 1 + off`
+      -- directly and omit the folded 0-byte `ja` from the emitted body list while keeping its 1 CU!
+      match insn with
+      | .ja off =>
+        if rem > 1 then
+          let tgt : Int := (pc : Int) + 1 + off.toInt
+          if tgt < 0 || tgt.toNat >= numSlots then return none
+          pc := tgt.toNat
+          rem := rem - 1
+          continue
+        else
+          out := out.push (pc, raw.opc, insn)
+          pc := pc + insn.slots
+          rem := rem - 1
+      | _ =>
+        out := out.push (pc, raw.opc, insn)
+        pc := pc + insn.slots
+        rem := rem - 1
   return some (out, pc)
 
 /-- Check if an sBPF instruction is pure ALU/LDDW (eligible for kernel-verified semantic check). -/
@@ -2716,19 +2732,24 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
               if rel == 0 && !sortedContains sortedEntryOffs (ioff + ilen) then
                 throw s!"ERR_UNRESOLVED_FIXUP: hoisted loop pc={lpc} off={ioff} has rel32==0 ({repr xi})"
             | _ => pure ()
-          let expExit? : Option Nat := Id.run do
+          let (expExit?, isQwordBody) : Option Nat × Bool := Id.run do
             for blk in sortedBlocks do
               if blk.startPc == lpc && blk.insnCount > 0 then
                 if let some (arr, ftPc) := decodeSbpfBlock art.version art.sbpfText art.numSlots lpc blk.insnCount then
                   if !arr.isEmpty then
+                    let hasLd8 := arr.any (fun (_, _, x) => match x with | .ldx .b8 _ _ _ => true | _ => false)
+                    let hasSt8 := arr.any (fun (_, _, x) => match x with | .stx .b8 _ _ _ => true | _ => false)
+                    let hasB1 := arr.any (fun (_, _, x) => match x with | .ldx .b1 _ _ _ | .stx .b1 _ _ _ => true | _ => false)
+                    let qw := hasLd8 && hasSt8 && !hasB1
                     let (lastPc, _, lastSb) := arr[arr.size - 1]!
                     match lastSb with
                     | .jcc64Imm _ _ o16 _ | .jcc64Reg _ _ _ o16 | .jcc32Imm _ _ o16 _ | .jcc32Reg _ _ _ o16 =>
                       let bt : Int := (lastPc : Int) + 1 + o16.toInt
-                      if bt == (lpc : Int) then return some ftPc
-                    | _ => pure ()
-            return none
-          let res := validateHoistedLoop loff loopEnd loopDec expExit? (lookupStartPcAtOff sortedBlocks art.pcOffsets)
+                      if bt == (lpc : Int) then return (some ftPc, qw)
+                      else return (none, qw)
+                    | _ => return (none, qw)
+            return (none, false)
+          let res := validateHoistedLoop loff loopEnd loopDec expExit? (lookupStartPcAtOff sortedBlocks art.pcOffsets) isQwordBody
           if !res.valid then
             throw s!"{res.errMsg} (hoisted loop pc={lpc} off={loff}..{loopEnd})"
           tier3LoopsVerified := tier3LoopsVerified + 1

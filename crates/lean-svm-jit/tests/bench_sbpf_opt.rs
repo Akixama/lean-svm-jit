@@ -3866,3 +3866,582 @@ fn adversarial_round8_qword_bytecopy_noop_thunk_pure_leaf_sb_and_bool_fusion() {
         }
     }
 }
+
+/// Round 9 adversarial correctness & edge-case suite:
+/// 1. Generalized `ByteCopyPlan` (B8 qword copy: exact CU/regs/mem, overlap, OOC, OOB, RO).
+/// 2. `QwordCmpPlan` (5-insn/qword memcmp: match, mismatch at 0/mid/last, OOC, OOB, exact regs & CU).
+/// 3. `PureLeafThunk` calling `PureLeafSuperblock` (`LDDW+LDX` + `const_fixed_checked` reuse, 0-push
+///    hot path, cold side-exit, exact OOC at every budget, `CallDepthExceeded`, RO heap exact fault, `callx`).
+/// 4. Value-numbered affine RCE (`r1 = r2+1; r3 = r1+1; r9+r2 / r9+r1 / r9+r3`) + `LDX` clobber safety + OOB.
+/// 5. Interleaved-stack 5-insn bool-branch fusion (`pre_n=2, post_n=1`, taken/fallthrough, exact CU & stack).
+/// 6. `Ja`-to-tiny-`exit` & `Ja->Ja` folding across `CalleeFrameKind`s + `AddMemImm64` nested `saved_r10` deopt!
+#[test]
+fn adversarial_round9_qword_copy_cmp_pure_leaf_thunk_affine_rce_interleaved_bool_and_ja_exit() {
+    let cfg = SbpfCompileConfig {
+        version: Version::V0,
+        text_vaddr: 0x1_0000_0000,
+        max_call_depth: 64,
+        stack_frame_size: 4096,
+    };
+    let mut stack = vec![0u8; (cfg.stack_frame_size as usize) * (cfg.max_call_depth as usize)];
+    const A1: u64 = 0x4_0000_0000;
+    const A2: u64 = 0x4_0010_0000;
+
+    // 1. Generalized `ByteCopyPlan` (`elem_bytes = 8`, 2-stream qword copy with `iv += 8`):
+    {
+        // pc 0: mov r5, r3         (byte_len = N * 8, r1 = dst, r2 = src)
+        // pc 1: mov r4, 0          (iv = 0)
+        // pc 2: mov r6, r2         (loop hdr: tmp_s = src + iv)
+        // pc 3: add r6, r4
+        // pc 4: ldxdw r0, [r6+0]
+        // pc 5: mov r7, r1         (tmp_d = dst + iv)
+        // pc 6: add r7, r4
+        // pc 7: stxdw [r7+0], r0
+        // pc 8: add r4, 8
+        // pc 9: jne r4, r5, -8     -> pc 2
+        // pc 10: exit
+        let t_qcopy = pack(&[
+            enc(0xbf, 5, 3, 0, 0),
+            enc(0xb7, 4, 0, 0, 0),
+            enc(0xbf, 6, 2, 0, 0),
+            enc(0x0f, 6, 4, 0, 0),
+            enc(0x79, 0, 6, 0, 0),
+            enc(0xbf, 7, 1, 0, 0),
+            enc(0x0f, 7, 4, 0, 0),
+            enc(0x7b, 7, 0, 0, 0),
+            enc(0x07, 4, 0, 0, 8),
+            enc(0x5d, 4, 5, -8, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_qcopy, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round9_qword_copy", prog.machine_code_bytes());
+
+        for &n in &[1usize, 3, 4, 8, 16] {
+            let mut src: Vec<u8> = (0..n * 8).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
+            let mut dst = vec![0xAAu8; n * 8];
+            let mut regs = [0u64; 11];
+            regs[1] = A1;
+            regs[2] = A2;
+            regs[3] = (n * 8) as u64;
+            let mut ctx = make_ctx(10_000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+            let (rc, _) = unsafe {
+                prog.run_with_text_counted(&mut ctx, 0, &t_qcopy, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "qcopy n={n}");
+            assert_eq!(dst, src, "qcopy bytes n={n}");
+            assert_eq!(ctx.regs[4], (n * 8) as u64);
+            assert_eq!(ctx.regs[6], A2 + ((n - 1) * 8) as u64);
+            assert_eq!(ctx.regs[7], A1 + ((n - 1) * 8) as u64);
+            let exp_cu = 2 + (n as i64) * 8 + 1;
+            assert_eq!(10_000 - ctx.cu_remaining, exp_cu, "qcopy CU n={n}");
+        }
+        // Overlap (dst = src + 8 -> memmove-like forward propagation):
+        let mut buf: Vec<u8> = (0..128).map(|i| (i + 1) as u8).collect();
+        let mut expected = buf.clone();
+        for i in 0..8 {
+            let v = u64::from_le_bytes(expected[i * 8..(i + 1) * 8].try_into().unwrap());
+            expected[(i + 1) * 8..(i + 2) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut empty = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = A1 + 8;
+        regs[2] = A1;
+        regs[3] = 64;
+        let mut ctx = make_ctx(10_000, regs, &mut stack, A1, &mut buf, A2, &mut empty);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &t_qcopy, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(buf, expected, "qcopy overlap mismatch");
+
+        // OOC mid-loop & RO dst trap:
+        let mut src = vec![0x55u8; 64];
+        let mut dst = vec![0u8; 64];
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 64;
+        let mut ctx_ooc = make_ctx(25, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        let (rc_ooc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_ooc, 0, &t_qcopy, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ooc, SbpfExitCode::OutOfCompute);
+        assert_eq!(ctx_ooc.cu_remaining, 0);
+
+        let mut ctx_ro = make_ctx(10_000, regs, &mut stack, A1, &mut dst, A2, &mut src);
+        ctx_ro.tlb[lean_svm_jit::sbpf_jit::tlb_bucket(A1)].write_len = 0;
+        let (rc_ro, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_ro, 0, &t_qcopy, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ro, SbpfExitCode::AccessViolation);
+    }
+
+    // 2. `QwordCmpPlan` (5-insn/8-byte `memcmp`):
+    {
+        // pc 0: mov r4, 0          (iv = 0)
+        // pc 1: mov r6, r1         (loop hdr: a + iv)
+        // pc 2: add r6, r4
+        // pc 3: ldxdw r0, [r6+0]
+        // pc 4: mov r7, r2         (b + iv)
+        // pc 5: add r7, r4
+        // pc 6: ldxdw r5, [r7+0]
+        // pc 7: jne r0, r5, +3     -> pc 11 (mismatch)
+        // pc 8: add r4, 8
+        // pc 9: jne r4, r3, -9     -> pc 1
+        // pc 10: mov r0, 0
+        // pc 11: exit
+        let t_qcmp = pack(&[
+            enc(0xb7, 4, 0, 0, 0),
+            enc(0xbf, 6, 1, 0, 0),
+            enc(0x0f, 6, 4, 0, 0),
+            enc(0x79, 0, 6, 0, 0),
+            enc(0xbf, 7, 2, 0, 0),
+            enc(0x0f, 7, 4, 0, 0),
+            enc(0x79, 5, 7, 0, 0),
+            enc(0x5d, 0, 5, 3, 0),
+            enc(0x07, 4, 0, 0, 8),
+            enc(0x5d, 4, 3, -9, 0),
+            enc(0xb7, 0, 0, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_qcmp, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round9_qword_cmp", prog.machine_code_bytes());
+
+        for &(n, diff_idx) in &[(1usize, None), (4, None), (12, None), (4, Some(0)), (12, Some(5)), (12, Some(11))] {
+            let mut a: Vec<u8> = (0..n * 8).map(|i| ((i * 19 + 7) & 0xFF) as u8).collect();
+            let mut b = a.clone();
+            if let Some(di) = diff_idx {
+                b[di * 8 + 3] ^= 0xFF;
+            }
+            let mut regs = [0u64; 11];
+            regs[1] = A1;
+            regs[2] = A2;
+            regs[3] = (n * 8) as u64;
+            let mut ctx = make_ctx(10_000, regs, &mut stack, A1, &mut a, A2, &mut b);
+            let (rc, _) = unsafe {
+                prog.run_with_text_counted(&mut ctx, 0, &t_qcmp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok, "qcmp n={n} diff={diff_idx:?}");
+            if let Some(di) = diff_idx {
+                let exp_v0 = u64::from_le_bytes(a[di * 8..(di + 1) * 8].try_into().unwrap());
+                let exp_v1 = u64::from_le_bytes(b[di * 8..(di + 1) * 8].try_into().unwrap());
+                assert_eq!(ctx.regs[0], exp_v0);
+                assert_eq!(ctx.regs[5], exp_v1);
+                assert_eq!(ctx.regs[4], (di * 8) as u64);
+                let exp_cu = 1 + (di as i64) * 9 + 7 + 1;
+                assert_eq!(10_000 - ctx.cu_remaining, exp_cu, "qcmp mismatch CU");
+            } else {
+                assert_eq!(ctx.regs[0], 0);
+                assert_eq!(ctx.regs[4], (n * 8) as u64);
+                let exp_cu = 1 + (n as i64) * 9 + 2;
+                assert_eq!(10_000 - ctx.cu_remaining, exp_cu, "qcmp match CU");
+            }
+        }
+        // OOB & OOC on `QwordCmpPlan`:
+        let mut a = vec![0x11u8; 32];
+        let mut b = vec![0x11u8; 24]; // 1 qword short!
+        let mut regs = [0u64; 11];
+        regs[1] = A1;
+        regs[2] = A2;
+        regs[3] = 32;
+        let mut ctx_oob = make_ctx(10_000, regs, &mut stack, A1, &mut a, A2, &mut b);
+        let (rc_oob, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_oob, 0, &t_qcmp, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+    }
+
+    // 3. `PureLeafThunk` calling `PureLeafSuperblock` (`LDDW+LDX` + `const_fixed_checked` reuse):
+    {
+        let h_thunk: u32 = 0x9901_0001;
+        let h_alloc: u32 = 0x9901_0002;
+        // pc 0: call h_thunk
+        // pc 1: exit
+        // pc 2: call h_alloc        (PureLeafThunk -> target_pc = 4)
+        // pc 3: exit
+        // pc 4..5: lddw r3, 0x3_0000_0000  (PureLeafSuperblock!)
+        // pc 6: ldxdw r3, [r3+0]
+        // pc 7: mov r4, 8
+        // pc 8: jeq r3, 0, +1
+        // pc 9: mov r4, r3
+        // pc 10: mov r2, r4
+        // pc 11: add r2, r1
+        // pc 12: jgt r2, 1024, +5   -> pc 18
+        // pc 13..14: lddw r5, 0x3_0000_0000
+        // pc 15: stxdw [r5+0], r2
+        // pc 16: mov r0, r4
+        // pc 17: exit
+        // pc 18: mov r0, 0
+        // pc 19: exit
+        let t_thunk = pack(&[
+            enc(0x85, 0, 0, 0, h_thunk as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x85, 0, 0, 0, h_alloc as i32),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x18, 3, 0, 0, 0),
+            enc(0x00, 0, 0, 0, 3),
+            enc(0x79, 3, 3, 0, 0),
+            enc(0xb7, 4, 0, 0, 8),
+            enc(0x15, 3, 0, 1, 0),
+            enc(0xbf, 4, 3, 0, 0),
+            enc(0xbf, 2, 4, 0, 0),
+            enc(0x0f, 2, 1, 0, 0),
+            enc(0x25, 2, 0, 5, 1024),
+            enc(0x18, 5, 0, 0, 0),
+            enc(0x00, 0, 0, 0, 3),
+            enc(0x7b, 5, 2, 0, 0),
+            enc(0xbf, 0, 4, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xb7, 0, 0, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let lookup_int = |h: u32| {
+            if h == h_thunk {
+                Some(2usize)
+            } else if h == h_alloc {
+                Some(4usize)
+            } else {
+                None
+            }
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_thunk, 0, &|_| false, &lookup_int).unwrap();
+        verify_x64_and_fp("round9_pure_leaf_thunk", prog.machine_code_bytes());
+        let helpers = prog.debug_helper_offsets();
+        let push_leaf_off = helpers.iter().find(|&&(n, _)| n == "PUSH_LEAF").unwrap().1;
+        let push_nor69_off = helpers.iter().find(|&&(n, _)| n == "PUSH_NOR69").unwrap().1;
+
+        let mut heap = vec![0u8; 4096];
+        heap[0..8].copy_from_slice(&64u64.to_le_bytes());
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = 32;
+        let mut ctx = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx.fixed_regions[3] = lean_svm_jit::sbpf_jit::TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        let mut pushes = 0u32;
+        let (rc, _) = unsafe {
+            prog.run_with_text_profiled(
+                &mut ctx,
+                0,
+                &t_thunk,
+                &|_| false,
+                &lookup_int,
+                fail_on_miss_trampoline,
+                |off, _| {
+                    if off as u32 == push_leaf_off || off as u32 == push_nor69_off {
+                        pushes += 1;
+                    }
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 64);
+        assert_eq!(u64::from_le_bytes(heap[0..8].try_into().unwrap()), 96);
+        assert_eq!(pushes, 0, "PureLeafThunk hot path must execute 0 PUSH_NOR69 & 0 PUSH_LEAF!");
+        // Exact CU: pc 0 (1) + thunk call/exit (2) + alloc (12) + pc 1 (1) = 16
+        assert_eq!(1000 - ctx.cu_remaining, 16);
+
+        // Side-exit taken inside PureLeafThunk (r1 = 2000 -> pc 18: mov r0, 0; exit -> returns via thunk!):
+        let mut regs_oom = [0u64; 11];
+        regs_oom[1] = 2000;
+        let mut ctx_oom = make_ctx(1000, regs_oom, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_oom.fixed_regions[3] = lean_svm_jit::sbpf_jit::TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        let (rc_oom, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_oom, 0, &t_thunk, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oom, SbpfExitCode::Ok);
+        assert_eq!(ctx_oom.regs[0], 0);
+        assert_eq!(ctx_oom.call_depth, 0);
+        assert_eq!(1000 - ctx_oom.cu_remaining, 14);
+
+        // Exact OOC at every CU budget 1..=15!
+        for budget in 1..=15i64 {
+            heap[0..8].copy_from_slice(&64u64.to_le_bytes());
+            let mut ctx_b = make_ctx(budget, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            ctx_b.fixed_regions[3] = lean_svm_jit::sbpf_jit::TlbEntry {
+                vaddr: 0x3_0000_0000,
+                read_len: heap.len() as u64,
+                write_len: heap.len() as u64,
+                host_ptr: heap.as_mut_ptr() as u64,
+            };
+            let (rc_b, _) = unsafe {
+                prog.run_with_text_counted(&mut ctx_b, 0, &t_thunk, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_b, SbpfExitCode::OutOfCompute, "thunk budget={budget}");
+            assert_eq!(ctx_b.cu_remaining, 0, "thunk budget={budget}");
+        }
+
+        // CallDepthExceeded when starting at `max_call_depth - 2` (thunk needs +2 frames!):
+        heap[0..8].copy_from_slice(&64u64.to_le_bytes());
+        let mut ctx_d = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_d.call_depth = (cfg.max_call_depth - 2) as u32;
+        ctx_d.fixed_regions[3] = lean_svm_jit::sbpf_jit::TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: heap.len() as u64,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        let (rc_d, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_d, 0, &t_thunk, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_d, SbpfExitCode::CallDepthExceeded);
+
+        // RO heap trap inside PureLeafThunk -> exact AccessViolation at `pc 15` (`stxdw`)!
+        heap[0..8].copy_from_slice(&64u64.to_le_bytes());
+        let mut ctx_ro = make_ctx(1000, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        ctx_ro.fixed_regions[3] = lean_svm_jit::sbpf_jit::TlbEntry {
+            vaddr: 0x3_0000_0000,
+            read_len: heap.len() as u64,
+            write_len: 0,
+            host_ptr: heap.as_mut_ptr() as u64,
+        };
+        let (rc_ro, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_ro, 0, &t_thunk, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_ro, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_ro.next_pc, 15, "RO heap fault inside PureLeafThunk must report exact stxdw PC 15!");
+    }
+
+    // 4. Value-numbered affine RCE (`r1=r2+1; r3=r1+1; r9+r2 / r9+r1 / r9+r3`) + `LDX` clobber safety + OOB:
+    {
+        // pc 0: mov r1, r2
+        // pc 1: add r1, 1
+        // pc 2: mov r3, r1
+        // pc 3: add r3, 1
+        // pc 4: mov r4, r9
+        // pc 5: add r4, r2
+        // pc 6: ldxb r4, [r4+0]     (base r9 + r2 + 0)
+        // pc 7: mov r5, r9
+        // pc 8: add r5, r1
+        // pc 9: ldxb r5, [r5+0]     (coalesced! base r9 + r2 + 1)
+        // pc 10: mov r6, r9
+        // pc 11: add r6, r3
+        // pc 12: ldxb r1, [r6+0]    (coalesced! base r9 + r2 + 2; CLOBBERS r1!)
+        // pc 13: mov r0, r4
+        // pc 14: add r0, r5
+        // pc 15: add r0, r1
+        // pc 16: mov r7, r9
+        // pc 17: add r7, r1         (MUST NOT alias r9+r2+1 because r1 was clobbered by ldxb!)
+        // pc 18: ldxb r7, [r7+0]
+        // pc 19: add r0, r7
+        // pc 20: exit
+        let t_vn = pack(&[
+            enc(0xbf, 1, 2, 0, 0),
+            enc(0x07, 1, 0, 0, 1),
+            enc(0xbf, 3, 1, 0, 0),
+            enc(0x07, 3, 0, 0, 1),
+            enc(0xbf, 4, 9, 0, 0),
+            enc(0x0f, 4, 2, 0, 0),
+            enc(0x71, 4, 4, 0, 0),
+            enc(0xbf, 5, 9, 0, 0),
+            enc(0x0f, 5, 1, 0, 0),
+            enc(0x71, 5, 5, 0, 0),
+            enc(0xbf, 6, 9, 0, 0),
+            enc(0x0f, 6, 3, 0, 0),
+            enc(0x71, 1, 6, 0, 0),
+            enc(0xbf, 0, 4, 0, 0),
+            enc(0x0f, 0, 5, 0, 0),
+            enc(0x0f, 0, 1, 0, 0),
+            enc(0xbf, 7, 9, 0, 0),
+            enc(0x0f, 7, 1, 0, 0),
+            enc(0x71, 7, 7, 0, 0),
+            enc(0x0f, 0, 7, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_vn, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round9_vn_affine_rce", prog.machine_code_bytes());
+        let mut buf = vec![10u8, 20, 30, 40, 50, 7, 99, 123, 200];
+        let mut empty = vec![];
+        let mut regs = [0u64; 11];
+        regs[9] = A1;
+        regs[2] = 3; // bytes[3]=40, bytes[4]=50, bytes[5]=7 -> r1=7 -> bytes[7]=123!
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut buf, A2, &mut empty);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &t_vn, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        assert_eq!(ctx.regs[0], 40 + 50 + 7 + 123, "VN affine RCE + LDX clobber safety!");
+        assert_eq!(500 - ctx.cu_remaining, 21);
+
+        // OOB at byte 2 of the coalesced 3-byte span (`len = 5`, `r2 = 3` -> `r2+2 = 5` OOB -> fault at pc 12!):
+        let mut short_buf = vec![10u8, 20, 30, 40, 50];
+        let mut ctx_oob = make_ctx(500, regs, &mut stack, A1, &mut short_buf, A2, &mut empty);
+        let (rc_oob, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx_oob, 0, &t_vn, &|_| false, &|_| None, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc_oob, SbpfExitCode::AccessViolation);
+        assert_eq!(ctx_oob.next_pc, 12);
+    }
+
+    // 5. Interleaved-stack 5-insn bool-branch fusion (`pre_n = 2`, `post_n = 1`):
+    {
+        // pc 0: mov r4, 1
+        // pc 1: stxdw [r10-16], r1     (pre_n #1)
+        // pc 2: stxdw [r10-24], r2     (pre_n #2)
+        // pc 3: jgt r1, r2, +1         -> skips pc 4
+        // pc 4: mov r4, 0
+        // pc 5: ldxdw r5, [r10-16]     (post_n #1)
+        // pc 6: and r4, 1
+        // pc 7: jne r4, 0, +3          -> pc 11
+        // pc 8: mov r0, r5             (fallthrough: r4 == 0)
+        // pc 9: add r0, 100
+        // pc 10: exit
+        // pc 11: mov r0, r5            (taken: r4 == 1)
+        // pc 12: add r0, r4
+        // pc 13: exit
+        let t_ibool = pack(&[
+            enc(0xb7, 4, 0, 0, 1),
+            enc(0x7b, 10, 1, -16, 0),
+            enc(0x7b, 10, 2, -24, 0),
+            enc(0x2d, 1, 2, 1, 0),
+            enc(0xb7, 4, 0, 0, 0),
+            enc(0x79, 5, 10, -16, 0),
+            enc(0x57, 4, 0, 0, 1),
+            enc(0x55, 4, 0, 3, 0),
+            enc(0xbf, 0, 5, 0, 0),
+            enc(0x07, 0, 0, 0, 100),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0xbf, 0, 5, 0, 0),
+            enc(0x0f, 0, 4, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let prog = SbpfCompiledProgram::compile(cfg, &t_ibool, 0, &|_| false, &|_| None).unwrap();
+        verify_x64_and_fp("round9_interleaved_bool", prog.machine_code_bytes());
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        for &(r1, r2, exp_r0, exp_cu) in &[
+            (42u64, 10u64, 43u64, 10i64),  // pc 0,1,2,3,(skip 4),5,6,7,11,12,13 = 10 CU
+            (10u64, 42u64, 110u64, 11i64), // pc 0,1,2,3,4,5,6,7,8,9,10 = 11 CU
+        ] {
+            let mut regs = [0u64; 11];
+            regs[1] = r1;
+            regs[2] = r2;
+            let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let (rc, _) = unsafe {
+                prog.run_with_text_counted(&mut ctx, 0, &t_ibool, &|_| false, &|_| None, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc, SbpfExitCode::Ok);
+            assert_eq!(ctx.regs[0], exp_r0);
+            assert_eq!(500 - ctx.cu_remaining, exp_cu);
+        }
+    }
+
+    // 6. `Ja`-to-tiny-`exit` + `Ja->Ja` folding across `CalleeFrameKind`s + `AddMemImm64` nested `saved_r10` deopt!
+    {
+        let h_mid: u32 = 0x9906_0001;
+        let h_leaf: u32 = 0x9906_0002;
+        // pc 0: mov r6, r1          (root Full)
+        // pc 1: call h_mid
+        // pc 2: add r0, r6
+        // pc 3: exit
+        // pc 4: stxdw [r10-16], r1  (h_mid: NoR69 callee!)
+        // pc 5: call h_leaf
+        // pc 6: ldxdw r2, [r10-16]
+        // pc 7: ja +2               -> pc 10 (`Ja -> Ja -> exit`!)
+        // pc 8: mov r0, 999
+        // pc 9: exit
+        // pc 10: ja +1              -> pc 12 (`add r0, r2; exit`)
+        // pc 11: mov r0, 888
+        // pc 12: add r0, r2
+        // pc 13: exit
+        // pc 14: jeq r1, 0, +2      (h_leaf: PureLeaf callee with `Ja -> (mov+add+exit)`!)
+        // pc 15: mov r0, r1
+        // pc 16: ja +1              -> pc 18
+        // pc 17: mov r0, 7
+        // pc 18: add r0, 5
+        // pc 19: exit
+        let t_ja = pack(&[
+            enc(0xbf, 6, 1, 0, 0),
+            enc(0x85, 0, 0, 0, h_mid as i32),
+            enc(0x0f, 0, 6, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x7b, 10, 1, -16, 0),
+            enc(0x85, 0, 0, 0, h_leaf as i32),
+            enc(0x79, 2, 10, -16, 0),
+            enc(0x05, 0, 0, 2, 0),
+            enc(0xb7, 0, 0, 0, 999),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x05, 0, 0, 1, 0),
+            enc(0xb7, 0, 0, 0, 888),
+            enc(0x0f, 0, 2, 0, 0),
+            enc(0x95, 0, 0, 0, 0),
+            enc(0x15, 1, 0, 2, 0),
+            enc(0xbf, 0, 1, 0, 0),
+            enc(0x05, 0, 0, 1, 0),
+            enc(0xb7, 0, 0, 0, 7),
+            enc(0x07, 0, 0, 0, 5),
+            enc(0x95, 0, 0, 0, 0),
+        ]);
+        let lookup_int = |h: u32| {
+            if h == h_mid {
+                Some(4usize)
+            } else if h == h_leaf {
+                Some(14usize)
+            } else {
+                None
+            }
+        };
+        let prog = SbpfCompiledProgram::compile(cfg, &t_ja, 0, &|_| false, &lookup_int).unwrap();
+        verify_x64_and_fp("round9_ja_exit_and_r10_deopt", prog.machine_code_bytes());
+        let mut b1 = vec![];
+        let mut b2 = vec![];
+        let mut regs = [0u64; 11];
+        regs[1] = 10;
+        let mut ctx = make_ctx(500, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+        let (rc, _) = unsafe {
+            prog.run_with_text_counted(&mut ctx, 0, &t_ja, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                .unwrap()
+        };
+        assert_eq!(rc, SbpfExitCode::Ok);
+        // h_leaf(10)=15, h_mid(10)=15+10=25, root=25+10=35
+        assert_eq!(ctx.regs[0], 35);
+        // CU: root(0,1) + mid(4,5) + leaf(14,15,16,18,19) + mid(6,7,10,12,13) + root(2,3) = 2+2+5+5+2 = 16
+        let total_cu = 500 - ctx.cu_remaining;
+        assert_eq!(total_cu, 16);
+
+        // Exhaustive OOC at every CU budget `1..16` (exercises `AddMemImm64` nested `saved_r10` deopt + `Ja` folding!):
+        for budget in 1..total_cu {
+            let mut ctx_b = make_ctx(budget, regs, &mut stack, A1, &mut b1, A2, &mut b2);
+            let (rc_b, _) = unsafe {
+                prog.run_with_text_counted(&mut ctx_b, 0, &t_ja, &|_| false, &lookup_int, fail_on_miss_trampoline)
+                    .unwrap()
+            };
+            assert_eq!(rc_b, SbpfExitCode::OutOfCompute, "ja/r10 budget={budget}");
+            assert_eq!(ctx_b.cu_remaining, 0, "ja/r10 budget={budget}");
+            // Verify every live frame's `saved_r10` is strictly monotonically decreasing by `stack_frame_size`!
+            let d = ctx_b.call_depth as usize;
+            let fsz = cfg.stack_frame_size as u64;
+            for i in 0..d {
+                let expected_r10 = ctx_b.regs[10].wrapping_sub(((d - i) as u64) * fsz);
+                assert_eq!(
+                    ctx_b.frames[i].saved_r10, expected_r10,
+                    "budget={budget} frame[{i}].saved_r10 mismatch (depth={d})"
+                );
+            }
+        }
+    }
+}

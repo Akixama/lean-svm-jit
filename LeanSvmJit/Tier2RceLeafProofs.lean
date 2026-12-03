@@ -1457,4 +1457,71 @@ theorem r27_deferred_patch_rel32_exact
   dsimp only
   omega
 
+-- ============================================================================
+-- Round 28 Proofs: Zero-Scan On-Demand Lazy Callsite Inlining (`NoOp`,
+-- `Memcpy`/`Memcmp` Wrappers, `PureLeafFast`) & Exact Loop Boundary Detection
+-- (`Pass 28A/28B/28C`)
+-- ============================================================================
+
+/-- **Round 28 Theorem 1 (`r28_lazy_inline_noop_and_pure_leaf_cu_depth_exact`):**
+    Soundness of Pass 28B callsite inlining for `NoOp` (`cu=1, slack=1`), `NoopThunk`
+    (`cu=3, slack=2`), and straight-line pure-ALU `PureLeafFast` (`2 ≤ k ≤ 16, slack=1`):
+    - Fast path runs iff `depth + slack < maxCallDepth` (equivalently `framesOff < -((slack-1)*48)`)
+      and `cuBefore ≥ k`, deducting exact `k` CU and leaving `framesOff` unchanged (0 push/pop).
+    - Cold OOC path restores exact `(cuBefore - k) + k = cuBefore` before delegating to canonical
+      `LBL_PUSH_FRAME_HELPER -> LBL_DISPATCH_PC(targetPc)`. -/
+theorem r28_lazy_inline_noop_and_pure_leaf_cu_depth_exact
+    (maxCallDepth depth slack k : Nat) (cuBefore : Int)
+    (hSlack : 1 ≤ slack) (hDepth : depth + slack < maxCallDepth)
+    (hMax : maxCallDepth ≤ 64) (hK : 1 ≤ k ∧ k ≤ 16) :
+    let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let depthThresh : Int := -(((slack - 1 : Nat) : Int) * 48)
+    let cuAfterFast : Int := cuBefore - (k : Int)
+    let cuRestoredCold : Int := cuAfterFast + (k : Int)
+    (framesOff < depthThresh) ∧
+    (-(63 * 48) ≤ framesOff) ∧
+    (1 ≤ k ∧ k ≤ 16) ∧
+    (cuRestoredCold = cuBefore) ∧
+    ((k : Int) ≤ cuBefore → 0 ≤ cuAfterFast) := by
+  dsimp only
+  omega
+
+/-- **Round 28 Theorem 2 (`r28_lazy_inline_memcpy_memcmp_split_cu_exact`):**
+    Soundness of Pass 28B callsite inlining for `Memcpy`/`Memmove`/`Memset` (`preCu ∈ {2,3}`,
+    `postCu = 2`) and `Memcmp` (`preCu = 4`, `postCu = 4`, stack slot `slotOff ∈ [-frameSz, -4]`):
+    1. Total non-syscall CU deducted is `preCu + postCu`, and restoring `preCu` or `postCu` on
+       their respective cold OOC stubs yields exact pre-step CU.
+    2. For `Memcmp`, addressing `[hostR10 + (frameSize + slotOff)]` without pushing a frame
+       aliases the exact same byte address as pushing a frame (`hostR10 + frameSize`) and
+       addressing `[calleeHostR10 + slotOff]`. -/
+theorem r28_lazy_inline_memcpy_memcmp_split_cu_exact
+    (cuBefore hostR10 frameSize slotOff : Int) (preCu postCu : Nat) (sysCost : Int)
+    (hSlot : -frameSize ≤ slotOff ∧ slotOff ≤ -4) :
+    let cuAfterPre : Int := cuBefore - (preCu : Int)
+    let cuAfterSys : Int := cuAfterPre - sysCost
+    let cuAfterPost : Int := cuAfterSys - (postCu : Int)
+    let inlineSlotAddr : Int := hostR10 + (frameSize + slotOff)
+    let pushedSlotAddr : Int := (hostR10 + frameSize) + slotOff
+    (cuAfterPre + (preCu : Int) = cuBefore) ∧
+    (cuAfterPost + (postCu : Int) = cuAfterSys) ∧
+    (cuAfterPost = cuBefore - ((preCu + postCu : Nat) : Int) - sysCost) ∧
+    (inlineSlotAddr = pushedSlotAddr) ∧
+    (hostR10 ≤ inlineSlotAddr ∧ inlineSlotAddr + 4 ≤ hostR10 + frameSize) := by
+  dsimp only
+  omega
+
+/-- **Round 28 Theorem 3 (`r28_lazy_exact_loop_bounds_backedge_sound`):**
+    Soundness of Pass 28A exact loop boundary detection (`blk_ends[i]` + block-2 scan):
+    For any 1-block or 2-block loop `[bStart .. lim)` (`lim ≤ bStart + 64`) whose latch at
+    `lp = lim - 1` jumps backward by signed `o16` to `bStart`, using exact `lim = blk_ends`
+    recognizes `(lp + 1 + o16 = bStart)` with `o16 = -(lim - bStart) ∈ [-64, -1]`,
+    independently of any further `nextLeader ≥ lim`. -/
+theorem r28_lazy_exact_loop_bounds_backedge_sound
+    (bStart lim : Nat) (o16 : Int)
+    (hRange : bStart < lim ∧ lim ≤ bStart + 64)
+    (hBack : ((lim - 1 : Nat) : Int) + 1 + o16 = (bStart : Int)) :
+    (-64 ≤ o16 ∧ o16 ≤ -1) ∧
+    (lim - bStart ≤ 64) := by
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

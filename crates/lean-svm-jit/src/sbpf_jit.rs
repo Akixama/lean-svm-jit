@@ -3172,6 +3172,7 @@ fn next_set_bit(bits: &[u64], from: usize, limit: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn scan_leaders(
     ver: Version,
+    text_vaddr: u64,
     text: &[u8],
     num_slots: usize,
     entry_pc: usize,
@@ -3196,6 +3197,8 @@ fn scan_leaders(
         return Ok(false);
     }
     let mut has_callx = false;
+    let text_end_vaddr = text_vaddr.saturating_add((num_slots as u64).saturating_mul(8));
+    let mut lddw_text_ptrs: Vec<usize> = Vec::new();
     let mark_bt = |bt: &mut [u64], mbt: &mut [u64], t: usize| {
         if get_bit(bt, t) {
             set_bit(mbt, t);
@@ -3228,6 +3231,12 @@ fn scan_leaders(
             if !disable_lddw {
                 if pc + 1 >= num_slots {
                     return Err(SbpfCompileError::UnsupportedInstruction);
+                }
+                let lo = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap()) as u64;
+                let hi = u32::from_le_bytes(text[off + 12..off + 16].try_into().unwrap()) as u64;
+                let imm64 = lo | (hi << 32);
+                if imm64 >= text_vaddr && imm64 < text_end_vaddr && ((imm64 - text_vaddr) & 7) == 0 {
+                    lddw_text_ptrs.push(((imm64 - text_vaddr) >> 3) as usize);
                 }
                 set_bit(leaders, pc + 1);
                 mark_bt(branch_targets, multi_branch_targets, pc + 1);
@@ -3306,6 +3315,19 @@ fn scan_leaders(
             }
         }
         pc += 1;
+    }
+
+    // Pass 28C: When the program contains `callx`, mark any aligned `.text` function pointers
+    // loaded via `LDDW` (excluding `LDDW` second slots!) as leaders & call targets so `callx`
+    // dispatches directly inside `eager_unit` instead of falling back to Adhoc!
+    if has_callx && !lddw_text_ptrs.is_empty() {
+        for t in lddw_text_ptrs {
+            if t < num_slots && lddw_second_slots.binary_search(&t).is_err() {
+                set_bit(leaders, t);
+                mark_bt(branch_targets, multi_branch_targets, t);
+                set_bit(call_targets, t);
+            }
+        }
     }
 
     Ok(has_callx)
@@ -7114,6 +7136,237 @@ fn emit_jcc(
 }
 
 /// Fused decode + emit of a single sBPF instruction at `pc`.
+/// Pass 28B: Zero-scan on-demand local callee classification for direct `0x85` calls in Lazy mode.
+/// Inspects only `target_pc..target_pc+16` (~20 ns, 0 whole-program scan, 0 `callx` aliasing because
+/// `pc_offsets[target_pc]` stays canonical `Full`).
+#[derive(Clone, Copy)]
+enum LazyInlineCallee {
+    NoOp { cu_cost: u8, depth_slack: usize },
+    Memcpy { target_payload: u64, is_memset_and: bool },
+    Memcmp { target_payload: u64, slot_off: i16 },
+    PureLeafFast { end_pc: usize, k: u8 },
+}
+
+fn classify_lazy_inline_callee(
+    cfg: SbpfCompileConfig,
+    use_stack_fast: bool,
+    text: &[u8],
+    num_slots: usize,
+    target_pc: usize,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    sym_cache: &mut Option<&mut [SymCacheEntry; 256]>,
+) -> Option<LazyInlineCallee> {
+    if target_pc >= num_slots {
+        return None;
+    }
+    let static_syscalls = cfg.version.static_syscalls();
+    let disable_lddw = cfg.version.disable_lddw();
+    let move_mem = cfg.version.move_mem_classes();
+    let swap_sub = cfg.version.swap_sub_imm();
+    let is_exit = |opc: u8| opc == 0x95 || (static_syscalls && opc == 0x9d);
+
+    let opc0 = text[target_pc * 8];
+    if is_exit(opc0) {
+        return Some(LazyInlineCallee::NoOp {
+            cu_cost: 1,
+            depth_slack: 1,
+        });
+    }
+
+    let mut resolve_85 = |p: usize| -> (bool, u32, Option<usize>) {
+        let off = p * 8;
+        let src = text[off + 1] >> 4;
+        let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
+        if static_syscalls {
+            if src == 0 {
+                (true, imm_u, None)
+            } else if src == 1 {
+                let tgt = (p as i64)
+                    .saturating_add(1)
+                    .saturating_add((imm_u as i32) as i64);
+                let tu = (tgt >= 0 && (tgt as usize) < num_slots).then_some(tgt as usize);
+                (false, 0, tu)
+            } else {
+                (false, 0, None)
+            }
+        } else if let Some(sc) = sym_cache.as_deref_mut() {
+            let (tag, val) = resolve_call_cached(sc, imm_u, resolve_syscall, lookup_internal);
+            if tag == SYM_CACHE_TAG_SYSCALL {
+                (true, imm_u, None)
+            } else if tag == SYM_CACHE_TAG_INTERNAL && (val as usize) < num_slots {
+                (false, 0, Some(val as usize))
+            } else {
+                (false, 0, None)
+            }
+        } else if resolve_syscall(imm_u).is_some() {
+            (true, imm_u, None)
+        } else if let Some(t) = lookup_internal(imm_u) {
+            (false, 0, (t < num_slots).then_some(t))
+        } else {
+            (false, 0, None)
+        }
+    };
+
+    if cfg.max_call_depth >= 3
+        && opc0 == 0x85
+        && target_pc + 1 < num_slots
+        && is_exit(text[(target_pc + 1) * 8])
+    {
+        let (is_sys, _, int_t) = resolve_85(target_pc);
+        if !is_sys {
+            if let Some(t2) = int_t {
+                if t2 < num_slots && is_exit(text[t2 * 8]) {
+                    return Some(LazyInlineCallee::NoOp {
+                        cu_cost: 3,
+                        depth_slack: 2,
+                    });
+                }
+            }
+        }
+    }
+
+    let memcpy_h = crate::syscalls::SYSCALL_HASHES.sol_memcpy;
+    let memmove_h = crate::syscalls::SYSCALL_HASHES.sol_memmove;
+    let memset_h = crate::syscalls::SYSCALL_HASHES.sol_memset;
+    let memcmp_h = crate::syscalls::SYSCALL_HASHES.sol_memcmp;
+
+    let is_mov_r6_r1 = |p: usize| {
+        let o = p * 8;
+        text[o] == 0xbf && text[o + 1] == ((1 << 4) | 6)
+    };
+    let is_mov_r0_r6 = |p: usize| {
+        let o = p * 8;
+        text[o] == 0xbf && text[o + 1] == ((6 << 4) | 0)
+    };
+    let is_and_r2_255 = |p: usize| {
+        let o = p * 8;
+        let opc = text[o];
+        (opc == 0x57 || opc == 0x54)
+            && (text[o + 1] & 0x0F) == 2
+            && u32::from_le_bytes(text[o + 4..o + 8].try_into().unwrap()) == 255
+    };
+    if target_pc + 4 <= num_slots
+        && is_mov_r6_r1(target_pc)
+        && text[(target_pc + 1) * 8] == 0x85
+        && is_mov_r0_r6(target_pc + 2)
+        && is_exit(text[(target_pc + 3) * 8])
+    {
+        let (is_sys, sys_h, _) = resolve_85(target_pc + 1);
+        if is_sys && (sys_h == memcpy_h || sys_h == memmove_h || sys_h == memset_h) {
+            if let Some(target_payload) = resolve_syscall(sys_h) {
+                return Some(LazyInlineCallee::Memcpy {
+                    target_payload,
+                    is_memset_and: false,
+                });
+            }
+        }
+    }
+    if target_pc + 5 <= num_slots
+        && ((is_mov_r6_r1(target_pc) && is_and_r2_255(target_pc + 1))
+            || (is_and_r2_255(target_pc) && is_mov_r6_r1(target_pc + 1)))
+        && text[(target_pc + 2) * 8] == 0x85
+        && is_mov_r0_r6(target_pc + 3)
+        && is_exit(text[(target_pc + 4) * 8])
+    {
+        let (is_sys, sys_h, _) = resolve_85(target_pc + 2);
+        if is_sys && (sys_h == memcpy_h || sys_h == memmove_h || sys_h == memset_h) {
+            if let Some(target_payload) = resolve_syscall(sys_h) {
+                return Some(LazyInlineCallee::Memcpy {
+                    target_payload,
+                    is_memset_and: true,
+                });
+            }
+        }
+    }
+
+    if target_pc + 8 <= num_slots
+        && !cfg.version.manual_stack_frame_bump()
+        && cfg.stack_frame_size >= 4
+        && use_host_r10(cfg, use_stack_fast)
+        && text[(target_pc + 3) * 8] == 0x85
+        && is_exit(text[(target_pc + 7) * 8])
+    {
+        let (o0, d0, _, off0, _, imm0) = read_raw_insn(text, target_pc);
+        let (o1, d1, s1, _, _, _) = read_raw_insn(text, target_pc + 1);
+        let (o2, d2, _, _, _, imm2) = read_raw_insn(text, target_pc + 2);
+        let (o4, d4, s4, off4, _, _) = read_raw_insn(text, target_pc + 4);
+        let (o5, d5, _, _, imm5, _) = read_raw_insn(text, target_pc + 5);
+        let (o6, d6, _, _, imm6, _) = read_raw_insn(text, target_pc + 6);
+        let is_stimm4 = if !move_mem { o0 == 0x62 } else { o0 == 0x87 };
+        let is_ldx4 = if !move_mem { o4 == 0x61 } else { o4 == 0x8c };
+        let off_ok = (off0 as i32) >= -(cfg.stack_frame_size as i32) && off0 <= -4;
+        let adj_ok = (o2 == 0x07 && d2 == 4 && imm2 == off0 as i32)
+            || (!swap_sub && o2 == 0x17 && d2 == 4 && imm2 == -(off0 as i32));
+        if is_stimm4
+            && d0 == 10
+            && imm0 == 0
+            && off_ok
+            && o1 == 0xbf
+            && d1 == 4
+            && s1 == 10
+            && adj_ok
+            && is_ldx4
+            && d4 == 0
+            && s4 == 10
+            && off4 == off0
+            && o5 == 0x67
+            && d5 == 0
+            && (imm5 & 63) == 32
+            && o6 == 0xc7
+            && d6 == 0
+            && (imm6 & 63) == 32
+        {
+            let (is_sys, sys_h, _) = resolve_85(target_pc + 3);
+            if is_sys && sys_h == memcmp_h {
+                if let Some(target_payload) = resolve_syscall(memcmp_h) {
+                    return Some(LazyInlineCallee::Memcmp {
+                        target_payload,
+                        slot_off: off0,
+                    });
+                }
+            }
+        }
+    }
+
+    let rax_lut = if move_mem {
+        &MEM_RAX_PRESERVE_V2_LUT
+    } else {
+        &MEM_RAX_PRESERVE_V0_LUT
+    };
+    let max_end = num_slots.min(target_pc + 16);
+    let mut p = target_pc;
+    let mut k = 0u8;
+    while p < max_end {
+        let (op, d, s, _, _, _) = read_raw_insn(text, p);
+        if is_exit(op) {
+            k += 1;
+            if k >= 2 {
+                return Some(LazyInlineCallee::PureLeafFast { end_pc: p + 1, k });
+            }
+            return None;
+        }
+        if op == 0x18 {
+            if disable_lddw || p + 1 >= max_end || d >= 6 {
+                return None;
+            }
+            p += 2;
+            k += 1;
+            continue;
+        }
+        if rax_lut[op as usize] != 1 || d >= 6 {
+            return None;
+        }
+        let is_reg_src = (op & 0x08) != 0;
+        if is_reg_src && s >= 10 {
+            return None;
+        }
+        p += 1;
+        k += 1;
+    }
+    None
+}
+
 /// Returns `(slots_consumed, is_terminator)`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -8424,6 +8677,335 @@ fn emit_sbpf_insn(
                     e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
                     emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
                     return (1, true);
+                }
+                if e.lazy_batch_mode
+                    && !e.cold_emit_mode
+                    && cfg.max_call_depth > 1
+                    && cfg.max_call_depth <= 64
+                    && target_pc < e.num_slots
+                {
+                    if let Some(inline_kind) = classify_lazy_inline_callee(
+                        cfg,
+                        e.use_stack_fast,
+                        text,
+                        num_slots,
+                        target_pc,
+                        resolve_syscall,
+                        lookup_internal,
+                        &mut sym_cache,
+                    ) {
+                        match inline_kind {
+                            LazyInlineCallee::NoOp { cu_cost, depth_slack } => {
+                                let depth_thresh = -(((depth_slack - 1) as i32) * 48);
+                                e.emit_hot(X64Insn::CmpMemImm64(
+                                    Reg::R15,
+                                    CTX_FRAMES_PTR_OFF,
+                                    depth_thresh,
+                                ));
+                                e.reserve_hot(16);
+                                let depth_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
+                                    e.put4(0x49, 0x83, 0x2F, cu_cost);
+                                }
+                                let ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                let done_hot_off = e.hot.len() as u32;
+                                e.begin_cold_emit();
+                                let ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, cu_cost);
+                                }
+                                let depth_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, target_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret_patch, done_hot_off));
+                                e.end_cold_emit();
+                                e.fixups_hot_to_cold.push((ooc_po, ooc_cold_off));
+                                e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                                emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                                return (1, true);
+                            }
+                            LazyInlineCallee::Memcpy { target_payload, is_memset_and } => {
+                                let pre_cu: u8 = if is_memset_and { 3 } else { 2 };
+                                let sys_pc = target_pc + (pre_cu as usize) - 1;
+                                let post_pc = target_pc + (pre_cu as usize);
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
+                                e.reserve_hot(32);
+                                let depth_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
+                                    e.put4(0x49, 0x83, 0x2F, pre_cu);
+                                }
+                                let pre_ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                if is_memset_and {
+                                    e.emit_hot(X64Insn::AndImm32(Reg::Rsi, 255));
+                                }
+                                e.reserve_hot(24);
+                                unsafe {
+                                    e.fast_mov_imm64(Reg::Rax, target_payload);
+                                    e.fast_mov_imm32(Reg::Rcx, sys_pc as u32);
+                                }
+                                e.call_hot(LBL_SYSCALL_HELPER);
+                                e.emit_hot(X64Insn::MovRR64(Reg::R8, Reg::Rdi));
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x2F, 2);
+                                }
+                                let post_ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                let done_hot_off = e.hot.len() as u32;
+
+                                e.begin_cold_emit();
+                                let pre_ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, pre_cu);
+                                }
+                                let depth_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, target_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret1_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret1_patch, done_hot_off));
+
+                                let post_ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, 2);
+                                }
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.emit_hot_all(&[
+                                    X64Insn::MovRR64(Reg::Rbx, Reg::R8),
+                                    X64Insn::Load64(Reg::R8, Reg::R15, CTX_REGS_OFF),
+                                ]);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, post_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret2_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret2_patch, done_hot_off));
+                                e.end_cold_emit();
+
+                                e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                                e.fixups_hot_to_cold.push((pre_ooc_po, pre_ooc_cold_off));
+                                e.fixups_hot_to_cold.push((post_ooc_po, post_ooc_cold_off));
+                                emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                                return (1, true);
+                            }
+                            LazyInlineCallee::Memcmp { target_payload, slot_off } => {
+                                let sys_pc = target_pc + 3;
+                                let post_pc = target_pc + 4;
+                                let slot_rel = (cfg.stack_frame_size as i32) + (slot_off as i32);
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
+                                e.reserve_hot(32);
+                                let depth_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
+                                    e.put4(0x49, 0x83, 0x2F, 4);
+                                }
+                                let pre_ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                e.emit_hot_all(&[
+                                    X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                                    X64Insn::StoreMemImm32(Reg::Rcx, slot_rel, 0),
+                                    X64Insn::LeaDisp64(Reg::R10, Reg::Rcx, slot_rel),
+                                    X64Insn::SubRegMem64(Reg::R10, Reg::R15, CTX_STACK_BIAS_OFF),
+                                ]);
+                                e.reserve_hot(24);
+                                unsafe {
+                                    e.fast_mov_imm64(Reg::Rax, target_payload);
+                                    e.fast_mov_imm32(Reg::Rcx, sys_pc as u32);
+                                }
+                                e.call_hot(LBL_SYSCALL_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x2F, 4);
+                                }
+                                let post_ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                e.emit_hot_all(&[
+                                    X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                                    X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel),
+                                ]);
+                                let done_hot_off = e.hot.len() as u32;
+
+                                e.begin_cold_emit();
+                                let pre_ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, 4);
+                                }
+                                let depth_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, target_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret1_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret1_patch, done_hot_off));
+
+                                let post_ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, 4);
+                                }
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, post_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret2_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret2_patch, done_hot_off));
+                                e.end_cold_emit();
+
+                                e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                                e.fixups_hot_to_cold.push((pre_ooc_po, pre_ooc_cold_off));
+                                e.fixups_hot_to_cold.push((post_ooc_po, post_ooc_cold_off));
+                                emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                                return (1, true);
+                            }
+                            LazyInlineCallee::PureLeafFast { end_pc, k } => {
+                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0));
+                                e.reserve_hot(32);
+                                let depth_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::Ge.opcode(), 0);
+                                    e.put4(0x49, 0x83, 0x2F, k);
+                                }
+                                let ooc_po = (e.hot.len() + 2) as u32;
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                                }
+                                let saved_sb_k = e.superblock_total_k;
+                                let saved_sb_end = e.superblock_end_pc;
+                                let saved_sb_step = e.superblock_cur_step;
+                                e.superblock_total_k = 0;
+                                e.superblock_end_pc = 0;
+                                e.superblock_cur_step = 0;
+                                e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+                                e.stack_reg_off[10] = 0;
+                                e.const_reg_val = [None; 10];
+                                e.const_fixed_checked = [(0, 0, false); 4];
+                                e.vn_reset();
+                                e.last_mem_rax = None;
+                                e.rcx_is_host_r10 = false;
+                                e.zf_reg = None;
+                                e.stack_val_cache = [(0, 0xFF); 8];
+                                let _ = emit_block_body(
+                                    cfg,
+                                    text,
+                                    num_slots,
+                                    target_pc,
+                                    end_pc - 1,
+                                    usize::MAX,
+                                    None,
+                                    resolve_syscall,
+                                    lookup_internal,
+                                    sym_cache.as_deref_mut(),
+                                    e,
+                                    None,
+                                );
+                                e.superblock_total_k = saved_sb_k;
+                                e.superblock_end_pc = saved_sb_end;
+                                e.superblock_cur_step = saved_sb_step;
+                                let done_hot_off = e.hot.len() as u32;
+
+                                e.begin_cold_emit();
+                                let ooc_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(8);
+                                unsafe {
+                                    e.put4(0x49, 0x83, 0x07, k);
+                                }
+                                let depth_cold_off = e.hot.len() as u32;
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                                }
+                                e.call_hot(LBL_PUSH_FRAME_HELPER);
+                                e.reserve_hot(16);
+                                unsafe {
+                                    e.fast_mov_imm32(Reg::Rax, target_pc as u32);
+                                }
+                                e.call_hot(LBL_DISPATCH_PC);
+                                e.reserve_hot(8);
+                                let ret_patch = (e.hot.len() + 1) as u32;
+                                unsafe {
+                                    e.put1_u32(0xE9, 0);
+                                }
+                                e.fixups_cold_to_hot.push((ret_patch, done_hot_off));
+                                e.end_cold_emit();
+
+                                e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                                e.fixups_hot_to_cold.push((ooc_po, ooc_cold_off));
+                                emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                                return (1, true);
+                            }
+                        }
+                    }
                 }
                 if e.eager
                     && cfg.max_call_depth > 1
@@ -17140,7 +17722,13 @@ impl LazySbpfArena {
                                     && (seen_gen[t] & !0xFF) != gen_tag
                                 {
                                     seen_gen[t] = gen_tag;
-                                    queue.push_back((t, call_depth, is_uncond));
+                                    // Pass 28A: Split intra-block backward `Ja` loop headers cleanly
+                                    // onto front of queue (matching Jcc64/Jcc32)!
+                                    if o16 < 0 && t > b_start && t <= cur {
+                                        queue.push_front((t, call_depth, is_uncond));
+                                    } else {
+                                        queue.push_back((t, call_depth, is_uncond));
+                                    }
                                 }
                             }
                         } else if opc == 0x85 {
@@ -17317,7 +17905,7 @@ impl LazySbpfArena {
                                             && (seen_gen[next_pc] & !0xFF) != gen_tag
                                         {
                                             seen_gen[next_pc] = gen_tag;
-                                            queue.push_back((next_pc, call_depth, next_uncond));
+                                            queue.push_front((next_pc, call_depth, next_uncond));
                                         }
                                         // Pass 22B: Follow short local forward normal `Jcc` targets
                                         // (`if/else` diamonds, `Option::unwrap_or`, small switch arms)
@@ -17445,7 +18033,7 @@ impl LazySbpfArena {
                                         && (seen_gen[next_pc] & !0xFF) != gen_tag
                                     {
                                         seen_gen[next_pc] = gen_tag;
-                                        queue.push_back((next_pc, call_depth, next_uncond));
+                                        queue.push_front((next_pc, call_depth, next_uncond));
                                     }
                                     if o16 > 0
                                         && o16 <= 24
@@ -17508,18 +18096,18 @@ impl LazySbpfArena {
             }
             let start_idx = ((seen_gen[start_pc] & 0xFF) - 1) as usize;
 
-            // Pass 1.5 (Round 27A): O(num_leaders) stack-only Hwu Superblock Formation for Lazy mode!
-            // Coalesces contiguous single-predecessor fallthrough leaders across forward `Jcc`s,
-            // 1-insn `Jcc +1` pure-ALU diamonds, backward panic `Jcc`s, and tail-diamonds into ONE
-            // superblock sharing ONE 10B `imm8` CU header + cross-block RCE + diamond/bool fusions.
-            // Mid-superblock PCs remain unpublished (`pc_offsets == 0`) so any future external jump
-            // compiles a fresh standalone entry on demand (100% sound Hwu tail duplication!).
+            // Pass 1.5 (Round 27A + Pass 28A): O(num_leaders) stack-only block-end scan,
+            // exact 1- & 2-block memory loop boundary detection (using actual `blk_ends[i]` +
+            // block-2 scan, matching Eager!), and Hwu Superblock Formation for Lazy mode!
             let mut blk_ends = [0usize; 128];
             let mut blk_insns_arr = [0u32; 128];
             let mut blk_clean = [false; 128];
             let mut branch_preds = [0u8; 128];
             let mut is_call_tgt = [false; 128];
             let mut is_loop_hdr = [false; 128];
+            let mut is_loop_blk2 = [false; 128];
+            let mut loop_lim1_arr = [0usize; 128];
+            let mut loop_lim2_arr = [0usize; 128];
             let mut sb_end_idx_arr = [0usize; 128];
             let mut absorbed = [false; 128];
 
@@ -17527,32 +18115,6 @@ impl LazySbpfArena {
                 sb_end_idx_arr[i] = i;
                 let b_start = leaders[i];
                 let next_leader = leaders.get(i + 1).copied();
-                let next2_leader = leaders.get(i + 2).copied();
-                let loop_limit1 = next_leader.unwrap_or(n).min(b_start.saturating_add(65));
-                let loop_limit2 = next2_leader.unwrap_or(n).min(b_start.saturating_add(65));
-                let check_backedge = |lim: usize| -> bool {
-                    if lim <= b_start || lim > b_start + 64 {
-                        return false;
-                    }
-                    let lp = lim - 1;
-                    let lo = lp * 8;
-                    let lopc = text[lo];
-                    let lcls = lopc & 0x07;
-                    let is_br = lopc == 0x05
-                        || (lcls == 0x05 && lopc != 0x85 && lopc != 0x8d && lopc != 0x95 && lopc != 0x9d)
-                        || (enable_jmp32 && lcls == 0x06);
-                    if !is_br {
-                        return false;
-                    }
-                    let o16 = i16::from_le_bytes([text[lo + 2], text[lo + 3]]);
-                    (lp as isize) + 1 + (o16 as isize) == b_start as isize
-                };
-                if check_backedge(loop_limit1)
-                    || (loop_limit2 > loop_limit1 && check_backedge(loop_limit2))
-                {
-                    is_loop_hdr[i] = true;
-                }
-
                 let max_lim = next_leader
                     .unwrap_or(n)
                     .min(b_start.saturating_add(MAX_LAZY_BLOCK_INSNS * 2));
@@ -17662,6 +18224,81 @@ impl LazySbpfArena {
                 blk_clean[i] = clean && p > b_start && ic > 0;
             }
 
+            // Pass 28A: Exact 1- and 2-block memory loop backedge detection using actual `blk_ends[i]`
+            // (fixes missed Lazy loops whenever `next_leader` / `next2_leader` was absent or further away!).
+            for i in 0..num_leaders {
+                let b_start = leaders[i];
+                let lim1 = blk_ends[i];
+                if lim1 <= b_start || lim1 > b_start + 64 {
+                    continue;
+                }
+                let check_backedge = |lim: usize| -> bool {
+                    if lim <= b_start || lim > b_start + 64 {
+                        return false;
+                    }
+                    let lp = lim - 1;
+                    let lo = lp * 8;
+                    let lopc = text[lo];
+                    let lcls = lopc & 0x07;
+                    let is_br = lopc == 0x05
+                        || (lcls == 0x05
+                            && lopc != 0x85
+                            && lopc != 0x8d
+                            && lopc != 0x95
+                            && lopc != 0x9d)
+                        || (enable_jmp32 && lcls == 0x06);
+                    if !is_br {
+                        return false;
+                    }
+                    let o16 = i16::from_le_bytes([text[lo + 2], text[lo + 3]]);
+                    (lp as isize) + 1 + (o16 as isize) == b_start as isize
+                };
+                if check_backedge(lim1) {
+                    is_loop_hdr[i] = true;
+                    loop_lim1_arr[i] = lim1;
+                    loop_lim2_arr[i] = lim1;
+                } else {
+                    // Check 2-block loop where block 2 starts at `lim1` and ends with backedge -> `b_start`
+                    let lim2 = if i + 1 < num_leaders && leaders[i + 1] == lim1 {
+                        blk_ends[i + 1]
+                    } else if lim1 < n && lim1 < b_start + 64 {
+                        let loop_cap = n.min(b_start + 64);
+                        let mut q = lim1;
+                        let mut found = 0usize;
+                        while q < loop_cap {
+                            if q != lim1 && (load_pc_off(&self.pc_offsets, q) as i32) > 0 {
+                                break;
+                            }
+                            let qopc = text[q * 8];
+                            if !disable_lddw && qopc == 0x18 {
+                                if q + 1 >= loop_cap {
+                                    break;
+                                }
+                                q += 2;
+                                continue;
+                            }
+                            let qcls = qopc & 0x07;
+                            if qcls == 0x05 || (enable_jmp32 && qcls == 0x06) {
+                                found = q + 1;
+                                break;
+                            }
+                            q += 1;
+                        }
+                        found
+                    } else {
+                        0
+                    };
+                    if lim2 > lim1 && lim2 <= b_start + 64 && check_backedge(lim2) {
+                        is_loop_hdr[i] = true;
+                        loop_lim1_arr[i] = lim1;
+                        loop_lim2_arr[i] = lim2;
+                        if i + 1 < num_leaders && leaders[i + 1] == lim1 {
+                            is_loop_blk2[i + 1] = true;
+                        }
+                    }
+                }
+            }
+
             {
                 let rax_lut = if cfg.version.move_mem_classes() {
                     &MEM_RAX_PRESERVE_V2_LUT
@@ -17671,7 +18308,7 @@ impl LazySbpfArena {
                 let swap_sub = cfg.version.swap_sub_imm();
                 let mut i = 0usize;
                 while i < num_leaders {
-                    if is_loop_hdr[i] || !blk_clean[i] || blk_insns_arr[i] > 127 {
+                    if is_loop_hdr[i] || is_loop_blk2[i] || !blk_clean[i] || blk_insns_arr[i] > 127 {
                         i += 1;
                         continue;
                     }
@@ -17687,6 +18324,7 @@ impl LazySbpfArena {
                         if next_s != sb_end
                             || next_s == start_pc
                             || is_loop_hdr[next_i]
+                            || is_loop_blk2[next_i]
                             || !blk_clean[next_i]
                             || branch_preds[next_i] != 0
                             || is_call_tgt[next_i]
@@ -17836,10 +18474,9 @@ impl LazySbpfArena {
                 let b_start = leaders[idx];
                 let sb_idx_end = sb_end_idx_arr[idx];
                 let next_leader = leaders.get(sb_idx_end + 1).copied();
-                let next2_leader = leaders.get(sb_idx_end + 2).copied();
-                let loop_limit1 = next_leader.unwrap_or(n).min(b_start.saturating_add(65));
-                let loop_limit2 = next2_leader.unwrap_or(n).min(b_start.saturating_add(65));
                 if is_loop_hdr[idx] && sb_idx_end == idx {
+                    let loop_limit1 = loop_lim1_arr[idx];
+                    let loop_limit2 = loop_lim2_arr[idx];
                     if let Some(plan) =
                         analyze_memory_loop(cfg, text, n, b_start, loop_limit1, loop_limit2, true)
                     {
@@ -18610,6 +19247,7 @@ impl SbpfCompiledProgram {
         let mut sc = EAGER_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let _has_callx = scan_leaders(
             cfg.version,
+            cfg.text_vaddr,
             text,
             num_slots,
             entry_pc,

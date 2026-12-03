@@ -2732,6 +2732,7 @@ impl FixedNativeArena {
     /// # Safety
     /// `trampoline_addr` and `body_addr` must be valid executable code addresses in this arena.
     #[inline]
+    #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
         f(ctx_ptr, body_addr);
@@ -2899,6 +2900,7 @@ impl MonotonicLazyArena {
     }
 
     #[inline]
+    #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
         f(ctx_ptr, body_addr);
@@ -3298,6 +3300,7 @@ impl DualMappedLazyArena {
     }
 
     #[inline]
+    #[inline(always)]
     pub unsafe fn call_trampoline(trampoline_addr: u64, ctx_ptr: *mut u8, body_addr: u64) {
         let f: unsafe extern "C" fn(*mut u8, u64) = std::mem::transmute(trampoline_addr as usize);
         f(ctx_ptr, body_addr);

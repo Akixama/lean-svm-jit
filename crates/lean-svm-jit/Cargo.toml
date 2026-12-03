@@ -71,3 +71,7 @@ required-features = ["litesvm-compat"]
 [[test]]
 name = "rent_state_diff"
 required-features = ["litesvm-compat"]
+
+[[test]]
+name = "replay_1000_blocks"
+required-features = ["litesvm-compat"]

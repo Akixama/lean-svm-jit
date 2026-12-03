@@ -26,7 +26,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::jit::{
     CTX_CALLX_TBL_OFF, CTX_CALL_DEPTH_OFF, CTX_CU_OFF, CTX_EXIT_CODE_OFF, CTX_FRAMES_OFF,
@@ -109,6 +109,7 @@ pub enum SbpfExitCode {
     TrapDivZeroRip = 14,
     TrapDivOverflowRip = 15,
     RceDeoptRip = 16,
+    RceDeoptDirect = 17,
     Continue = 0xFFFF_FFFF,
 }
 
@@ -132,6 +133,7 @@ impl SbpfExitCode {
             14 => Self::TrapDivZeroRip,
             15 => Self::TrapDivOverflowRip,
             16 => Self::RceDeoptRip,
+            17 => Self::RceDeoptDirect,
             0xFFFF_FFFF => Self::Continue,
             _ => Self::UnsupportedInstruction,
         }
@@ -378,7 +380,8 @@ const LBL_RCE_W_32: u32 = 76;
 const LBL_RCE_W_33: u32 = 77;
 const LBL_RCE_W_42: u32 = 78;
 const LBL_RCE_W_51: u32 = 79;
-const NUM_GLOBAL_LBLS: usize = 80;
+const LBL_RCE_DEOPT_DIRECT: u32 = 80;
+const NUM_GLOBAL_LBLS: usize = 81;
 
 /// Return the specialized `Rcx`-preserving RCE helper label for common Rust/Anchor/Borsh ABI
 /// object spans (Pass 20A + Pass 21B + Pass 24B), or `None` for generic `LBL_RCE_RESOLVE_{R,W}`.
@@ -1122,6 +1125,10 @@ struct FastEmitter {
     fault_sites_hot: Vec<(u32, u32, u16, u16)>,
     /// Same as `fault_sites_hot` for calls emitted while `cold_emit_mode == true` (rebased by `hot_len`).
     fault_sites_cold: Vec<(u32, u32, u16, u16)>,
+    /// Pass 26B: `(cold_imm32_off, fault_step)` for direct-PC cold RCE deopt stubs whose
+    /// `mov edx, imm32` CU refund is patched in `finish_fault_block(ic)` (0 `fault_sites` lookup!).
+    rce_refund_patches_cold: Vec<(u32, u16)>,
+    rce_refund_mark_cold: usize,
     fault_mark_hot: usize,
     fault_mark_cold: usize,
     cur_fault_pc: u32,
@@ -1306,6 +1313,8 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity((num_slots / 8).min(65_536) + 16),
             fault_sites_cold: Vec::new(),
+            rce_refund_patches_cold: Vec::new(),
+            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1410,6 +1419,8 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity(8),
             fault_sites_cold: Vec::new(),
+            rce_refund_patches_cold: Vec::new(),
+            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1514,6 +1525,8 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity(128),
             fault_sites_cold: Vec::new(),
+            rce_refund_patches_cold: Vec::new(),
+            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1624,6 +1637,8 @@ impl FastEmitter {
         self.lddw_sentinel_pcs.clear();
         self.fault_sites_hot.clear();
         self.fault_sites_cold.clear();
+        self.rce_refund_patches_cold.clear();
+        self.rce_refund_mark_cold = 0;
         self.fault_mark_hot = 0;
         self.fault_mark_cold = 0;
         self.cur_fault_pc = 0;
@@ -1636,6 +1651,7 @@ impl FastEmitter {
     fn begin_fault_block(&mut self) {
         self.fault_mark_hot = self.fault_sites_hot.len();
         self.fault_mark_cold = self.fault_sites_cold.len();
+        self.rce_refund_mark_cold = self.rce_refund_patches_cold.len();
     }
 
     #[inline(always)]
@@ -1665,6 +1681,19 @@ impl FastEmitter {
             if entry.3 == 0 {
                 entry.3 = ic16;
             }
+        }
+        if self.rce_refund_mark_cold < self.rce_refund_patches_cold.len() {
+            let cold_buf = if self.cold_emit_mode {
+                &mut self.hot
+            } else {
+                &mut self.cold
+            };
+            for &(imm_off, fstep) in &self.rce_refund_patches_cold[self.rce_refund_mark_cold..] {
+                let refund = ic.saturating_sub(fstep as u32);
+                let p = imm_off as usize;
+                cold_buf[p..p + 4].copy_from_slice(&refund.to_le_bytes());
+            }
+            self.rce_refund_mark_cold = self.rce_refund_patches_cold.len();
         }
         self.fault_mark_hot = self.fault_sites_hot.len();
         self.fault_mark_cold = self.fault_sites_cold.len();
@@ -5073,6 +5102,24 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         e.jmp_hot(LBL_EPILOGUE);
     }
 
+    // Pass 26B: Direct-PC zero-lookup RCE deopt helper (`Rax = fault_pc`, `Rdx = cu_refund`):
+    // Refunds exact CU in-JIT, stores `ctx.next_pc = Rax`, sets `RceDeoptDirect` (0 `fault_sites`
+    // binary search, 0 `lazy_arena.lock()` on deopt!).
+    {
+        e.define_hot(LBL_RCE_DEOPT_DIRECT);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMem64(Reg::Rdx, Reg::R15, CTX_CU_OFF),
+            X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_CU_OFF),
+            X64Insn::Store64(Reg::R15, Reg::Rax, CTX_NEXT_PC_OFF),
+            X64Insn::StoreMemImm32(
+                Reg::R15,
+                CTX_EXIT_CODE_OFF,
+                SbpfExitCode::RceDeoptDirect as i32,
+            ),
+        ]);
+        e.jmp_hot(LBL_EPILOGUE);
+    }
+
     // Standard terminating trap stubs (expect Rax = fault_pc)
     for &(lbl, code) in &[
         (LBL_TRAP_DEPTH, SbpfExitCode::CallDepthExceeded),
@@ -6863,10 +6910,38 @@ fn emit_jcc(
             unsafe {
                 e.put4(0x49, 0x83, 0x07, rem_k as u8);
             }
+            if e.pure_leaf_zero_push {
+                let limit_off = e.frames_limit_off;
+                if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
+                        X64Insn::MovImm64(Reg::Rcx, NOR69_FRAME_TAG),
+                        X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+                    ]);
+                    e.call_hot(LBL_PUSH_NOR69_HELPER);
+                    e.emit_hot_all(&[X64Insn::MovImm64(
+                        Reg::Rax,
+                        (thunk_exit_pc as u64) | LEAF_FRAME_TAG,
+                    )]);
+                    e.call_hot(LBL_PUSH_LEAF_HELPER);
+                } else {
+                    e.call_hot(LBL_PUSH_LEAF_FROM_SLOT);
+                }
+            }
             if let Some(mlbl) = materialize_lbl {
                 e.call_hot(mlbl);
             }
-            emit_transfer(e, target_pc, None);
+            if e.eager && target_pc >= 0 && (target_pc as usize) < e.num_slots {
+                if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
+                    e.call_hot(LBL_BLOCK_BASE + (target_pc as u32));
+                    e.jmp_hot(LBL_BLOCK_BASE + (thunk_exit_pc as u32));
+                } else {
+                    emit_transfer(e, target_pc, None);
+                }
+            } else {
+                emit_transfer(e, target_pc, None);
+            }
             e.define_hot(skip_lbl);
         }
         return false;
@@ -12246,23 +12321,33 @@ fn emit_block_body(
                     && !win.has_speculative_span
                     && win.num_dirty_checks == 0
                     && !has_stack_alias
+                    && !win.needs_write
+                    && !win.needs_write2
                     && fault_probe.is_none()
                 {
-                    // Pass 23A: 5-byte (1-base) / 6-byte (2-base) Cold RCE Deopt Stub!
-                    // Replaces 100–400 bytes of duplicated cold `LBL_MEM_*` re-emission with a single
-                    // `call LBL_RCE_DEOPT_RIP` + `fault_sites_cold` entry recording `(cur, step_idx, ic)`!
-                    // On an RCE miss (cold TLB / CoW / OOB / dirty alias), Rust refunds `ic - step_idx`
-                    // CU and executes the single block from `cur` via cached `Adhoc`, then resumes hot!
+                    // Pass 26A + 26B: Direct-PC zero-lookup cold RCE deopt stub for READ-ONLY
+                    // RCE windows (WRITE-RCE windows stay 100% in-JIT via out-of-line cold
+                    // `LBL_MEM_W` below so Agave CoW first-writes NEVER deopt out of JIT!).
+                    // Emits `mov eax, fault_pc; mov edx, refund (patched in finish_fault_block);
+                    // jmp LBL_RCE_DEOPT_DIRECT` -> 0 `fault_sites` entry, 0 binary search,
+                    // 0 `lazy_arena.lock()`, and CU already refunded in-JIT!
                     e.begin_cold_emit();
                     let slow1_cold_off = e.hot.len() as u32;
                     if slow1_cnt > 0 {
                         e.emit_hot(X64Insn::PopReg(Reg::Rdx));
                     }
                     let slow0_cold_off = e.hot.len() as u32;
-                    e.cur_fault_pc = cur as u32;
-                    e.cur_fault_step = step_idx as u16;
-                    e.call_hot(LBL_RCE_DEOPT_RIP);
-                    e.record_fault_site();
+                    let fault_step = (step_idx as u16).wrapping_add(e.cur_fault_step_bias);
+                    e.emit_hot(X64Insn::MovImm32(Reg::Rax, cur as u32));
+                    // Always 5-byte `mov edx, imm32` (`BA <u32>`) so `finish_fault_block(ic)`
+                    // can patch exact `ic.saturating_sub(fault_step)` in-place!
+                    e.reserve_hot(8);
+                    let refund_imm_off = (e.hot.len() + 1) as u32;
+                    unsafe {
+                        e.put1_u32(0xBA, 0);
+                    }
+                    e.rce_refund_patches_cold.push((refund_imm_off, fault_step));
+                    e.jmp_hot(LBL_RCE_DEOPT_DIRECT);
                     e.end_cold_emit();
 
                     for &po in &slow1_patches[..slow1_cnt] {
@@ -16593,6 +16678,7 @@ impl AssembledUnit {
             )
     }
 
+    #[inline(always)]
     unsafe fn execute_at_start(
         &self,
         ctx: &mut SbpfJitContext,
@@ -16602,6 +16688,7 @@ impl AssembledUnit {
         self.execute_at_start_counted(ctx, trampoline, pass_callx).map(|_| ())
     }
 
+    #[inline(always)]
     unsafe fn execute_at_start_counted(
         &self,
         ctx: &mut SbpfJitContext,
@@ -17792,6 +17879,125 @@ struct LazyCompileEnv<'a> {
     lookup_internal: &'a dyn Fn(u32) -> Option<usize>,
 }
 
+/// Cache-line-padded active worker counter (eliminates cross-core false sharing on 16+ threads).
+#[repr(align(64))]
+struct PaddedAtomicUsize(std::sync::atomic::AtomicUsize);
+
+const LAZY_ACTIVE_SLOTS: usize = 16;
+
+static NEXT_LAZY_WORKER_SLOT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static LAZY_WORKER_SLOT: usize =
+        NEXT_LAZY_WORKER_SLOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            & (LAZY_ACTIVE_SLOTS - 1);
+}
+
+#[inline(always)]
+fn lazy_worker_slot() -> usize {
+    LAZY_WORKER_SLOT.with(|&s| s)
+}
+
+/// Immutable warm-dispatch metadata for `LazySbpfArena`, published once via `OnceLock` so every
+/// warm Lazy invocation executes with ZERO `Mutex` acquisition and ZERO shared-cache-line RMW!
+struct LazyFastMeta {
+    trampoline_addr: u64,
+    arena_base: u64,
+    arena_cap: usize,
+    pc_offsets_ptr: *const std::sync::atomic::AtomicU32,
+    pc_offsets_len: usize,
+    /// Dekker `SeqCst` wrap/patch barrier: set `true` ONLY while arena wraparound or exclusive
+    /// inline-cache patching checks `total_active()`. Non-wrapping concurrent cold compiles
+    /// leave `wrapping == false` so warm workers NEVER stall!
+    wrapping: std::sync::atomic::AtomicBool,
+    active_slots: [PaddedAtomicUsize; LAZY_ACTIVE_SLOTS],
+}
+
+// SAFETY: `LazyFastMeta` points into `LazySbpfArena` whose `DualMappedLazyArena` slab and
+// `pc_offsets` allocation remain at fixed addresses until `SbpfCompiledProgram::drop(&mut self)`.
+unsafe impl Send for LazyFastMeta {}
+unsafe impl Sync for LazyFastMeta {}
+
+impl LazyFastMeta {
+    fn from_arena(a: &LazySbpfArena) -> Box<Self> {
+        Box::new(Self {
+            trampoline_addr: a.trampoline_addr,
+            arena_base: a.arena.base_addr(),
+            arena_cap: a.arena.cap_bytes(),
+            pc_offsets_ptr: a.pc_offsets.as_ptr(),
+            pc_offsets_len: a.pc_offsets.len(),
+            wrapping: std::sync::atomic::AtomicBool::new(false),
+            active_slots: std::array::from_fn(|_| {
+                PaddedAtomicUsize(std::sync::atomic::AtomicUsize::new(0))
+            }),
+        })
+    }
+
+    #[inline]
+    fn total_active(&self) -> usize {
+        let mut sum = 0usize;
+        for s in &self.active_slots {
+            sum += s.0.load(std::sync::atomic::Ordering::Acquire);
+        }
+        sum
+    }
+}
+
+struct LazySlotGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+impl Drop for LazySlotGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Pre-extracted Adhoc cache entry stored at a stable heap address for the lifetime of
+/// `SbpfCompiledProgram` (zero `Arc` clone/drop, zero `block_entries.first()` per hit!).
+struct AdhocCacheEntry {
+    key: u64,
+    unit: AssembledUnit,
+    block_hot_off: u32,
+    start_pc: u32,
+    insn_count: u32,
+}
+
+struct AdhocStore {
+    map: HashMap<u64, usize>,
+    entries: Vec<Box<AdhocCacheEntry>>,
+}
+
+impl AdhocStore {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            entries: Vec::new(),
+        }
+    }
+}
+
+const ADHOC_L1_SIZE: usize = 64;
+
+#[inline(always)]
+fn build_lddw_second_bitmap(cfg: SbpfCompileConfig, text: &[u8], num_slots: usize) -> Box<[u64]> {
+    if cfg.version.disable_lddw() || num_slots == 0 || text.len() < num_slots * 8 {
+        return Box::new([]);
+    }
+    let mut bits = vec![0u64; (num_slots + 63) / 64];
+    let mut p = 0usize;
+    while p < num_slots {
+        if text[p * 8] == 0x18 {
+            if p + 1 < num_slots {
+                bits[(p + 1) >> 6] |= 1u64 << ((p + 1) & 63);
+            }
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    bits.into_boxed_slice()
+}
+
 /// Direct in-JIT lazy compilation callback (`Runtime_CompileLazy`): compiles the missing trace
 /// straight into `DualMappedLazyArena` without unwinding `CALL`/`RET` or exiting to Rust!
 unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
@@ -17804,33 +18010,64 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
     if pc >= env.prog.num_slots {
         return 0;
     }
+    if env.prog.is_lddw_second_slot_fast(pc, env.text) {
+        return 0;
+    }
     let mut guard = env.prog.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
     let Some(lazy) = guard.as_mut() else {
         return 0;
     };
     let existing = lazy.pc_offsets[pc].load(std::sync::atomic::Ordering::Acquire);
-    if existing == LDDW_SECOND_SLOT_SENTINEL
-        || is_lddw_second_slot_in_text(env.prog.cfg.version, env.text, pc)
-    {
+    if existing == LDDW_SECOND_SLOT_SENTINEL {
         return 0;
     }
     if (existing as i32) > 0 {
         return lazy.arena.base_addr() + (existing as u64);
     }
-    let active = env
-        .prog
-        .lazy_active_depth
-        .load(std::sync::atomic::Ordering::Acquire);
-    match lazy.compile_block(
+    // Pass 26E: Dekker `SeqCst` check for exclusive direct backpatching (`allow_patch`):
+    // - If other threads are active (`total_active() > 1`), leave `wrapping == false` so ZERO
+    //   warm worker threads stall, and compile cleanly with `allow_patch = false`!
+    // - If sole active thread (`total_active() <= 1`), raise Dekker `wrapping = true`, fence,
+    //   re-check `total_active() <= 1`; if still sole thread, safely enable `allow_patch = true`!
+    let mut set_wrap = false;
+    let allow_patch = if let Some(meta) = env.prog.lazy_fast.get() {
+        if meta.total_active() <= 1 {
+            meta.wrapping.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            if meta.total_active() <= 1 {
+                set_wrap = true;
+                true
+            } else {
+                meta.wrapping.store(false, std::sync::atomic::Ordering::Release);
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let res = lazy.compile_block(
         env.prog.cfg,
         pc,
         env.text,
         env.resolve_syscall,
         env.lookup_internal,
         false,
-        active <= 1,
-    ) {
-        Ok(body_addr) => body_addr,
+        allow_patch,
+    );
+    if set_wrap {
+        if let Some(meta) = env.prog.lazy_fast.get() {
+            meta.wrapping.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    match res {
+        Ok(body_addr) => {
+            env.prog
+                .lazy_compile_batches
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            body_addr
+        }
         Err(_) => 0,
     }
 }
@@ -17861,11 +18098,20 @@ pub struct SbpfCompiledProgram {
     cfg: SbpfCompileConfig,
     num_slots: usize,
     owned_text: Option<Box<[u8]>>,
+    /// Pass 26C: Precomputed 1-bit-per-slot `LDDW` second-slot bitmap (empty when `disable_lddw()`).
+    lddw_second_bitmap: Box<[u64]>,
     eager_unit: Option<AssembledUnit>,
     lazy_arena: Mutex<Option<LazySbpfArena>>,
-    lazy_active_depth: std::sync::atomic::AtomicUsize,
-    /// Keyed by `(start_pc, single_step, use_stack_fast)`.
-    adhoc_cache: Mutex<HashMap<(usize, bool, bool), Arc<AssembledUnit>>>,
+    /// Pass 26E: Lock-free warm-dispatch metadata + 16 cache-line-padded active worker slots.
+    lazy_fast: std::sync::OnceLock<Box<LazyFastMeta>>,
+    /// Pass 26D: Lock-free 64-slot direct-mapped L1 Adhoc cache pointing to stable `Box` entries
+    /// owned by `adhoc_cache` (never freed until `Drop`, zero `Arc` clone/drop, zero `Mutex` on hit!).
+    adhoc_l1: [std::sync::atomic::AtomicPtr<AdhocCacheEntry>; ADHOC_L1_SIZE],
+    adhoc_cache: Mutex<AdhocStore>,
+    /// Cold-path runtime telemetry (only touched on RceDeopt, Adhoc, or Lazy compile batch).
+    rce_deopt_count: std::sync::atomic::AtomicU64,
+    adhoc_run_count: std::sync::atomic::AtomicU64,
+    lazy_compile_batches: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for SbpfCompiledProgram {
@@ -17957,15 +18203,23 @@ impl SbpfCompiledProgram {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
+        let lddw_second_bitmap = build_lddw_second_bitmap(cfg, text, num_slots);
         if lazy || num_slots == 0 {
             return Ok(Self {
                 cfg,
                 num_slots,
                 owned_text: None,
+                lddw_second_bitmap,
                 eager_unit: None,
                 lazy_arena: Mutex::new(None),
-                lazy_active_depth: std::sync::atomic::AtomicUsize::new(0),
-                adhoc_cache: Mutex::new(HashMap::new()),
+                lazy_fast: std::sync::OnceLock::new(),
+                adhoc_l1: std::array::from_fn(|_| {
+                    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
+                }),
+                adhoc_cache: Mutex::new(AdhocStore::new()),
+                rce_deopt_count: std::sync::atomic::AtomicU64::new(0),
+                adhoc_run_count: std::sync::atomic::AtomicU64::new(0),
+                lazy_compile_batches: std::sync::atomic::AtomicU64::new(0),
             });
         }
 
@@ -18658,7 +18912,11 @@ impl SbpfCompiledProgram {
                             e.zf_reg = None;
                             e.callee_body_kind = CalleeFrameKind::PureLeaf;
                             e.pure_leaf_zero_push = true;
-                            e.superblock_end_pc = sb_end;
+                            // When `fallthrough_exit == true`, the 1-insn `exit` at `sb_end` is
+                            // folded into the superblock's `Ret`, so a `Jcc` at `sb_end - 1` MUST
+                            // still be treated as an internal superblock side-exit (`next_pc = sb_end
+                            // < superblock_end_pc`) to refund 1 CU and materialize the 0-push frame!
+                            e.superblock_end_pc = sb_end + usize::from(fallthrough_exit);
                             e.superblock_total_k = sb_k as u32;
                             e.begin_fault_block();
                             let (_, step_h, _) = emit_block_body(
@@ -18805,7 +19063,7 @@ impl SbpfCompiledProgram {
                             e.callee_body_kind = CalleeFrameKind::PureLeaf;
                             e.pure_leaf_zero_push = true;
                             e.pure_leaf_thunk_exit_pc = Some(exit_blk_pc);
-                            e.superblock_end_pc = sb_end;
+                            e.superblock_end_pc = sb_end + usize::from(fallthrough_exit);
                             e.superblock_total_k = (sb_k as u32) + 1;
                             e.begin_fault_block();
                             e.cur_fault_step_bias = 1;
@@ -19446,10 +19704,17 @@ impl SbpfCompiledProgram {
             cfg,
             num_slots,
             owned_text: None,
+            lddw_second_bitmap,
             eager_unit: Some(eager_unit),
             lazy_arena: Mutex::new(None),
-            lazy_active_depth: std::sync::atomic::AtomicUsize::new(0),
-            adhoc_cache: Mutex::new(HashMap::new()),
+            lazy_fast: std::sync::OnceLock::new(),
+            adhoc_l1: std::array::from_fn(|_| {
+                std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())
+            }),
+            adhoc_cache: Mutex::new(AdhocStore::new()),
+            rce_deopt_count: std::sync::atomic::AtomicU64::new(0),
+            adhoc_run_count: std::sync::atomic::AtomicU64::new(0),
+            lazy_compile_batches: std::sync::atomic::AtomicU64::new(0),
         };
         if crate::runtime_validator::runtime_validation_enabled(cfg.validate_on_compile) {
             if let Some(unit) = prog.eager_unit.as_ref() {
@@ -19500,13 +19765,46 @@ impl SbpfCompiledProgram {
         ))
     }
 
+    /// Returns `(rce_deopts, adhoc_runs, lazy_compile_batches)` observed on this program.
+    pub fn runtime_telemetry(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.rce_deopt_count.load(Relaxed),
+            self.adhoc_run_count.load(Relaxed),
+            self.lazy_compile_batches.load(Relaxed),
+        )
+    }
+
+    /// Resets cold-path runtime telemetry counters to zero.
+    pub fn reset_runtime_telemetry(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.rce_deopt_count.store(0, Relaxed);
+        self.adhoc_run_count.store(0, Relaxed);
+        self.lazy_compile_batches.store(0, Relaxed);
+    }
+
+    /// Pass 26C: O(1) 1-bit `LDDW` second-slot lookup via precomputed forward bitmap
+    /// (with zero-cost `false` when `disable_lddw()` or `num_slots == 0`).
+    #[inline(always)]
+    fn is_lddw_second_slot_fast(&self, pc: usize, text: &[u8]) -> bool {
+        if self.cfg.version.disable_lddw() || pc == 0 || pc >= self.num_slots {
+            return false;
+        }
+        let w = pc >> 6;
+        if w < self.lddw_second_bitmap.len() {
+            ((self.lddw_second_bitmap[w] >> (pc & 63)) & 1) != 0
+        } else {
+            is_lddw_second_slot_in_text(self.cfg.version, text, pc)
+        }
+    }
+
     pub fn machine_code_length(&self) -> usize {
         if let Some(u) = &self.eager_unit {
             u.code_len()
         } else {
             let adhoc: usize = {
                 let guard = self.adhoc_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.values().map(|u| u.code_len()).sum()
+                guard.entries.iter().map(|e| e.unit.code_len()).sum()
             };
             let lazy_used: usize = {
                 let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
@@ -19593,6 +19891,7 @@ impl SbpfCompiledProgram {
             (LBL_RCE_W_71, "RCE_W_71"),
             (LBL_RCE_W_87, "RCE_W_87"),
             (LBL_RCE_DEOPT_RIP, "RCE_DEOPT_RIP"),
+            (LBL_RCE_DEOPT_DIRECT, "RCE_DEOPT_DIRECT"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -19638,7 +19937,7 @@ impl SbpfCompiledProgram {
         } else {
             let adhoc: usize = {
                 let guard = self.adhoc_cache.lock().unwrap_or_else(|e| e.into_inner());
-                guard.values().map(|u| u.mem_size()).sum()
+                guard.entries.iter().map(|e| e.unit.mem_size()).sum()
             };
             let lazy_mem: usize = {
                 let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
@@ -19810,12 +20109,33 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::TrapDivZeroRip
                 && code != SbpfExitCode::TrapDivOverflowRip
                 && code != SbpfExitCode::RceDeoptRip
+                && code != SbpfExitCode::RceDeoptDirect
             {
                 return Ok((code, total_steps));
             }
             if code == SbpfExitCode::Continue || code == SbpfExitCode::ExactStepOoc {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+                return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptDirect {
+                self.rce_deopt_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mat_depth = if mat && ctx.call_depth > 0 {
+                    Some(ctx.call_depth)
+                } else {
+                    None
+                };
+                let code = self.run_with_text_inner(
+                    ctx,
+                    ctx.next_pc as usize,
+                    text,
+                    &|h| lookup_syscall(h).then_some(u64::from(h)),
+                    lookup_internal,
+                    trampoline,
+                    true,
+                    mat_depth,
+                )?;
                 return Ok((code, total_steps));
             }
             if code == SbpfExitCode::RceDeoptRip {
@@ -19932,12 +20252,33 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::TrapDivZeroRip
                 && code != SbpfExitCode::TrapDivOverflowRip
                 && code != SbpfExitCode::RceDeoptRip
+                && code != SbpfExitCode::RceDeoptDirect
             {
                 return Ok((code, total_steps));
             }
             if code == SbpfExitCode::Continue {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+                return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptDirect {
+                self.rce_deopt_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mat_depth = if mat && ctx.call_depth > 0 {
+                    Some(ctx.call_depth)
+                } else {
+                    None
+                };
+                let code = self.run_with_text_inner(
+                    ctx,
+                    ctx.next_pc as usize,
+                    text,
+                    &|h| lookup_syscall(h).then_some(u64::from(h)),
+                    lookup_internal,
+                    trampoline,
+                    true,
+                    mat_depth,
+                )?;
                 return Ok((code, total_steps));
             }
             if code == SbpfExitCode::RceDeoptRip {
@@ -20159,8 +20500,13 @@ impl SbpfCompiledProgram {
             extra_frames.as_mut_ptr() as u64
         };
         let live_frames_ptr = self.cfg.max_call_depth > 1 && self.cfg.max_call_depth <= 64;
+        let base_neg_u64 = (-(((self.cfg.max_call_depth as i64) - 1) * 48)) as u64;
         ctx.frames_ptr = if live_frames_ptr {
-            (((ctx.call_depth as i64) - ((self.cfg.max_call_depth as i64) - 1)) * 48) as u64
+            if ctx.call_depth == 0 {
+                base_neg_u64
+            } else {
+                (((ctx.call_depth as i64) - ((self.cfg.max_call_depth as i64) - 1)) * 48) as u64
+            }
         } else {
             frames_base
         };
@@ -20207,13 +20553,6 @@ impl SbpfCompiledProgram {
             Adhoc { block_hot_off: u32, start_pc: u32, insn_count: u32, stack_fast: bool },
         }
 
-        struct LazyDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for LazyDepthGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
-            }
-        }
-
         loop {
             if ctx.cu_remaining <= 0 {
                 ctx.next_pc = cur_pc as u64;
@@ -20225,13 +20564,6 @@ impl SbpfCompiledProgram {
                 ctx.next_pc = cur_pc as u64;
                 ctx.exit_code = SbpfExitCode::ExecutionOverrun as u32;
                 return Ok(SbpfExitCode::ExecutionOverrun);
-            }
-            // HIGH-1(c): Reject dispatch into an `LDDW` second slot even in Adhoc/deopt!
-            if is_lddw_second_slot_in_text(self.cfg.version, text, cur_pc) {
-                ctx.next_pc = cur_pc as u64;
-                ctx.exit_code = SbpfExitCode::CallOutsideTextSegment as u32;
-                convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
-                return Ok(SbpfExitCode::CallOutsideTextSegment);
             }
 
             ctx.next_pc = cur_pc as u64;
@@ -20256,15 +20588,18 @@ impl SbpfCompiledProgram {
                 });
 
             let active_src: ActiveSource;
-            let mut active_adhoc_unit: Option<Arc<AssembledUnit>> = None;
+            let mut active_adhoc_ref: Option<&AssembledUnit> = None;
+            let active_adhoc_owned: Option<Box<AdhocCacheEntry>>;
             // Held across BOTH execution AND post-execution fault resolution (`lookup_entry` /
             // `detect_header_mode`) so no concurrent thread can wrap/reset `lazy_arena` underneath!
-            let mut _lazy_depth_guard: Option<LazyDepthGuard<'_>> = None;
+            let mut _lazy_slot_guard: Option<LazySlotGuard<'_>> = None;
 
             if can_use_eager {
+                // Warm Eager hit: `pc_offsets[cur_pc] > 0` already proves `cur_pc` is NOT an LDDW 2nd slot!
                 let unit = self.eager_unit.as_ref().unwrap();
                 let res = unit.execute_at_start(ctx, trampoline, true);
-                if live_frames_ptr {
+                debug_assert!(!live_frames_ptr || (ctx.frames_ptr as i64) >= (base_neg_u64 as i64));
+                if live_frames_ptr && (ctx.frames_ptr != base_neg_u64 || ctx.call_depth != 0) {
                     if Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok)
                         && ctx.call_depth > 0
                     {
@@ -20275,187 +20610,351 @@ impl SbpfCompiledProgram {
                     }
                 }
                 res?;
+                if ctx.exit_code == SbpfExitCode::Ok as u32 {
+                    return Ok(SbpfExitCode::Ok);
+                }
                 active_src = ActiveSource::Eager;
             } else {
-                let ran_in_lazy_arena =
-                    if !force_adhoc_once && stack_fast_ok && !single_step_mode && self.eager_unit.is_none() {
-                        let dispatch: Option<(u64, u64, u64, u64, usize)> = {
-                            let mut guard = self
-                                .lazy_arena
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let res = if guard.is_none() {
-                                match LazySbpfArena::init_and_compile_first(
+                let ran_in_lazy_arena = if !force_adhoc_once
+                    && stack_fast_ok
+                    && !single_step_mode
+                    && self.eager_unit.is_none()
+                {
+                    // Pass 26E: Lock-Free Zero-Contention Warm Lazy Fast Path!
+                    // Uses Dekker `SeqCst` protocol (`active_slots[tid] += 1; fence; read wrapping`)
+                    // with 16 cache-line-padded per-thread active counters:
+                    // - ZERO `Mutex` lock on warm hits!
+                    // - ZERO shared cache-line atomic RMW bouncing!
+                    // - NEVER stalls behind concurrent non-wrapping cold compiles!
+                    // - Skips `is_lddw_second_slot_fast` completely when `(existing_off as i32) > 0`!
+                    let mut fast_dispatch: Option<(u64, u64, u64, u64, usize)> = None;
+                    if let Some(meta) = self.lazy_fast.get() {
+                        if cur_pc < meta.pc_offsets_len {
+                            let slot_atomic = &meta.active_slots[lazy_worker_slot()].0;
+                            slot_atomic.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                            if !meta.wrapping.load(std::sync::atomic::Ordering::Acquire) {
+                                let existing_off = (*meta.pc_offsets_ptr.add(cur_pc))
+                                    .load(std::sync::atomic::Ordering::Acquire);
+                                if (existing_off as i32) > 0 {
+                                    _lazy_slot_guard = Some(LazySlotGuard(slot_atomic));
+                                    fast_dispatch = Some((
+                                        meta.trampoline_addr,
+                                        meta.arena_base + (existing_off as u64),
+                                        meta.pc_offsets_ptr as u64,
+                                        meta.arena_base,
+                                        meta.arena_cap,
+                                    ));
+                                } else {
+                                    slot_atomic.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                                }
+                            } else {
+                                slot_atomic.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
+
+                    let dispatch: Option<(u64, u64, u64, u64, usize)> = if fast_dispatch.is_some() {
+                        fast_dispatch
+                    } else {
+                        // Cold path / first-compile / wraparound: validate LDDW 2nd slot first (O(1) bitmap!).
+                        if self.is_lddw_second_slot_fast(cur_pc, text) {
+                            ctx.next_pc = cur_pc as u64;
+                            ctx.exit_code = SbpfExitCode::CallOutsideTextSegment as u32;
+                            convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
+                            return Ok(SbpfExitCode::CallOutsideTextSegment);
+                        }
+                        let mut guard = self
+                            .lazy_arena
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let res = if guard.is_none() {
+                            match LazySbpfArena::init_and_compile_first(
+                                self.cfg,
+                                num_slots,
+                                cur_pc,
+                                text,
+                                resolve_syscall,
+                                lookup_internal,
+                            ) {
+                                Ok((a, body_addr)) => {
+                                    self.lazy_compile_batches
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let meta = LazyFastMeta::from_arena(&a);
+                                    let tramp = a.trampoline_addr;
+                                    let tbl = a.pc_offsets.as_ptr() as u64;
+                                    let base = a.arena.base_addr();
+                                    let cap = a.arena.cap_bytes();
+                                    *guard = Some(a);
+                                    let _ = self.lazy_fast.set(meta);
+                                    Some((tramp, body_addr, tbl, base, cap))
+                                }
+                                Err(_) => None,
+                            }
+                        } else if let Some(lazy) = guard.as_mut() {
+                            let existing_off = lazy.pc_offsets[cur_pc]
+                                .load(std::sync::atomic::Ordering::Acquire);
+                            if (existing_off as i32) > 0 {
+                                let base = lazy.arena.base_addr();
+                                let body_addr = base + (existing_off as u64);
+                                Some((
+                                    lazy.trampoline_addr,
+                                    body_addr,
+                                    lazy.pc_offsets.as_ptr() as u64,
+                                    base,
+                                    lazy.arena.cap_bytes(),
+                                ))
+                            } else {
+                                // Check Dekker exclusion ONLY if sole thread (for `allow_patch`) or arena full (`allow_wrap`).
+                                let meta = self.lazy_fast.get();
+                                let mut set_wrap = false;
+                                let mut allow_patch = false;
+                                if let Some(m) = meta {
+                                    if m.total_active() == 0 {
+                                        m.wrapping.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                                        if m.total_active() == 0 {
+                                            set_wrap = true;
+                                            allow_patch = true;
+                                        } else {
+                                            m.wrapping.store(false, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                }
+                                let mut comp_res = lazy.compile_block(
                                     self.cfg,
-                                    num_slots,
                                     cur_pc,
                                     text,
                                     resolve_syscall,
                                     lookup_internal,
-                                ) {
-                                    Ok((a, body_addr)) => {
-                                        let tramp = a.trampoline_addr;
-                                        let tbl = a.pc_offsets.as_ptr() as u64;
-                                        let base = a.arena.base_addr();
-                                        let cap = a.arena.cap_bytes();
-                                        *guard = Some(a);
-                                        Some((tramp, body_addr, tbl, base, cap))
+                                    set_wrap,
+                                    allow_patch,
+                                );
+                                // If non-wrapping compile ran out of arena space while other threads were active,
+                                // try once with Dekker wrap barrier in case active count dropped to 0.
+                                if comp_res.is_err() && !set_wrap {
+                                    if let Some(m) = meta {
+                                        m.wrapping.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                                        if m.total_active() == 0 {
+                                            set_wrap = true;
+                                            comp_res = lazy.compile_block(
+                                                self.cfg,
+                                                cur_pc,
+                                                text,
+                                                resolve_syscall,
+                                                lookup_internal,
+                                                true,
+                                                true,
+                                            );
+                                        } else {
+                                            m.wrapping.store(false, std::sync::atomic::Ordering::Release);
+                                        }
                                     }
-                                    Err(_) => None,
                                 }
-                            } else if let Some(lazy) = guard.as_mut() {
-                                let existing_off = lazy.pc_offsets[cur_pc]
-                                    .load(std::sync::atomic::Ordering::Acquire);
-                                if (existing_off as i32) > 0 {
-                                    let base = lazy.arena.base_addr();
-                                    let body_addr = base + (existing_off as u64);
-                                    Some((
-                                        lazy.trampoline_addr,
-                                        body_addr,
-                                        lazy.pc_offsets.as_ptr() as u64,
-                                        base,
-                                        lazy.arena.cap_bytes(),
-                                    ))
-                                } else {
-                                    let active = self
-                                        .lazy_active_depth
-                                        .load(std::sync::atomic::Ordering::Acquire);
-                                    let allow_wrap = active == 0;
-                                    match lazy.compile_block(
-                                        self.cfg,
-                                        cur_pc,
-                                        text,
-                                        resolve_syscall,
-                                        lookup_internal,
-                                        allow_wrap,
-                                        active == 0,
-                                    ) {
-                                        Ok(body_addr) => Some((
+                                if set_wrap {
+                                    if let Some(m) = meta {
+                                        m.wrapping.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                }
+                                match comp_res {
+                                    Ok(body_addr) => {
+                                        self.lazy_compile_batches
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        Some((
                                             lazy.trampoline_addr,
                                             body_addr,
                                             lazy.pc_offsets.as_ptr() as u64,
                                             lazy.arena.base_addr(),
                                             lazy.arena.cap_bytes(),
-                                        )),
-                                        Err(_) => None,
+                                        ))
                                     }
+                                    Err(_) => None,
                                 }
-                            } else {
-                                None
-                            };
-                            if res.is_some() {
-                                // Increment active depth WHILE HOLDING `lazy_arena` lock so no
-                                // concurrent thread can observe `active == 0` and reset/patch the
-                                // arena between lock release and jump into `body_addr`!
-                                self.lazy_active_depth
-                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                                _lazy_depth_guard = Some(LazyDepthGuard(&self.lazy_active_depth));
                             }
-                            res
-                        };
-                        if let Some((tramp_addr, body_addr, tbl_ptr, arena_base, arena_cap)) = dispatch {
-                            let compile_env = LazyCompileEnv {
-                                prog: self,
-                                text,
-                                resolve_syscall,
-                                lookup_internal,
-                            };
-                            ctx.trampoline_ptr = trampoline as usize as u64;
-                            ctx.num_slots = num_slots as u64;
-                            ctx.callx_table = tbl_ptr;
-                            ctx.compile_cb = lazy_compile_cb as *const () as usize as u64;
-                            ctx.compile_data = (&compile_env as *const LazyCompileEnv<'_>) as u64;
-                            #[cfg(all(target_arch = "x86_64", unix))]
-                            {
-                                let _ = (arena_base, arena_cap);
-                                x64::DualMappedLazyArena::call_trampoline(
-                                    tramp_addr,
-                                    ctx as *mut SbpfJitContext as *mut u8,
-                                    body_addr,
-                                );
-                            }
-                            #[cfg(not(all(target_arch = "x86_64", unix)))]
-                            {
-                                let _ = tramp_addr;
-                                let exec_res = x64::exec_x64_lazy_arena(
-                                    arena_base as *const u8,
-                                    arena_cap,
-                                    ctx as *mut SbpfJitContext as u64,
-                                    body_addr,
-                                    trampoline,
-                                    Some(lazy_compile_cb),
-                                );
-                                ctx.compile_cb = 0;
-                                ctx.compile_data = 0;
-                                if live_frames_ptr {
-                                    Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok);
-                                }
-                                exec_res?;
-                            }
-                            #[cfg(all(target_arch = "x86_64", unix))]
-                            {
-                                if live_frames_ptr {
-                                    Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, stack_fast_ok);
-                                }
-                                ctx.compile_cb = 0;
-                                ctx.compile_data = 0;
-                            }
-                            true
                         } else {
-                            false
+                            None
+                        };
+                        if res.is_some() {
+                            if let Some(m) = self.lazy_fast.get() {
+                                let slot_atomic = &m.active_slots[lazy_worker_slot()].0;
+                                slot_atomic.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                _lazy_slot_guard = Some(LazySlotGuard(slot_atomic));
+                            }
                         }
+                        res
+                    };
+
+                    if let Some((tramp_addr, body_addr, tbl_ptr, arena_base, arena_cap)) = dispatch {
+                        let compile_env = LazyCompileEnv {
+                            prog: self,
+                            text,
+                            resolve_syscall,
+                            lookup_internal,
+                        };
+                        ctx.trampoline_ptr = trampoline as usize as u64;
+                        ctx.num_slots = num_slots as u64;
+                        ctx.callx_table = tbl_ptr;
+                        ctx.compile_cb = lazy_compile_cb as *const () as usize as u64;
+                        ctx.compile_data = (&compile_env as *const LazyCompileEnv<'_>) as u64;
+                        #[cfg(all(target_arch = "x86_64", unix))]
+                        {
+                            let _ = (arena_base, arena_cap);
+                            x64::DualMappedLazyArena::call_trampoline(
+                                tramp_addr,
+                                ctx as *mut SbpfJitContext as *mut u8,
+                                body_addr,
+                            );
+                        }
+                        #[cfg(not(all(target_arch = "x86_64", unix)))]
+                        {
+                            let _ = tramp_addr;
+                            let exec_res = x64::exec_x64_lazy_arena(
+                                arena_base as *const u8,
+                                arena_cap,
+                                ctx as *mut SbpfJitContext as u64,
+                                body_addr,
+                                trampoline,
+                                Some(lazy_compile_cb),
+                            );
+                            ctx.compile_cb = 0;
+                            ctx.compile_data = 0;
+                            if live_frames_ptr
+                                && (ctx.frames_ptr != base_neg_u64 || ctx.call_depth != 0)
+                            {
+                                Self::sync_live_frames_after_exec(
+                                    self.cfg,
+                                    ctx,
+                                    frames_base,
+                                    stack_fast_ok,
+                                );
+                            }
+                            exec_res?;
+                        }
+                        #[cfg(all(target_arch = "x86_64", unix))]
+                        {
+                            ctx.compile_cb = 0;
+                            ctx.compile_data = 0;
+                            if live_frames_ptr
+                                && (ctx.frames_ptr != base_neg_u64 || ctx.call_depth != 0)
+                            {
+                                Self::sync_live_frames_after_exec(
+                                    self.cfg,
+                                    ctx,
+                                    frames_base,
+                                    stack_fast_ok,
+                                );
+                            }
+                        }
+                        if ctx.exit_code == SbpfExitCode::Ok as u32 {
+                            return Ok(SbpfExitCode::Ok);
+                        }
+                        true
                     } else {
                         false
-                    };
+                    }
+                } else {
+                    false
+                };
 
                 if ran_in_lazy_arena {
                     active_src = ActiveSource::LazyArena;
                 } else {
+                    // HIGH-1(c): O(1) precomputed bitmap check before Adhoc dispatch!
+                    if self.is_lddw_second_slot_fast(cur_pc, text) {
+                        ctx.next_pc = cur_pc as u64;
+                        ctx.exit_code = SbpfExitCode::CallOutsideTextSegment as u32;
+                        convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
+                        return Ok(SbpfExitCode::CallOutsideTextSegment);
+                    }
+                    self.adhoc_run_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     force_adhoc_once = false;
                     let adhoc_stack_fast = stack_fast_ok && !single_step_mode;
-                    let key = (cur_pc, single_step_mode, adhoc_stack_fast);
-                    let unit = {
-                        let mut guard = self
-                            .adhoc_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if let Some(u) = guard.get(&key) {
-                            Arc::clone(u)
+                    let key = ((cur_pc as u64) << 2)
+                        | ((single_step_mode as u64) << 1)
+                        | (adhoc_stack_fast as u64);
+                    // Pass 26D: Lock-free 64-slot direct-mapped L1 Adhoc cache (0 Mutex, 0 HashMap,
+                    // 0 Arc clone/drop, 0 `block_entries.first()` on hit!).
+                    let l1_idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize;
+                    let l1_ptr = self.adhoc_l1[l1_idx].load(std::sync::atomic::Ordering::Acquire);
+                    let entry_ref: &AdhocCacheEntry =
+                        if !l1_ptr.is_null() && (*l1_ptr).key == key {
+                            &*l1_ptr
                         } else {
-                            const MAX_ADHOC_CACHE_ENTRIES: usize = 16_384;
-                            if guard.len() >= MAX_ADHOC_CACHE_ENTRIES {
-                                guard.clear();
+                            let mut guard = self
+                                .adhoc_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if let Some(&idx) = guard.map.get(&key) {
+                                let ptr: *const AdhocCacheEntry = &*guard.entries[idx];
+                                self.adhoc_l1[l1_idx].store(
+                                    ptr as *mut AdhocCacheEntry,
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                                &*ptr
+                            } else {
+                                const MAX_ADHOC_CACHE_ENTRIES: usize = 16_384;
+                                let compiled = self
+                                    .compile_adhoc_unit(
+                                        cur_pc,
+                                        single_step_mode,
+                                        adhoc_stack_fast,
+                                        text,
+                                        resolve_syscall,
+                                        lookup_internal,
+                                    )
+                                    .expect("adhoc block compilation");
+                                let (b_off, b_pc, b_insns) = compiled
+                                    .block_entries
+                                    .first()
+                                    .copied()
+                                    .unwrap_or((0, cur_pc as u32, 1));
+                                let boxed = Box::new(AdhocCacheEntry {
+                                    key,
+                                    unit: compiled,
+                                    block_hot_off: b_off,
+                                    start_pc: b_pc,
+                                    insn_count: b_insns,
+                                });
+                                if guard.entries.len() < MAX_ADHOC_CACHE_ENTRIES {
+                                    let idx = guard.entries.len();
+                                    let ptr: *const AdhocCacheEntry = &*boxed;
+                                    guard.entries.push(boxed);
+                                    guard.map.insert(key, idx);
+                                    self.adhoc_l1[l1_idx].store(
+                                        ptr as *mut AdhocCacheEntry,
+                                        std::sync::atomic::Ordering::Release,
+                                    );
+                                    &*ptr
+                                } else {
+                                    // Overflow cap reached: execute one-off owned entry without
+                                    // ever freeing published stable `Box` pointers!
+                                    drop(guard);
+                                    active_adhoc_owned = Some(boxed);
+                                    active_adhoc_owned.as_deref().unwrap()
+                                }
                             }
-                            let compiled = Arc::new(
-                                self.compile_adhoc_unit(
-                                    cur_pc,
-                                    single_step_mode,
-                                    adhoc_stack_fast,
-                                    text,
-                                    resolve_syscall,
-                                    lookup_internal,
-                                )
-                                .expect("adhoc block compilation"),
-                            );
-                            guard.insert(key, Arc::clone(&compiled));
-                            compiled
-                        }
-                    };
-                    let res = unit.execute_at_start(ctx, trampoline, false);
-                    if live_frames_ptr {
-                        Self::sync_live_frames_after_exec(self.cfg, ctx, frames_base, adhoc_stack_fast);
+                        };
+                    let res = entry_ref.unit.execute_at_start(ctx, trampoline, false);
+                    debug_assert!(!live_frames_ptr || (ctx.frames_ptr as i64) >= (base_neg_u64 as i64));
+                    if live_frames_ptr && (ctx.frames_ptr != base_neg_u64 || ctx.call_depth != 0) {
+                        Self::sync_live_frames_after_exec(
+                            self.cfg,
+                            ctx,
+                            frames_base,
+                            adhoc_stack_fast,
+                        );
                     }
                     res?;
-                    let (b_off, b_pc, b_insns) = unit
-                        .block_entries
-                        .first()
-                        .copied()
-                        .unwrap_or((0, cur_pc as u32, 1));
-                    active_adhoc_unit = Some(unit);
+                    if ctx.exit_code == SbpfExitCode::Ok as u32 {
+                        return Ok(SbpfExitCode::Ok);
+                    }
+                    active_adhoc_ref = Some(&entry_ref.unit);
                     active_src = ActiveSource::Adhoc {
-                        block_hot_off: b_off,
-                        start_pc: b_pc,
-                        insn_count: b_insns,
+                        block_hot_off: entry_ref.block_hot_off,
+                        start_pc: entry_ref.start_pc,
+                        insn_count: entry_ref.insn_count,
                         stack_fast: adhoc_stack_fast,
                     };
                 }
@@ -20553,7 +21052,7 @@ impl SbpfCompiledProgram {
                         }
                     }
                     ActiveSource::Adhoc { .. } => {
-                        if let Some(ref u) = active_adhoc_unit {
+                        if let Some(u) = active_adhoc_ref {
                             if let Some(hit) = lookup_exact(&u.fault_sites, ret_hot_off) {
                                 return hit;
                             }
@@ -20600,7 +21099,16 @@ impl SbpfCompiledProgram {
                     convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
                     continue;
                 }
+                SbpfExitCode::RceDeoptDirect => {
+                    self.rce_deopt_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    cur_pc = ctx.next_pc as usize;
+                    force_adhoc_once = true;
+                    continue;
+                }
                 SbpfExitCode::RceDeoptRip => {
+                    self.rce_deopt_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let ret_hot_off = ctx.slow_mem_val as u32;
                     let (fault_pc, step_idx, ic) = resolve_fault_in_active(ret_hot_off);
                     let refund = ic.saturating_sub(step_idx);
@@ -20777,6 +21285,7 @@ impl SbpfCompiledProgram {
                 ("rce_w_71", LBL_RCE_W_71),
                 ("rce_w_87", LBL_RCE_W_87),
                 ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
+                ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
             ] {
                 let _ = writeln!(out, "helper={name},{}", h[lbl as usize]);
             }
@@ -20884,6 +21393,7 @@ impl SbpfCompiledProgram {
             ("rce_w_71", LBL_RCE_W_71),
             ("rce_w_87", LBL_RCE_W_87),
             ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
+            ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
         ] {
             let _ = writeln!(out, "helper={name},{}", rel_h(lbl));
         }

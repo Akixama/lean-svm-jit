@@ -1524,4 +1524,73 @@ theorem r28_lazy_exact_loop_bounds_backedge_sound
     (lim - bStart ≤ 64) := by
   omega
 
+-- ============================================================================
+-- Round 29 Proofs: Zero-Scan On-Demand Lazy Callee Shrink-Wrapping
+-- (`PureLeaf`, `R6Only`, `NoR69`, `R6Stack`, `R6R7`, `R6R7R8`, `FullInternal`)
+-- via Dedicated `sw_entries`, `LBL_DISPATCH_SW`, and `PureLeafThunk`
+-- ============================================================================
+
+/-- **Round 29 Theorem 1 (`r29_dispatch_sw_encoding_bijective_and_clean_continue`):**
+    Soundness of packing `(targetPc, swCode)` into `enc = targetPc + swCode * 2^24` for
+    `LBL_DISPATCH_SW` (`targetPc < 2^24`, `swCode ≤ 7`):
+    - Masking `enc % 2^24` recovers exact `targetPc` (stored to `CTX_NEXT_PC_OFF` so any
+      `fallback_continue` resumes canonically after `sync_live_frames_after_exec`).
+    - Shifting `enc / 2^24` recovers exact `swCode ∈ 0..=7` for `lazy_compile_cb`.
+    - `enc` fits strictly within unsigned 32-bit `mov eax, imm32` (`enc < 2^32`). -/
+theorem r29_dispatch_sw_encoding_bijective_and_clean_continue
+    (targetPc swCode : Nat)
+    (hPc : targetPc < 16777216) (hSw : swCode ≤ 7) :
+    let enc : Nat := targetPc + swCode * 16777216
+    (enc % 16777216 = targetPc) ∧
+    (enc / 16777216 = swCode) ∧
+    (enc < 4294967296) := by
+  dsimp only
+  omega
+
+/-- **Round 29 Theorem 2 (`r29_lazy_shrink_wrap_callee_abi_and_exit_internal_sound`):**
+    Soundness of Pass 29B dedicated `sw_entries` shrink-wrapped callees and `FullInternal`:
+    Because every entry into `sw_entries[targetPc]` is preceded by a direct `0x85` caller's
+    `LBL_PUSH_*_HELPER` (which increments `depth` from `callerDepth` to `calleeDepth = callerDepth + 1`
+    with `calleeDepth < maxCallDepth`), at every internal `EXIT`:
+    1. `calleeDepth ≥ 1`, equivalently `framesOff > -(maxCallDepth - 1) * 48` (proving
+       `LBL_EXIT_INTERNAL_HELPER` never triggers a root exit at `depth == 0`).
+    2. Decrementing `framesOff` by `48` restores exact caller `framesOff`.
+    3. For `NoR69`/`R6Stack`/`R6R7`/`R6R7R8`, bumping `r10` by `frameSz` on entry and
+       unbumping by `frameSz` on inline return restores exact caller `r10`. -/
+theorem r29_lazy_shrink_wrap_callee_abi_and_exit_internal_sound
+    (maxCallDepth callerDepth : Nat) (callerR10 frameSz : Int)
+    (hDepth : callerDepth + 1 < maxCallDepth) (hMax : maxCallDepth ≤ 64) :
+    let baseOff : Int := -(((maxCallDepth : Int) - 1) * 48)
+    let callerFramesOff : Int := ((callerDepth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let calleeFramesOff : Int := callerFramesOff + 48
+    let calleeR10 : Int := callerR10 + frameSz
+    (baseOff < calleeFramesOff) ∧
+    (calleeFramesOff ≤ 0) ∧
+    (calleeFramesOff - 48 = callerFramesOff) ∧
+    (calleeR10 - frameSz = callerR10) ∧
+    (-(63 * 48) ≤ baseOff) := by
+  dsimp only
+  omega
+
+/-- **Round 29 Theorem 3 (`r29_lazy_pure_leaf_thunk_cu_depth_exact`):**
+    Soundness of Pass 29A `PureLeafThunk` (`call pure_leaf_fast; exit`, `2 ≤ k ≤ 16`):
+    - Fast path checks `depth + 2 < maxCallDepth` (`framesOff < -48`) and deducts exact
+      `cuTotal = k + 2` (1 for thunk `call` + `k` for leaf body & `exit` + 1 for thunk `exit`).
+    - Cold OOC path restores exact `(cuBefore - (k + 2)) + (k + 2) = cuBefore` before
+      canonical `LBL_PUSH_FRAME_HELPER -> LBL_DISPATCH_PC`. -/
+theorem r29_lazy_pure_leaf_thunk_cu_depth_exact
+    (maxCallDepth depth k : Nat) (cuBefore : Int)
+    (hDepth : depth + 2 < maxCallDepth) (hMax : maxCallDepth ≤ 64)
+    (hK : 2 ≤ k ∧ k ≤ 16) :
+    let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let cuTotal : Nat := k + 2
+    let cuAfterFast : Int := cuBefore - (cuTotal : Int)
+    (framesOff < -48) ∧
+    (-(63 * 48) ≤ framesOff) ∧
+    (cuTotal ≤ 127) ∧
+    (cuAfterFast + (cuTotal : Int) = cuBefore) ∧
+    ((cuTotal : Int) ≤ cuBefore → 0 ≤ cuAfterFast) := by
+  dsimp only
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

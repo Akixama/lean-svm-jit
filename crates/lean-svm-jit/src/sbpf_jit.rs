@@ -3902,8 +3902,6 @@ fn scan_leaders(
                     lddw_text_ptrs.push(((imm64 - text_vaddr) >> 3) as usize);
                 }
                 set_bit(leaders, pc + 1);
-                mark_bt(branch_targets, multi_branch_targets, pc + 1);
-                set_bit(jmp_targets, pc + 1);
                 lddw_second_slots.push(pc + 1);
                 pc += 2;
                 continue;
@@ -6144,6 +6142,25 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
         e.jmp_hot(LBL_EPILOGUE_NOSTORE);
     }
 
+    // 8 shared L1i-hot leaf memory resolvers + loop-preheader & RCE span resolvers
+    for &(w, is_store) in &[
+        (MemWidth::B1, false),
+        (MemWidth::B2, false),
+        (MemWidth::B4, false),
+        (MemWidth::B8, false),
+        (MemWidth::B1, true),
+        (MemWidth::B2, true),
+        (MemWidth::B4, true),
+        (MemWidth::B8, true),
+    ] {
+        emit_mem_resolve_fast_hot(e, w, is_store);
+    }
+    emit_loop_resolve_region_helper_hot(e);
+    // Pass 33C: `LBL_RCE_RESOLVE_{R,W}` is only called when `!host_r10` or inside hoisted loops
+    // that already save/restore `Rcx` via `[rbp - 48]` — skip dead `PushReg/PopReg(Rcx)` (-2 insns/call)!
+    emit_rce_resolve_fast_hot(e, false, false);
+    emit_rce_resolve_fast_hot(e, true, false);
+
     // Pass 35A: Cold CoW write-RCE resolver (`Rax = lo_vm`, `Rdx = span_m1 ∈ 0..=254`, `R15 = ctx`,
     // `Rcx` preserved whether holding `host_r10` or 2-base `base2` host pointer!).
     // Calls `trampoline(CB_KIND_RESOLVE_ADDR)` with `(1 << 8) | (span_m1 + 1)`:
@@ -6198,25 +6215,6 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
             X64Insn::Ret,
         ]);
     }
-
-    // 8 shared L1i-hot leaf memory resolvers + loop-preheader & RCE span resolvers
-    for &(w, is_store) in &[
-        (MemWidth::B1, false),
-        (MemWidth::B2, false),
-        (MemWidth::B4, false),
-        (MemWidth::B8, false),
-        (MemWidth::B1, true),
-        (MemWidth::B2, true),
-        (MemWidth::B4, true),
-        (MemWidth::B8, true),
-    ] {
-        emit_mem_resolve_fast_hot(e, w, is_store);
-    }
-    emit_loop_resolve_region_helper_hot(e);
-    // Pass 33C: `LBL_RCE_RESOLVE_{R,W}` is only called when `!host_r10` or inside hoisted loops
-    // that already save/restore `Rcx` via `[rbp - 48]` — skip dead `PushReg/PopReg(Rcx)` (-2 insns/call)!
-    emit_rce_resolve_fast_hot(e, false, false);
-    emit_rce_resolve_fast_hot(e, true, false);
     e.define_hot(LBL_RCE_MISS_RET);
     e.emit_hot_all(&[
         X64Insn::XorRR32(Reg::Rax, Reg::Rax),
@@ -11684,6 +11682,18 @@ fn begin_streaming_block_ex(
         // JccRel32(Cond::S, cold_off): 0F 88 <rel32> (6 B, NOT-TAKEN 99.9999%!)
         e.jcc_hot_to_cold_off(Cond::S, cold_off);
         (block_hot_off, k_patch_pos, use_imm8)
+    } else if use_imm8 && e.cold_emit_mode {
+        // Pass 39C: 11-byte cold-block OOC header (`4B sub [r15], imm8; 2B jns +5; 5B call LBL_EXACT_OOC_COLD_RIP`),
+        // saving 3 bytes per Eager cold block `<= 127` insns with exact `ooc_cold_entries` lookup!
+        unsafe {
+            e.put4(0x49, 0x83, 0x2F, 0);
+            e.fast_jcc_rel8(Cond::Ns, 5);
+        }
+        e.call_hot(LBL_EXACT_OOC_COLD_RIP);
+        let cold_ret_off = e.hot.len() as u32;
+        e.cur_ooc_cold_idx = Some(e.ooc_cold_entries.len());
+        e.ooc_cold_entries.push((cold_ret_off, start_pc as u32, 0));
+        (block_hot_off, k_patch_pos, true)
     } else {
         e.cur_ooc_cold_idx = None;
         unsafe {
@@ -12910,6 +12920,81 @@ struct RceWindow {
     end_pc_excl: usize,
 }
 
+#[inline]
+fn is_direct_panic_block(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    start: usize,
+    depth: u8,
+) -> bool {
+    let abort_h = crate::syscalls::SYSCALL_HASHES.abort;
+    let panic_h = crate::syscalls::SYSCALL_HASHES.sol_panic;
+    let log_h = crate::syscalls::SYSCALL_HASHES.sol_log;
+    let static_syscalls = cfg.version.static_syscalls();
+    let disable_lddw = cfg.version.disable_lddw();
+    let mut p = start;
+    let mut steps = 0usize;
+    while p < num_slots && steps < 14 {
+        let (opc, _, src, o16, imm_u, _) = read_raw_insn(text, p);
+        if opc == 0x18 && !disable_lddw {
+            p += 2;
+            steps += 1;
+            continue;
+        }
+        if opc == 0x85 {
+            if !static_syscalls || src == 0 {
+                if imm_u == abort_h || imm_u == panic_h {
+                    return true;
+                }
+                if imm_u == log_h {
+                    p += 1;
+                    steps += 1;
+                    continue;
+                }
+            }
+            if depth < 2 {
+                let callee = if static_syscalls {
+                    if src == 1 {
+                        let t = (p as isize) + 1 + (imm_u as i32 as isize);
+                        if t >= 0 && (t as usize) < num_slots {
+                            Some(t as usize)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    lookup_internal(imm_u).filter(|&t| t < num_slots)
+                };
+                if let Some(c) = callee {
+                    if is_direct_panic_block(cfg, text, num_slots, lookup_internal, c, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if opc == 0x05 {
+            let nt = (p as isize) + 1 + (o16 as isize);
+            if nt >= 0 && (nt as usize) < num_slots {
+                p = nt as usize;
+                steps += 1;
+                continue;
+            }
+            return false;
+        }
+        if (opc & 0x07) == 0x05 || (opc & 0x07) == 0x06 {
+            return false;
+        }
+        p += 1;
+        steps += 1;
+    }
+    false
+}
+
 /// Scan forward up to 64 slots in the current basic block/superblock for 1- or 2-base non-stack
 /// memory spans (`>= 2` accesses off `base_r < 10`, plus optional interleaved `base_r2 < 10`,
 /// `LDDW`, `mul`, forward superblock `Jcc`, or 1-base Borsh cursor bypass) that coalesce into
@@ -12920,6 +13005,7 @@ fn find_rce_window(
     start_pc: usize,
     end_limit: usize,
     max_remaining: usize,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
     e: &FastEmitter,
 ) -> Option<RceWindow> {
     if max_remaining < 2 || start_pc + 2 > end_limit {
@@ -13085,7 +13171,25 @@ fn find_rce_window(
                 let is_reg = (opc & 0x08) != 0;
                 if is_cond_jcc && dst < 10 && (!is_reg || src < 10) {
                     if o16 != 1 {
-                        saw_cond_jcc = true;
+                        // Pass 39B: Branches targeting a cold panic/abort block (`is_cold_target` in
+                        // Eager or `is_direct_panic_block` in Lazy+Eager) are never taken on normal
+                        // mainnet executions; routing a speculative miss through 5B `LBL_RCE_DEOPT_COLD_RIP`
+                        // preserves 100% exact non-speculative panic/fault semantics with 0 warm deopts!
+                        let tgt = (p as isize) + 1 + (o16 as isize);
+                        let is_cold_exit = tgt >= 0
+                            && (tgt as usize) < e.num_slots
+                            && (e.is_cold_target(tgt as usize)
+                                || is_direct_panic_block(
+                                    cfg,
+                                    text,
+                                    e.num_slots,
+                                    lookup_internal,
+                                    tgt as usize,
+                                    0,
+                                ));
+                        if !is_cold_exit {
+                            saw_cond_jcc = true;
+                        }
                         non_mem_gap += 1;
                         if non_mem_gap > 14 {
                             break;
@@ -14998,7 +15102,7 @@ fn emit_block_body(
             if !is_r10_mem
                 && (mem_lut[opc1 as usize] != 0 || opc1 == 0x18 || e.superblock_total_k > 0)
             {
-                if let Some(mut win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
+                if let Some(mut win) = find_rce_window(cfg, text, cur, limit, max_rem, lookup_internal, e) {
                 // Pass 36B: Canonicalize 2-base Read+Write windows so the READ base is ALWAYS
                 // `base_r2` (checked FIRST) and the WRITE base is `base_r` (checked SECOND).
                 // Guarantees an OOB read NEVER triggers a spurious CoW materialization on the write base!
@@ -15901,6 +16005,8 @@ fn emit_block_body(
                         && const_span2_val <= 255
                         && (rdx_bias == (const_span2_val - 1) as i32 || rdx_bias == 0)
                         && cow_base2_fail_po.is_some());
+                // Pass 39B: Wide-span (`const_span > 255`) Write-RCE windows also use
+                // compact cold CoW-retry + 5-byte `LBL_RCE_DEOPT_COLD_RIP` (0 duplicated slow body!).
                 if e.use_cold_rce
                     && !e.cold_emit_mode
                     && !win.has_speculative_span
@@ -24142,13 +24248,15 @@ impl SbpfCompiledProgram {
         e.mem_wrappers_ptr = std::ptr::null();
         e.mem_wrappers_len = 0;
 
-        // Emit all cold panic/abort blocks + 1-slot trap blocks for LDDW 2nd slots into `e.cold`!
+        // Emit all cold panic/abort blocks + statically-targeted 1-slot trap blocks for LDDW 2nd slots into `e.cold`!
         if !sc.cold_blocks_list.is_empty() || !sc.lddw_second_slots.is_empty() {
             e.begin_cold_emit();
             for ci in 0..sc.cold_blocks_list.len() {
                 let (start_pc, blk_end) = sc.cold_blocks_list[ci];
                 let ft = sc.cold_blocks_list.get(ci + 1).map(|&(s, _)| s);
-                let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, start_pc);
+                let cold_use_imm8 = blk_end.saturating_sub(start_pc) <= 127;
+                let (block_hot_off, k_patch_pos, used_imm8) =
+                    begin_streaming_block_ex(&mut e, start_pc, false, cold_use_imm8);
                 e.is_root_block = get_bit(&root_reachable, start_pc);
                 let (cur, step_idx, terminated) = emit_block_body(
                     cfg,
@@ -24168,12 +24276,18 @@ impl SbpfCompiledProgram {
                 if !terminated {
                     emit_transfer(&mut e, cur as isize, ft);
                 }
-                finish_streaming_block(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos);
+                finish_streaming_block_ex(&mut e, block_hot_off, start_pc, step_idx, k_patch_pos, used_imm8);
             }
+            // Pass 39A: Only emit a cold 1-slot trap block for `pc2` when an actual static jump/call
+            // or `entry_pc` targets `pc2` (`get_bit(&sc.branch_targets, pc2)`). Dynamic `callx` /
+            // `LBL_DISPATCH_PC` still reject ALL `lddw_second_slots` via `LDDW_SECOND_SLOT_SENTINEL`!
             for &pc2 in &sc.lddw_second_slots {
-                let (block_hot_off, k_patch_pos) = begin_streaming_block(&mut e, pc2);
-                emit_trap_hot(&mut e, pc2, LBL_TRAP_UNSUPPORTED);
-                finish_streaming_block(&mut e, block_hot_off, pc2, 1, k_patch_pos);
+                if get_bit(&sc.branch_targets, pc2) {
+                    let (block_hot_off, k_patch_pos, used_imm8) =
+                        begin_streaming_block_ex(&mut e, pc2, false, true);
+                    emit_trap_hot(&mut e, pc2, LBL_TRAP_UNSUPPORTED);
+                    finish_streaming_block_ex(&mut e, block_hot_off, pc2, 1, k_patch_pos, used_imm8);
+                }
             }
             e.end_cold_emit();
         }

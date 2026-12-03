@@ -1680,7 +1680,9 @@ fn runtime_validator_eager_synthetic_and_mainnet_pump_jup() {
         }
     }
     assert_eq!(elf_count, 10, "expected all 10 mainnet ELFs validated in-process");
-    assert!(total_blocks > 100_000, "expected >100k mainnet blocks validated, got {total_blocks}");
+    // Pass 39A eliminates ~27K unreachable dead `lddw_second_slots` trap blocks across the 10 ELFs
+    // (120,881 -> 93,509 live reachable blocks).
+    assert!(total_blocks > 85_000, "expected >85k live mainnet blocks validated, got {total_blocks}");
     println!("[runtime-val eager mainnet TOTAL] elfs={elf_count} blocks={total_blocks} x64_insns={total_insns}");
 }
 

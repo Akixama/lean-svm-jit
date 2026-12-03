@@ -229,10 +229,10 @@ fn decode_pure_leaf_wrapper_cu(dec: &[(usize, Insn, usize)]) -> Option<i32> {
             _ => {}
         }
     }
-    // Pass 25A 4-insn `Memcpy` / `Memcmp` / `PureLeafFast` (`cmp [r15+3376], 0; jge`)
+    // Pass 25A/35D 4-insn `Memcpy` / `Memcmp` / `PureLeafFast` / `PureLeafSuperblock` (`cmp [r15+3376], 0|-48; jge`)
     if dec.len() >= 4 {
         if let (
-            Insn::CmpMemImm64(Reg::R15, 3376, 0),
+            Insn::CmpMemImm64(Reg::R15, 3376, 0 | -48),
             Insn::JccRel32(x64::Cond::Ge, _),
             Insn::SubMemImm64(Reg::R15, 0, k),
             Insn::JccRel32(x64::Cond::S, _),

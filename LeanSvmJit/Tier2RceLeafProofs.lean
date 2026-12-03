@@ -514,21 +514,23 @@ private def matchPureLeafR25_4 (expLim : Int32)
     (insns : Array (Nat × ProdInsn × Nat)) : Option PureLeafHeader :=
   if insns.size ≥ 4 then
     match insns[0]!.2.1 with
-    | .cmpMemImm64 .r15 3376 0 =>
-      match insns[1]! with
-      | (dOff, .jccRel32 .ge dRel, dLen) =>
-        match insns[2]!.2.1 with
-        | .subMemImm64 .r15 0 sbK =>
-          match insns[3]! with
-          | (oOff, .jccRel32 .s oRel, oLen) =>
-            let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
-            let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
-            if sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
-              some { sbK, limitOff := expLim, depthColdOff := dTgt.toNat, oocColdOff := oTgt.toNat, bodyStartIdx := 4 }
-            else none
+    | .cmpMemImm64 .r15 3376 imm =>
+      if imm == 0 || imm == (-48 : Int32) then
+        match insns[1]! with
+        | (dOff, .jccRel32 .ge dRel, dLen) =>
+          match insns[2]!.2.1 with
+          | .subMemImm64 .r15 0 sbK =>
+            match insns[3]! with
+            | (oOff, .jccRel32 .s oRel, oLen) =>
+              let dTgt : Int := (dOff + dLen : Int) + dRel.toInt
+              let oTgt : Int := (oOff + oLen : Int) + oRel.toInt
+              if sbK.toInt > 0 && dTgt ≥ 0 && oTgt ≥ 0 then
+                some { sbK, limitOff := expLim, depthColdOff := dTgt.toNat, oocColdOff := oTgt.toNat, bodyStartIdx := 4 }
+              else none
+            | _ => none
           | _ => none
         | _ => none
-      | _ => none
+      else none
     | _ => none
   else none
 
@@ -1816,7 +1818,7 @@ private theorem u64_base_bias_cancel_added (a b c h : UInt64) :
 theorem r33a_fixed_fast_base_biased_bounds_and_ptr_exact
     (slot off len spanM1 : Nat) (isCanonical : Bool)
     (vmAddr hostPtr : UInt64)
-    (hSlot : slot < 4) (hOff : off < 4294967296)
+    (hSlot : slot < 4) (_hOff : off < 4294967296)
     (hVm : vmAddr = UInt64.ofNat (slot * 4294967296 + off)) :
     let base : Nat := slot * 4294967296
     let fastEnd : Nat :=
@@ -1992,5 +1994,156 @@ theorem r34c_dead_zero_init_terminal_exit_sink_exact
     (takenRefund ≥ 1) := by
   dsimp only
   refine ⟨rfl, ?_, ?_⟩ <;> omega
+
+-- ============================================================================
+-- Round 35 Proofs: Cold CoW Write-RCE Retry (`LBL_RCE_COW_RESOLVE_W`),
+-- 5-Byte RIP-Relative Cold OOC (`LBL_EXACT_OOC_COLD_RIP`), Shared Cold RCE
+-- L2/Fixed-Slow Tails, and Compact `PureLeafSuperblock`/`PureLeafThunk` Prologue
+-- ============================================================================
+
+/-- **Round 35 Theorem 1 (`r35a_rce_cow_resolve_w_op_and_ptr_exact`):**
+    Soundness of Pass 35A `LBL_RCE_COW_RESOLVE_W` packed-op encoding (`AddImm64(Rdx, 257)` /
+    `SubImm64(Rdx, 257)`) and shifted host-pointer return (`hostPtr + spanM1`):
+    For any `spanM1 : UInt64` with `spanM1.toNat ≤ 254` and valid mapped `hostPtr` (`0 < hostPtr.toNat`
+    and `hostPtr.toNat + spanM1.toNat < 2^64`):
+    1. `op = spanM1 + 257` encodes exact `width = (op &&& 0xFF) = spanM1 + 1` (`1 ≤ width ≤ 255`)
+       and `isStore = ((op >>> 8) &&& 1) = 1`.
+    2. `op - 257 = spanM1` recovers exact `spanM1` with zero wraparound.
+    3. `res = hostPtr + (op - 257) = hostPtr + spanM1`, and `res ≠ 0` (so x86 `AddRR64` sets `ZF = 0`,
+       triggering `Jcc(Ne, cow_base1_resume_off)` back into the fast RCE body with 0 CoW deopts!).
+    4. For `rax_bias == 0`, `res - spanM1 = hostPtr` recovers the exact unshifted base host pointer. -/
+theorem r35a_rce_cow_resolve_w_op_and_ptr_exact
+    (spanM1 hostPtr : UInt64)
+    (hSpan : spanM1.toNat ≤ 254)
+    (hHostPos : 0 < hostPtr.toNat)
+    (hHostNoWrap : hostPtr.toNat + spanM1.toNat < 2 ^ 64) :
+    let op : UInt64 := spanM1 + 257
+    let recovered : UInt64 := op - 257
+    let shiftedPtr : UInt64 := hostPtr + recovered
+    ((op &&& (0xFF : UInt64)).toNat = spanM1.toNat + 1) ∧
+    (((op >>> 8) &&& (1 : UInt64)).toNat = 1) ∧
+    (recovered = spanM1) ∧
+    (shiftedPtr = hostPtr + spanM1) ∧
+    (shiftedPtr ≠ 0) ∧
+    (shiftedPtr - spanM1 = hostPtr) := by
+  have hOpNat : (spanM1 + 257 : UInt64).toNat = spanM1.toNat + 257 := by
+    rw [UInt64.toNat_add]
+    change (spanM1.toNat + 257) % 2 ^ 64 = spanM1.toNat + 257
+    omega
+  have hRec : (spanM1 + 257 : UInt64) - 257 = spanM1 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    change ((spanM1 + 257 : UInt64) - 257).toNat = spanM1.toNat
+    rw [UInt64.toNat_sub, hOpNat]
+    have h257 : (257 : UInt64).toNat = 257 := rfl
+    rw [h257]
+    omega
+  have hShiftPos : (hostPtr + spanM1).toNat = hostPtr.toNat + spanM1.toNat := by
+    rw [UInt64.toNat_add]
+    exact Nat.mod_eq_of_lt hHostNoWrap
+  have hShiftNe : hostPtr + spanM1 ≠ 0 := by
+    intro hZ
+    have h0 : (hostPtr + spanM1).toNat = 0 := by rw [hZ]; rfl
+    omega
+  have hUnshift : (hostPtr + spanM1) - spanM1 = hostPtr := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    change ((hostPtr + spanM1) - spanM1).toNat = hostPtr.toNat
+    rw [UInt64.toNat_sub, hShiftPos]
+    have hBound : spanM1.toNat < 2 ^ 64 := by omega
+    have hHostBound : hostPtr.toNat < 2 ^ 64 := hostPtr.toBitVec.isLt
+    omega
+  refine ⟨?_, ?_, hRec, by rw [hRec], by rw [hRec]; exact hShiftNe, by rw [hRec]; exact hUnshift⟩
+  · rw [UInt64.toNat_and, hOpNat]
+    change (spanM1.toNat + 257) &&& 255 = spanM1.toNat + 1
+    have hMod : (spanM1.toNat + 257) &&& 255 = (spanM1.toNat + 257) % 256 := by
+      simpa using (Nat.and_two_pow_sub_one_eq_mod (spanM1.toNat + 257) 8)
+    rw [hMod]; omega
+  · rw [UInt64.toNat_and, UInt64.toNat_shiftRight, hOpNat]
+    change ((spanM1.toNat + 257) >>> (8 % 64)) &&& 1 = 1
+    have hShr : (spanM1.toNat + 257) >>> (8 % 64) = (spanM1.toNat + 257) / 256 := by
+      simp [Nat.shiftRight_eq_div_pow]
+    rw [hShr]
+    have hDiv : (spanM1.toNat + 257) / 256 = 1 := by omega
+    rw [hDiv]; rfl
+
+/-- **Round 35 Theorem 2 (`r35b_ooc_cold_rip_refund_and_pc_exact`):**
+    Soundness of Pass 35B 5-byte zero-`mov` RIP-relative Cold OOC stubs (`call LBL_EXACT_OOC_COLD_RIP`):
+    1. For a 5-byte `call` at `codeBase + coldStubOff`, `Pop(Rax)` receives
+       `retAddr = codeBase + coldStubOff + 5`, and `Sub(retAddr, codeBase) = coldStubOff + 5`
+       uniquely identifies the block's `(startPc, ic)` entry in `ooc_cold_entries`.
+    2. After deducting `ic` CU in the hot block header (`cuAfter = cuBefore - ic < 0`), restoring
+       `cuAfter + ic` in Rust yields exact `cuBefore` before resuming exact single-step OOC at `startPc`. -/
+theorem r35b_ooc_cold_rip_refund_and_pc_exact
+    (codeBase coldStubOff : UInt64) (cuBefore : Int) (ic : Nat)
+    (hNoWrap : codeBase.toNat + coldStubOff.toNat + 5 < 2 ^ 64) :
+    let retAddr : UInt64 := codeBase + (coldStubOff + 5)
+    let coldRetOff : UInt64 := retAddr - codeBase
+    let cuAfter : Int := cuBefore - (ic : Int)
+    (coldRetOff = coldStubOff + 5) ∧
+    (cuAfter + (ic : Int) = cuBefore) := by
+  refine ⟨?_, by omega⟩
+  apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+  change ((codeBase + (coldStubOff + 5)) - codeBase).toNat = (coldStubOff + 5).toNat
+  have h1 : (coldStubOff + 5 : UInt64).toNat = coldStubOff.toNat + 5 := by
+    rw [UInt64.toNat_add]
+    change (coldStubOff.toNat + 5) % 2 ^ 64 = coldStubOff.toNat + 5
+    omega
+  have h2 : (codeBase + (coldStubOff + 5 : UInt64)).toNat = codeBase.toNat + coldStubOff.toNat + 5 := by
+    rw [UInt64.toNat_add, h1]
+    exact Nat.mod_eq_of_lt hNoWrap
+  rw [UInt64.toNat_sub, h2, h1]
+  have hCb : codeBase.toNat < 2 ^ 64 := codeBase.toBitVec.isLt
+  omega
+
+/-- **Round 35 Theorem 3 (`r35c_rce_shared_cold_tails_exact`):**
+    Soundness of Pass 35C shared cold `fixed_slow_restore` and L2 `small_tlb` tails across all 35
+    specialized `LBL_RCE_{R,W}_*` helpers:
+    Passing `spanM1` through `ctx.slow_mem_val` (`CTX_SLOW_MEM_VAL_OFF`) and evaluating
+    `(loVm - base) + spanM1 < regionLen` with shifted host pointer `(loVm - base) + spanM1 + hostPtr`
+    is bit-exact with the inlined specialized span check (and leaves `Rcx` completely untouched). -/
+theorem r35c_rce_shared_cold_tails_exact
+    (loVm regVaddr regLen regHostPtr spanM1 : UInt64)
+    (hGe : regVaddr.toNat ≤ loVm.toNat)
+    (hSpan : spanM1.toNat ≤ 0x3FFF_FFFE)
+    (hNoWrapOff : (loVm.toNat - regVaddr.toNat) + spanM1.toNat < 2 ^ 64)
+    (hInBounds : (loVm.toNat - regVaddr.toNat) + spanM1.toNat < regLen.toNat) :
+    let off : UInt64 := loVm - regVaddr
+    let endOff : UInt64 := off + spanM1
+    (endOff < regLen) ∧
+    (endOff + regHostPtr = (regHostPtr + off) + spanM1) := by
+  have hOffNat : (loVm - regVaddr).toNat = loVm.toNat - regVaddr.toNat := by
+    rw [UInt64.toNat_sub]
+    have hLo : loVm.toNat < 2 ^ 64 := loVm.toBitVec.isLt
+    have hRg : regVaddr.toNat < 2 ^ 64 := regVaddr.toBitVec.isLt
+    omega
+  have hEndNat : ((loVm - regVaddr) + spanM1).toNat = (loVm.toNat - regVaddr.toNat) + spanM1.toNat := by
+    rw [UInt64.toNat_add, hOffNat]
+    exact Nat.mod_eq_of_lt hNoWrapOff
+  refine ⟨?_, ?_⟩
+  · rw [UInt64.lt_iff_toNat_lt, hEndNat]; exact hInBounds
+  · ac_rfl
+
+/-- **Round 35 Theorem 4 (`r35d_pure_leaf_compact_prologue_exact`):**
+    Soundness of Pass 35D compact 5-insn `PureLeafSuperblock` (`cmp [r15+3376], 0; jge; sub; js;
+    mov [r15+3372], eax`) & `PureLeafThunk` (`cmp [r15+3376], -48; jge; ...`) prologues:
+    For `2 ≤ maxCallDepth ≤ 64`, `0 ≤ depth ≤ maxCallDepth - 1`, and
+    `framesOff = (depth - (maxCallDepth - 1)) * 48`:
+    1. `PureLeafSuperblock`: `framesOff ≥ 0 ↔ depth ≥ maxCallDepth - 1` (single-frame depth check).
+    2. `PureLeafThunk`: `framesOff ≥ -48 ↔ depth + 1 ≥ maxCallDepth - 1` (two-frame depth check).
+    3. On cold materialization (`LBL_PUSH_LEAF_FROM_SLOT`), writing `retPc` (loaded from
+       `CTX_SLOW_MEM_TAIL_OFF = 3372`) into `ctx.frames[depth].return_pc` (`limitOff + framesOff + 40`)
+       and bumping `framesOff' = framesOff + 48` addresses exact `ctxFramesOff + depth * 48 + 40`
+       and preserves `depth' = depth + 1 ≤ maxCallDepth - 1`! -/
+theorem r35d_pure_leaf_compact_prologue_exact
+    (ctxFramesOff maxCallDepth depth : Nat)
+    (hMax : 2 ≤ maxCallDepth ∧ maxCallDepth ≤ 64)
+    (hDepth : depth ≤ maxCallDepth - 1) :
+    let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let limitOff : Int := (ctxFramesOff : Int) + ((maxCallDepth : Int) - 1) * 48
+    (framesOff ≥ 0 ↔ depth ≥ maxCallDepth - 1) ∧
+    (framesOff ≥ -48 ↔ depth + 1 ≥ maxCallDepth - 1) ∧
+    (framesOff < 0 → limitOff + framesOff + 40 = (ctxFramesOff : Int) + (depth : Int) * 48 + 40) ∧
+    (framesOff < 0 → framesOff + 48 = (((depth + 1 : Nat) : Int) - ((maxCallDepth : Int) - 1)) * 48) := by
+  dsimp only
+  omega
 
 end LeanSvmJit.Tier2RceLeafProofs

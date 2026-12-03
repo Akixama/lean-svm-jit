@@ -1496,6 +1496,18 @@ fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
                 .collect(),
         ),
         (
+            "  - System (cat=0)",
+            (0..txs.len()).filter(|&i| txs[i].category_tag == 0).collect(),
+        ),
+        (
+            "  - SPL Token (cat=1)",
+            (0..txs.len()).filter(|&i| txs[i].category_tag == 1).collect(),
+        ),
+        (
+            "  - Token-2022 (cat=2)",
+            (0..txs.len()).filter(|&i| txs[i].category_tag == 2).collect(),
+        ),
+        (
             "Other",
             (0..txs.len()).filter(|&i| txs[i].category_tag == 7).collect(),
         ),
@@ -1521,6 +1533,143 @@ fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
             sl.median, sl.mean, sl.p95, sl.p99, sl.p999,
             se.median, se.mean, se.p95, se.p99, se.p999,
             delta_pct,
+        );
+    }
+
+    // 4. Emit 4-Dimension Code-Size & Cold-Compile Footprint across all 120 real mainnet ELFs!
+    let mut lz_tot = 0usize;
+    let mut lz_pre = 0usize;
+    let mut lz_hot = 0usize;
+    let mut lz_cold = 0usize;
+    let mut lz_pad = 0usize;
+    let mut lz_adhoc = 0usize;
+    let mut lz_blks = 0usize;
+    let mut lz_cinsns = 0usize;
+    let mut lz_sw = 0usize;
+    let mut lz_batches_tot = 0usize;
+    let mut lz_wraps = 0usize;
+    let mut lz_active_elfs = 0usize;
+    let mut lz_cc = [0usize; 4];
+    let mut eg_tot = 0usize;
+    let mut eg_hot = 0usize;
+    let mut eg_cold = 0usize;
+    let mut eg_slots = 0usize;
+    let mut eg_blks = 0usize;
+    let mut eg_cc = [0usize; 4];
+    let mut per_elf_lz: Vec<(Address, lean_svm_jit::sbpf_jit::CodeSizeStats, lean_svm_jit::sbpf_jit::CodeSizeStats)> = Vec::new();
+    for (pid, lprog) in &lean_lazy.programs {
+        let ls = lprog.compiled.code_size_stats();
+        let es = lean_eager
+            .programs
+            .get(pid)
+            .map(|p| p.compiled.code_size_stats())
+            .unwrap_or_default();
+        lz_tot += ls.total_bytes;
+        lz_pre += ls.preamble_bytes;
+        lz_hot += ls.hot_bytes;
+        lz_cold += ls.cold_bytes;
+        lz_pad += ls.pad_bytes;
+        lz_adhoc += ls.adhoc_bytes;
+        lz_blks += ls.compiled_blocks;
+        lz_cinsns += ls.compiled_sbpf_insns;
+        lz_sw += ls.sw_entries;
+        lz_batches_tot += ls.batches;
+        lz_wraps += ls.arena_wraps;
+        lz_cc[0] += ls.cold_ooc_bytes;
+        lz_cc[1] += ls.cold_dispatch_bytes;
+        lz_cc[2] += ls.cold_rce_deopt_bytes;
+        lz_cc[3] += ls.cold_rce_dup_bytes;
+        if ls.total_bytes > 0 {
+            lz_active_elfs += 1;
+        }
+        eg_tot += es.total_bytes;
+        eg_hot += es.hot_bytes;
+        eg_cold += es.cold_bytes;
+        eg_slots += es.total_sbpf_slots;
+        eg_blks += es.compiled_blocks;
+        eg_cc[0] += es.cold_ooc_bytes;
+        eg_cc[1] += es.cold_dispatch_bytes;
+        eg_cc[2] += es.cold_rce_deopt_bytes;
+        eg_cc[3] += es.cold_rce_dup_bytes;
+        per_elf_lz.push((Address::new_from_array(*pid), ls, es));
+    }
+    let lz_c_other = lz_cold.saturating_sub(lz_cc.iter().sum());
+    let eg_c_other = eg_cold.saturating_sub(eg_cc.iter().sum());
+    println!("\n--- CODE SIZE & COLD COMPILE FOOTPRINT ({} ELFs, {} active in Lazy) ---", lean_lazy.programs.len(), lz_active_elfs);
+    println!(
+        "  LAZY  : total={:.2} MB ({} B) | pre={:.2} MB ({:.1}%) | hot={:.2} MB ({:.1}%) | cold={:.2} MB ({:.1}%) | pad={:.1} KiB | adhoc={:.1} KiB",
+        lz_tot as f64 / (1024.0 * 1024.0),
+        lz_tot,
+        lz_pre as f64 / (1024.0 * 1024.0),
+        100.0 * lz_pre as f64 / lz_tot.max(1) as f64,
+        lz_hot as f64 / (1024.0 * 1024.0),
+        100.0 * lz_hot as f64 / lz_tot.max(1) as f64,
+        lz_cold as f64 / (1024.0 * 1024.0),
+        100.0 * lz_cold as f64 / lz_tot.max(1) as f64,
+        lz_pad as f64 / 1024.0,
+        lz_adhoc as f64 / 1024.0,
+    );
+    println!(
+        "          cold split: ooc={:.2} MB | disp={:.2} MB | rce_deopt={:.2} MB | rce_dup={:.2} MB | other={:.2} MB",
+        lz_cc[0] as f64 / (1024.0 * 1024.0),
+        lz_cc[1] as f64 / (1024.0 * 1024.0),
+        lz_cc[2] as f64 / (1024.0 * 1024.0),
+        lz_cc[3] as f64 / (1024.0 * 1024.0),
+        lz_c_other as f64 / (1024.0 * 1024.0),
+    );
+    println!(
+        "          blocks={} | compiled_sbpf_insns={} ({:.2} B/compiled_insn, {:.2} hot B/insn, {:.2} cold B/insn) | sw_entries={} | batches={} | wraps={}",
+        lz_blks,
+        lz_cinsns,
+        (lz_hot + lz_cold) as f64 / lz_cinsns.max(1) as f64,
+        lz_hot as f64 / lz_cinsns.max(1) as f64,
+        lz_cold as f64 / lz_cinsns.max(1) as f64,
+        lz_sw,
+        lz_batches_tot,
+        lz_wraps,
+    );
+    println!(
+        "  EAGER : total={:.2} MB ({} B) | hot={:.2} MB ({:.1}%) | cold={:.2} MB ({:.1}%) | slots={} ({:.2} B/slot, {:.2} hot B/slot, {:.2} cold B/slot) | blocks={}",
+        eg_tot as f64 / (1024.0 * 1024.0),
+        eg_tot,
+        eg_hot as f64 / (1024.0 * 1024.0),
+        100.0 * eg_hot as f64 / eg_tot.max(1) as f64,
+        eg_cold as f64 / (1024.0 * 1024.0),
+        100.0 * eg_cold as f64 / eg_tot.max(1) as f64,
+        eg_slots,
+        eg_tot as f64 / eg_slots.max(1) as f64,
+        eg_hot as f64 / eg_slots.max(1) as f64,
+        eg_cold as f64 / eg_slots.max(1) as f64,
+        eg_blks,
+    );
+    println!(
+        "          cold split: ooc={:.2} MB | disp={:.2} MB | rce_deopt={:.2} MB | rce_dup={:.2} MB | other={:.2} MB",
+        eg_cc[0] as f64 / (1024.0 * 1024.0),
+        eg_cc[1] as f64 / (1024.0 * 1024.0),
+        eg_cc[2] as f64 / (1024.0 * 1024.0),
+        eg_cc[3] as f64 / (1024.0 * 1024.0),
+        eg_c_other as f64 / (1024.0 * 1024.0),
+    );
+    per_elf_lz.sort_by(|a, b| b.1.total_bytes.cmp(&a.1.total_bytes));
+    println!("  TOP 10 ELFs BY LAZY CODE SIZE:");
+    for (pk, ls, es) in per_elf_lz.iter().take(10) {
+        let s = pk.to_string();
+        println!(
+            "    {:<16} | Lazy {:>7.1} KiB (hot {:>6.1}, cold {:>6.1}, pre {:>4.1} KiB | {:>5} insns -> {:>5.1} B/insn | {:>3} batches, {:>3} sw, {}w) | Eager {:>6.2} MB ({:>4.1} B/slot, hot {:>4.1}, cold {:>4.1})",
+            &s[..16.min(s.len())],
+            ls.total_bytes as f64 / 1024.0,
+            ls.hot_bytes as f64 / 1024.0,
+            ls.cold_bytes as f64 / 1024.0,
+            ls.preamble_bytes as f64 / 1024.0,
+            ls.compiled_sbpf_insns,
+            (ls.hot_bytes + ls.cold_bytes) as f64 / ls.compiled_sbpf_insns.max(1) as f64,
+            ls.batches,
+            ls.sw_entries,
+            ls.arena_wraps,
+            es.total_bytes as f64 / (1024.0 * 1024.0),
+            es.total_bytes as f64 / es.total_sbpf_slots.max(1) as f64,
+            es.hot_bytes as f64 / es.total_sbpf_slots.max(1) as f64,
+            es.cold_bytes as f64 / es.total_sbpf_slots.max(1) as f64,
         );
     }
 

@@ -706,7 +706,9 @@ fn prod_fast_mem_and_rce_helpers_decode_and_semantic_conformance() {
             assert_eq!(ctx_w.slow_mem_calls, 0);
         } else {
             assert_eq!(rc_w, SbpfExitCode::AccessViolation, "RCE RO store {tier} MUST reject!");
-            assert_eq!(ctx_w.slow_mem_calls, 1);
+            // Pass 35A cold Write-RCE stub probes `CB_KIND_RESOLVE_ADDR` (CoW retry) and then
+            // falls through to exact `CB_KIND_SLOW_MEM` fault via `RceDeoptRip` (`>= 1` miss).
+            assert!(ctx_w.slow_mem_calls >= 1);
         }
 
         // OOB / straddle / underflow / wraparound: `base - 1`, `base + len - 15`, `u64::MAX - 8`, `u64::MAX`

@@ -1669,10 +1669,32 @@ inductive ValidatedTermKind where
     `hotBlockEnd` and the next block entry offset. -/
 private def hotTermEndIdx (decArr : Array DecItem) (bodyStart : Nat) : Nat := Id.run do
   for k in [:decArr.size] do
-    let (kOff, ki, _) := decArr[k]!
+    let (kOff, ki, kLen) := decArr[k]!
     if kOff ≥ bodyStart then
       match ki with
-      | .jmpRel32 _ | .ret => return k + 1
+      | .ret => return k + 1
+      | .jmpRel32 _ =>
+        let nextOff := kOff + kLen
+        let mut isInlineSideExit := false
+        if k + 1 < decArr.size then
+          for j in [:k] do
+            let (jOff, ji, jLen) := decArr[j]!
+            if jOff ≥ bodyStart && j + 1 < k then
+              let jTgt? : Option Int :=
+                match ji with
+                | .jccRel32 _ r => some ((jOff + jLen : Int) + r.toInt)
+                | _ => none
+              match jTgt? with
+              | some jt =>
+                if jt == (nextOff : Int) then
+                  match decArr[j + 1]!.2.1 with
+                  | .addMemImm64 .r15 0 remK =>
+                    if remK.toInt > 0 then
+                      isInlineSideExit := true
+                  | _ => pure ()
+              | none => pure ()
+        if !isInlineSideExit then
+          return k + 1
       | _ => pure ()
   return decArr.size
 

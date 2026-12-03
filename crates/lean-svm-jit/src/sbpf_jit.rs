@@ -142,6 +142,8 @@ pub enum SbpfExitCode {
     RceDeoptRip = 16,
     RceDeoptDirect = 17,
     ExactStepOocColdRip = 18,
+    RceDeoptColdRip = 19,
+    LazyDispatchColdRip = 20,
     Continue = 0xFFFF_FFFF,
 }
 
@@ -167,6 +169,8 @@ impl SbpfExitCode {
             16 => Self::RceDeoptRip,
             17 => Self::RceDeoptDirect,
             18 => Self::ExactStepOocColdRip,
+            19 => Self::RceDeoptColdRip,
+            20 => Self::LazyDispatchColdRip,
             0xFFFF_FFFF => Self::Continue,
             _ => Self::UnsupportedInstruction,
         }
@@ -548,7 +552,9 @@ const LBL_MEM_L2_TAIL_R: u32 = 88;
 const LBL_MEM_L2_TAIL_W: u32 = 89;
 const LBL_MEM_FIXED_SLOW_TAIL_R: u32 = 90;
 const LBL_MEM_FIXED_SLOW_TAIL_W: u32 = 91;
-const NUM_GLOBAL_LBLS: usize = 92;
+const LBL_RCE_DEOPT_COLD_RIP: u32 = 92;
+const LBL_DISPATCH_PC_RIP: u32 = 93;
+const NUM_GLOBAL_LBLS: usize = 94;
 
 /// Pass 29B/32C: Lazy shrink-wrap code packed into bits `[24..32)` of `Rdx` on `LBL_DISPATCH_SW`
 /// (`0` = canonical `Full`, `1..=6` = `CalleeFrameKind`, `7` = `FullInternal` guaranteed `depth >= 1`,
@@ -1084,6 +1090,8 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         lddw_sentinels_marked: false,
         block_entries: Vec::with_capacity(512),
         ooc_cold_entries: Vec::with_capacity(512),
+        rce_deopt_cold_entries: Vec::with_capacity(256),
+        disp_cold_entries: Vec::with_capacity(512),
         fault_sites: Vec::with_capacity(512),
         batch_spans: Vec::with_capacity(64),
         pending_nodes: Vec::with_capacity(1024),
@@ -1111,6 +1119,8 @@ fn release_pooled_lazy_arena(mut a: LazySbpfArena) {
     a.lddw_sentinels_marked = false;
     a.block_entries.clear();
     a.ooc_cold_entries.clear();
+    a.rce_deopt_cold_entries.clear();
+    a.disp_cold_entries.clear();
     a.fault_sites.clear();
     a.batch_spans.clear();
     a.pending_nodes.clear();
@@ -1202,6 +1212,11 @@ struct FastEmitter {
     /// Pass 35B: `(cold_ret_off, start_pc, insn_count)` for 5B `call LBL_EXACT_OOC_COLD_RIP` stubs.
     ooc_cold_entries: Vec<(u32, u32, u32)>,
     cur_ooc_cold_idx: Option<usize>,
+    /// Pass 37A: `(cold_ret_off, fault_pc, fault_step, block_ic)` for 5B `call LBL_RCE_DEOPT_COLD_RIP` stubs.
+    rce_deopt_cold_entries: Vec<(u32, u32, u16, u16)>,
+    rce_deopt_cold_mark: usize,
+    /// Pass 37B: `(cold_ret_off, target_pc)` for 5B `call LBL_DISPATCH_PC_RIP` cold dispatch stubs.
+    disp_cold_entries: Vec<(u32, u32)>,
     /// `(pc, cold_off)` block labels defined inside `e.cold` (rebased by `hot_len` at finalize).
     cold_pc_defs: Vec<(usize, u32)>,
     /// Cold RCE slow fallback spans (for exact COW / OOB fault PC recovery from `e.cold`).
@@ -1362,10 +1377,6 @@ struct FastEmitter {
     fault_sites_hot: Vec<(u32, u32, u16, u16)>,
     /// Same as `fault_sites_hot` for calls emitted while `cold_emit_mode == true` (rebased by `hot_len`).
     fault_sites_cold: Vec<(u32, u32, u16, u16)>,
-    /// Pass 26B: `(cold_imm32_off, fault_step)` for direct-PC cold RCE deopt stubs whose
-    /// `mov edx, imm32` CU refund is patched in `finish_fault_block(ic)` (0 `fault_sites` lookup!).
-    rce_refund_patches_cold: Vec<(u32, u16)>,
-    rce_refund_mark_cold: usize,
     fault_mark_hot: usize,
     fault_mark_cold: usize,
     cur_fault_pc: u32,
@@ -1471,6 +1482,9 @@ impl FastEmitter {
             cold_block_entries: Vec::new(),
             ooc_cold_entries: Vec::new(),
             cur_ooc_cold_idx: None,
+            rce_deopt_cold_entries: Vec::new(),
+            rce_deopt_cold_mark: 0,
+            disp_cold_entries: Vec::new(),
             cold_pc_defs: Vec::new(),
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
@@ -1558,8 +1572,6 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity((num_slots / 8).min(65_536) + 16),
             fault_sites_cold: Vec::new(),
-            rce_refund_patches_cold: Vec::new(),
-            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1585,6 +1597,9 @@ impl FastEmitter {
             cold_block_entries: Vec::new(),
             ooc_cold_entries: Vec::new(),
             cur_ooc_cold_idx: None,
+            rce_deopt_cold_entries: Vec::new(),
+            rce_deopt_cold_mark: 0,
+            disp_cold_entries: Vec::new(),
             cold_pc_defs: Vec::new(),
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
@@ -1672,8 +1687,6 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity(8),
             fault_sites_cold: Vec::new(),
-            rce_refund_patches_cold: Vec::new(),
-            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1699,6 +1712,9 @@ impl FastEmitter {
             cold_block_entries: Vec::new(),
             ooc_cold_entries: Vec::new(),
             cur_ooc_cold_idx: None,
+            rce_deopt_cold_entries: Vec::new(),
+            rce_deopt_cold_mark: 0,
+            disp_cold_entries: Vec::new(),
             cold_pc_defs: Vec::new(),
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
@@ -1786,8 +1802,6 @@ impl FastEmitter {
             lddw_sentinel_pcs: Vec::new(),
             fault_sites_hot: Vec::with_capacity(128),
             fault_sites_cold: Vec::new(),
-            rce_refund_patches_cold: Vec::new(),
-            rce_refund_mark_cold: 0,
             fault_mark_hot: 0,
             fault_mark_cold: 0,
             cur_fault_pc: 0,
@@ -1829,6 +1843,9 @@ impl FastEmitter {
         self.cold_block_entries.clear();
         self.ooc_cold_entries.clear();
         self.cur_ooc_cold_idx = None;
+        self.rce_deopt_cold_entries.clear();
+        self.rce_deopt_cold_mark = 0;
+        self.disp_cold_entries.clear();
         self.cold_pc_defs.clear();
         self.cold_rce_entries.clear();
         self.cold_emit_mode = false;
@@ -1909,8 +1926,6 @@ impl FastEmitter {
         self.lddw_sentinel_pcs.clear();
         self.fault_sites_hot.clear();
         self.fault_sites_cold.clear();
-        self.rce_refund_patches_cold.clear();
-        self.rce_refund_mark_cold = 0;
         self.fault_mark_hot = 0;
         self.fault_mark_cold = 0;
         self.cur_fault_pc = 0;
@@ -1923,7 +1938,7 @@ impl FastEmitter {
     fn begin_fault_block(&mut self) {
         self.fault_mark_hot = self.fault_sites_hot.len();
         self.fault_mark_cold = self.fault_sites_cold.len();
-        self.rce_refund_mark_cold = self.rce_refund_patches_cold.len();
+        self.rce_deopt_cold_mark = self.rce_deopt_cold_entries.len();
     }
 
     #[inline(always)]
@@ -1954,19 +1969,12 @@ impl FastEmitter {
                 entry.3 = ic16;
             }
         }
-        if self.rce_refund_mark_cold < self.rce_refund_patches_cold.len() {
-            let cold_buf = if self.cold_emit_mode {
-                &mut self.hot
-            } else {
-                &mut self.cold
-            };
-            for &(imm_off, fstep) in &self.rce_refund_patches_cold[self.rce_refund_mark_cold..] {
-                let refund = ic.saturating_sub(fstep as u32);
-                let p = imm_off as usize;
-                cold_buf[p..p + 4].copy_from_slice(&refund.to_le_bytes());
+        for entry in &mut self.rce_deopt_cold_entries[self.rce_deopt_cold_mark..] {
+            if entry.3 == 0 {
+                entry.3 = ic16;
             }
-            self.rce_refund_mark_cold = self.rce_refund_patches_cold.len();
         }
+        self.rce_deopt_cold_mark = self.rce_deopt_cold_entries.len();
         self.fault_mark_hot = self.fault_sites_hot.len();
         self.fault_mark_cold = self.fault_sites_cold.len();
     }
@@ -3241,6 +3249,9 @@ impl FastEmitter {
         for entry in &mut self.ooc_cold_entries {
             entry.0 = hot_len_u32 + entry.0;
         }
+        for entry in &mut self.rce_deopt_cold_entries {
+            entry.0 = hot_len_u32 + entry.0;
+        }
         for rce in &mut self.cold_rce_entries {
             rce.cold_start += hot_len_u32;
             rce.cold_end += hot_len_u32;
@@ -3342,6 +3353,7 @@ impl FastEmitter {
                 hidden_entries,
                 block_entries: self.block_entries,
                 ooc_cold_entries: self.ooc_cold_entries,
+                rce_deopt_cold_entries: self.rce_deopt_cold_entries,
                 cold_rce_entries: self.cold_rce_entries,
                 fault_sites: self.fault_sites_hot,
                 global_offs: self.global_offs,
@@ -3369,6 +3381,7 @@ impl FastEmitter {
                 hidden_entries,
                 block_entries: self.block_entries,
                 ooc_cold_entries: self.ooc_cold_entries,
+                rce_deopt_cold_entries: self.rce_deopt_cold_entries,
                 cold_rce_entries: self.cold_rce_entries,
                 fault_sites: self.fault_sites_hot,
                 global_offs: self.global_offs,
@@ -5524,9 +5537,93 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     e.jmp_hot(if is_store { LBL_RCE_L2_TAIL_W } else { LBL_RCE_L2_TAIL_R });
 }
 
-/// Emit all shared helpers (~2.1 KiB) once at offset 0 so every block call/jump resolves backward
-/// immediately with **zero fixups** and **zero per-block/per-mem cold stubs**.
+/// Pass 37D: Complete key for caching pre-assembled shared helper preambles (`emit_all_helpers_hot`).
+/// Every byte emitted by `emit_all_helpers_hot` depends strictly on these 7 parameters, producing
+/// 100% bit-for-bit identical bytes and `global_offs` via a single `memcpy` across all ELFs!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PreambleKey {
+    base_off: u32,
+    direct_dispatch: bool,
+    host_r10: bool,
+    manual_stack_bump: bool,
+    stack_frame_size: usize,
+    max_call_depth: usize,
+    text_vaddr: u64,
+}
+
+struct PreambleTemplate {
+    bytes: Vec<u8>,
+    global_offs: [u32; NUM_GLOBAL_LBLS],
+}
+
+static PREAMBLE_CACHE: std::sync::OnceLock<
+    Mutex<HashMap<PreambleKey, std::sync::Arc<PreambleTemplate>>>,
+> = std::sync::OnceLock::new();
+
+/// Emit all shared helpers once at `e.hot.len()` (Pass 37D: served via O(1) `memcpy` from
+/// `PREAMBLE_CACHE` after first assembly per unique `PreambleKey`, with 0 fixup passes!).
 fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_dispatch: bool) {
+    let base_off = e.hot.len() as u32;
+    let host_r10 = use_host_r10(cfg, e.use_stack_fast);
+    let key = PreambleKey {
+        base_off,
+        direct_dispatch,
+        host_r10,
+        manual_stack_bump: cfg.version.manual_stack_frame_bump(),
+        stack_frame_size: cfg.stack_frame_size,
+        max_call_depth: cfg.max_call_depth,
+        text_vaddr: cfg.text_vaddr,
+    };
+    let cache = PREAMBLE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let tpl = {
+        let guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        guard.get(&key).cloned()
+    };
+    let tpl = match tpl {
+        Some(t) => t,
+        None => {
+            let mut tmp = FastEmitter::new_compact(0, false, e.use_stack_fast);
+            tmp.hot.resize(base_off as usize, 0);
+            emit_all_helpers_hot_uncached(cfg, &mut tmp, direct_dispatch);
+            debug_assert!(tmp.cold.is_empty());
+            let global_offs = tmp.global_offs;
+            let local_offs = &tmp.local_offs;
+            let hot_ptr = tmp.hot.as_mut_ptr();
+            for &(patch_off, lbl) in &tmp.fixups_hot {
+                let tgt = if (lbl as usize) < NUM_GLOBAL_LBLS {
+                    global_offs[lbl as usize]
+                } else {
+                    local_offs[(lbl - LBL_LOCAL_BASE) as usize]
+                };
+                let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
+                unsafe {
+                    std::ptr::write_unaligned(
+                        hot_ptr.add(patch_off as usize) as *mut u32,
+                        (rel as u32).to_le(),
+                    );
+                }
+            }
+            let built = std::sync::Arc::new(PreambleTemplate {
+                bytes: tmp.hot[base_off as usize..].to_vec(),
+                global_offs,
+            });
+            let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+            guard.entry(key).or_insert_with(|| built.clone()).clone()
+        }
+    };
+    e.hot.extend_from_slice(&tpl.bytes);
+    for (idx, &src) in tpl.global_offs.iter().enumerate() {
+        if idx != LBL_CODE_BASE as usize && src != OFF_UNSET {
+            e.global_offs[idx] = src;
+        }
+    }
+    if cfg.max_call_depth > 1 && cfg.max_call_depth <= 64 {
+        e.frames_limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+    }
+}
+
+/// Uncached emitter for all shared helpers (called once per unique `PreambleKey`).
+fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_dispatch: bool) {
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     // Epilogues (restore saved host `rsp` in 1 insn to unwind any native `CALL` depth cleanly!)
     e.define_hot(LBL_EPILOGUE);
@@ -5596,6 +5693,7 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         (LBL_TRAP_DIV_ZERO_RIP, SbpfExitCode::TrapDivZeroRip, true),
         (LBL_TRAP_DIV_OVERFLOW_RIP, SbpfExitCode::TrapDivOverflowRip, true),
         (LBL_RCE_DEOPT_RIP, SbpfExitCode::RceDeoptRip, false),
+        (LBL_RCE_DEOPT_COLD_RIP, SbpfExitCode::RceDeoptColdRip, false),
     ] {
         e.define_hot(lbl);
         e.emit_hot(X64Insn::PopReg(Reg::Rax));
@@ -6532,12 +6630,14 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_NEXT_PC_OFF),
         ]);
         if direct_dispatch {
+            let miss_call_cb = e.fresh_local();
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_COMPILE_CB_OFF),
                 X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
             ]);
             e.jcc_hot(Cond::E, fallback_continue);
             // Save only System V caller-saved guest regs (`r0..r5`); `r6..r10` + `r15` are callee-saved!
+            e.define_hot(miss_call_cb);
             e.emit_hot_all(&[
                 X64Insn::PushReg(Reg::R8),
                 X64Insn::PushReg(Reg::Rdi),
@@ -6567,6 +6667,42 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
             }
             e.emit_hot(X64Insn::JmpReg(Reg::Rax));
+
+            // Pass 37B: 5-byte RIP-relative Cold Lazy Dispatch (`call LBL_DISPATCH_PC_RIP` in `e.cold`).
+            // Pops `cold_ret_addr` (restoring exact host `RSP` for `call` edges!), computes
+            // `cold_ret_off = ret_addr - code_base`, tags bit 31 (`0x8000_0000 | cold_ret_off`),
+            // and tail-jumps into `miss_call_cb` -> `lazy_compile_cb` (zero extra exit roundtrips!).
+            let rip_fallback = e.fresh_local();
+            e.define_hot(LBL_DISPATCH_PC_RIP);
+            e.emit_hot(X64Insn::PopReg(Reg::Rax));
+            if host_r10 {
+                e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
+            }
+            e.lea_code_base_hot(Reg::Rdx);
+            e.emit_hot_all(&[
+                X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
+                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_COMPILE_CB_OFF),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, rip_fallback);
+            e.emit_hot_all(&[
+                X64Insn::MovImm32(Reg::Rdx, 0x8000_0000),
+                X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
+            ]);
+            e.jmp_hot(miss_call_cb);
+            e.define_hot(rip_fallback);
+            if host_r10 {
+                e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
+            }
+            e.emit_hot_all(&[
+                X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_VAL_OFF),
+                X64Insn::StoreMemImm32(
+                    Reg::R15,
+                    CTX_EXIT_CODE_OFF,
+                    SbpfExitCode::LazyDispatchColdRip as i32,
+                ),
+            ]);
+            e.jmp_hot(LBL_EPILOGUE);
         }
         e.define_hot(fallback_continue);
         if host_r10 {
@@ -6578,6 +6714,21 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             EXIT_CODE_CONTINUE,
         ));
         e.jmp_hot(LBL_EPILOGUE);
+        if !direct_dispatch {
+            e.define_hot(LBL_DISPATCH_PC_RIP);
+            e.emit_hot(X64Insn::PopReg(Reg::Rax));
+            e.lea_code_base_hot(Reg::Rdx);
+            e.emit_hot_all(&[
+                X64Insn::SubRR64(Reg::Rax, Reg::Rdx),
+                X64Insn::Store64(Reg::R15, Reg::Rax, CTX_SLOW_MEM_VAL_OFF),
+                X64Insn::StoreMemImm32(
+                    Reg::R15,
+                    CTX_EXIT_CODE_OFF,
+                    SbpfExitCode::LazyDispatchColdRip as i32,
+                ),
+            ]);
+            e.jmp_hot(LBL_EPILOGUE);
+        }
     }
 
     // Deopt return sentinel (popped by `LBL_EXIT_HELPER`'s `ret` when a frame was entered from
@@ -7550,8 +7701,11 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     e.last_mem_rax_disp = rax_disp as i8;
 }
 
-/// Emit a compact 8-11B cold dispatch stub (`mov eax, target_pc; jmp LBL_DISPATCH_PC`),
-/// deduplicated per lazy batch via O(1) generation-tagged `lazy_cold_stubs` cache (Pass 22A).
+/// Emit a compact cold dispatch stub:
+/// - Pass 37B (dual-mapped Lazy): 5-byte `call LBL_DISPATCH_PC_RIP` + side table `(cold_ret_off, pc)`
+///   (-50% cold dispatch code; backpatched in-place on first execution -> 0 warm overhead!).
+/// - Non-dual-mapped fallback: 7–10B `mov eax, target_pc; jmp LBL_DISPATCH_PC`.
+/// Deduplicated per lazy batch via O(1) generation-tagged `lazy_cold_stubs` cache (Pass 22A).
 #[inline(always)]
 fn emit_cold_dispatch_stub(e: &mut FastEmitter, target_pc: usize) -> u32 {
     let pc32 = target_pc as u32;
@@ -7562,6 +7716,29 @@ fn emit_cold_dispatch_stub(e: &mut FastEmitter, target_pc: usize) -> u32 {
             return ent.2;
         }
         let cold_off = e.cold.len() as u32;
+        if e.lazy_dual_patch {
+            e.call_cold(LBL_DISPATCH_PC_RIP);
+            let cold_ret_off = e.cold.len() as u32;
+            e.disp_cold_entries.push((cold_ret_off, pc32));
+        } else {
+            if pc32 == 0 {
+                e.cold.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (2B)
+            } else {
+                let b = pc32.to_le_bytes();
+                e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]); // mov eax, imm32 (5B)
+            }
+            e.jmp_cold(LBL_DISPATCH_PC);
+        }
+        e.cold_cat_bytes[1] += e.cold.len() - cold_off as usize;
+        e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, cold_off);
+        return cold_off;
+    }
+    let cold_off = e.cold.len() as u32;
+    if e.lazy_dual_patch {
+        e.call_cold(LBL_DISPATCH_PC_RIP);
+        let cold_ret_off = e.cold.len() as u32;
+        e.disp_cold_entries.push((cold_ret_off, pc32));
+    } else {
         if pc32 == 0 {
             e.cold.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (2B)
         } else {
@@ -7569,18 +7746,7 @@ fn emit_cold_dispatch_stub(e: &mut FastEmitter, target_pc: usize) -> u32 {
             e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]); // mov eax, imm32 (5B)
         }
         e.jmp_cold(LBL_DISPATCH_PC);
-        e.cold_cat_bytes[1] += e.cold.len() - cold_off as usize;
-        e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, cold_off);
-        return cold_off;
     }
-    let cold_off = e.cold.len() as u32;
-    if pc32 == 0 {
-        e.cold.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax (2B)
-    } else {
-        let b = pc32.to_le_bytes();
-        e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]); // mov eax, imm32 (5B)
-    }
-    e.jmp_cold(LBL_DISPATCH_PC);
     e.cold_cat_bytes[1] += e.cold.len() - cold_off as usize;
     cold_off
 }
@@ -7766,16 +7932,23 @@ fn emit_cold_transfer_to_pc(e: &mut FastEmitter, target_pc: isize) {
                     }
                     return;
                 }
-                // Case 3: First cold transfer to uncompiled `t`: emit compact 10B dispatch stub
-                // (no redundant 0x40 REX!) and cache in `lazy_cold_stubs` for batch deduplication!
+                // Case 3: First cold transfer to uncompiled `t`:
+                // Pass 37B: For cold panic/error targets (`is_cold_target(t)`), emit 5B
+                // `call LBL_DISPATCH_PC_RIP` (-50% cold dispatch size; 0 warm overhead!).
                 let stub_off = e.cold.len() as u32;
-                if pc32 == 0 {
-                    e.cold.extend_from_slice(&[0x31, 0xC0]);
+                if e.lazy_dual_patch && e.is_cold_target(t) {
+                    e.call_cold(LBL_DISPATCH_PC_RIP);
+                    let cold_ret_off = e.cold.len() as u32;
+                    e.disp_cold_entries.push((cold_ret_off, pc32));
                 } else {
-                    let b = pc32.to_le_bytes();
-                    e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]);
+                    if pc32 == 0 {
+                        e.cold.extend_from_slice(&[0x31, 0xC0]);
+                    } else {
+                        let b = pc32.to_le_bytes();
+                        e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]);
+                    }
+                    e.jmp_cold(LBL_DISPATCH_PC);
                 }
-                e.jmp_cold(LBL_DISPATCH_PC);
                 e.cold_cat_bytes[1] += (e.cold.len() as u32 - stub_off) as usize;
                 e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, stub_off);
                 return;
@@ -15246,12 +15419,9 @@ fn emit_block_body(
                     && !win.needs_write2
                     && fault_probe.is_none()
                 {
-                    // Pass 26A + 26B: Direct-PC zero-lookup cold RCE deopt stub for READ-ONLY
-                    // RCE windows (WRITE-RCE windows stay 100% in-JIT via out-of-line cold
-                    // `LBL_MEM_W` below so Agave CoW first-writes NEVER deopt out of JIT!).
-                    // Emits `mov eax, fault_pc; mov edx, refund (patched in finish_fault_block);
-                    // jmp LBL_RCE_DEOPT_DIRECT` -> 0 `fault_sites` entry, 0 binary search,
-                    // 0 `lazy_arena.lock()`, and CU already refunded in-JIT!
+                    // Pass 37A: 5-byte RIP-relative cold RCE deopt stub (`call LBL_RCE_DEOPT_COLD_RIP`)
+                    // replacing 16B (`mov eax, pc; mov edx, refund; jmp LBL_RCE_DEOPT_DIRECT` -> -68.8%!).
+                    // Records `(cold_ret_off, fault_pc, fault_step, 0)` stamped with `ic` in `finish_fault_block`.
                     e.begin_cold_emit();
                     let slow1_cold_off = e.hot.len() as u32;
                     if slow1_cnt > 0 {
@@ -15259,16 +15429,10 @@ fn emit_block_body(
                     }
                     let slow0_cold_off = e.hot.len() as u32;
                     let fault_step = (step_idx as u16).wrapping_add(e.cur_fault_step_bias);
-                    e.emit_hot(X64Insn::MovImm32(Reg::Rax, cur as u32));
-                    // Always 5-byte `mov edx, imm32` (`BA <u32>`) so `finish_fault_block(ic)`
-                    // can patch exact `ic.saturating_sub(fault_step)` in-place!
-                    e.reserve_hot(8);
-                    let refund_imm_off = (e.hot.len() + 1) as u32;
-                    unsafe {
-                        e.put1_u32(0xBA, 0);
-                    }
-                    e.rce_refund_patches_cold.push((refund_imm_off, fault_step));
-                    e.jmp_hot(LBL_RCE_DEOPT_DIRECT);
+                    e.call_hot(LBL_RCE_DEOPT_COLD_RIP);
+                    let cold_ret_off = e.hot.len() as u32;
+                    e.rce_deopt_cold_entries
+                        .push((cold_ret_off, cur as u32, fault_step, 0));
                     let deopt_end_off = e.hot.len() as u32;
                     e.end_cold_emit();
                     e.cold_cat_bytes[2] += (deopt_end_off - slow1_cold_off) as usize;
@@ -15313,7 +15477,7 @@ fn emit_block_body(
                 if e.use_cold_rce
                     && !e.cold_emit_mode
                     && !win.has_speculative_span
-                    && !win.has_bypass
+                    && (!win.has_bypass || win.base_r2 == 0xFF)
                     && (win.needs_write || win.needs_write2)
                     && b1_cow_ok
                     && b2_cow_ok
@@ -15427,18 +15591,14 @@ fn emit_block_body(
                         // Falls straight through to `deopt_cold_off`!
                     }
 
-                    // 4. Shared direct-PC zero-lookup deopt tail (`deopt_cold_off`).
+                    // 4. Shared 5-byte RIP-relative cold deopt tail (`deopt_cold_off`, Pass 37A).
                     let deopt_cold_off = e.hot.len() as u32;
                     e.define_hot(deopt_lbl);
                     let fault_step = (step_idx as u16).wrapping_add(e.cur_fault_step_bias);
-                    e.emit_hot(X64Insn::MovImm32(Reg::Rax, cur as u32));
-                    e.reserve_hot(8);
-                    let refund_imm_off = (e.hot.len() + 1) as u32;
-                    unsafe {
-                        e.put1_u32(0xBA, 0);
-                    }
-                    e.rce_refund_patches_cold.push((refund_imm_off, fault_step));
-                    e.jmp_hot(LBL_RCE_DEOPT_DIRECT);
+                    e.call_hot(LBL_RCE_DEOPT_COLD_RIP);
+                    let cold_ret_off = e.hot.len() as u32;
+                    e.rce_deopt_cold_entries
+                        .push((cold_ret_off, cur as u32, fault_step, 0));
                     let cow_end_off = e.hot.len() as u32;
                     e.end_cold_emit();
                     e.cold_cat_bytes[2] += (cow_end_off - stub_start_off) as usize;
@@ -19800,6 +19960,8 @@ struct AssembledUnit {
     block_entries: Vec<(u32, u32, u32)>,
     /// Pass 35B: `(cold_ret_off, start_pc, insn_count)` sorted strictly ascending by `cold_ret_off`.
     ooc_cold_entries: Vec<(u32, u32, u32)>,
+    /// Pass 37A: `(cold_ret_off, fault_pc, fault_step, block_ic)` sorted strictly ascending by `cold_ret_off`.
+    rce_deopt_cold_entries: Vec<(u32, u32, u16, u16)>,
     /// Cold RCE slow fallback spans sorted strictly ascending by `cold_start`.
     #[allow(dead_code)]
     cold_rce_entries: Vec<ColdRceEntry>,
@@ -20011,6 +20173,10 @@ struct LazySbpfArena {
     block_entries: Vec<(u32, u32, u32)>,
     /// Pass 35B: `(arena_rel_cold_ret_off, start_pc, insn_count)` strictly increasing by `cold_ret_off`.
     ooc_cold_entries: Vec<(u32, u32, u32)>,
+    /// Pass 37A: `(arena_rel_cold_ret_off, fault_pc, fault_step, block_ic)` strictly increasing by `cold_ret_off`.
+    rce_deopt_cold_entries: Vec<(u32, u32, u16, u16)>,
+    /// Pass 37B: `(arena_rel_cold_ret_off, target_pc)` strictly increasing by `cold_ret_off`.
+    disp_cold_entries: Vec<(u32, u32)>,
     /// Exact `(arena_rel_ret_off, fault_pc, step_idx, block_ic)` recorded during lazy batch emission.
     fault_sites: Vec<(u32, u32, u16, u16)>,
     /// Per-batch `(batch_start, batch_hot_end, batch_total_end)` arena-relative offsets (used by
@@ -21604,6 +21770,14 @@ impl LazySbpfArena {
                 self.ooc_cold_entries
                     .push((batch_hot_end + local_ret_off, b_start, insn_cnt));
             }
+            for &(local_ret_off, fpc, fstep, ic) in &e.rce_deopt_cold_entries {
+                self.rce_deopt_cold_entries
+                    .push((batch_hot_end + local_ret_off, fpc, fstep, ic));
+            }
+            for &(local_ret_off, target_pc) in &e.disp_cold_entries {
+                self.disp_cold_entries
+                    .push((batch_hot_end + local_ret_off, target_pc));
+            }
             for &(local_off, fpc, st, ic) in &e.fault_sites_hot {
                 self.fault_sites
                     .push((batch_base_off + local_off, fpc, st, ic));
@@ -21730,6 +21904,8 @@ impl LazySbpfArena {
                 self.dirty_pcs.clear();
                 self.block_entries.clear();
                 self.ooc_cold_entries.clear();
+                self.rce_deopt_cold_entries.clear();
+                self.disp_cold_entries.clear();
                 self.fault_sites.clear();
                 self.batch_spans.clear();
                 self.pending_nodes.clear();
@@ -21887,15 +22063,39 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
         return 0;
     }
     let env = &*(ctx.compile_data as *const LazyCompileEnv<'_>);
-    let sw_code = ((target_pc >> 24) & 0xFF) as u8;
-    let pc = (target_pc & 0x00FF_FFFF) as usize;
-    if pc >= env.prog.num_slots || sw_code > SW_CODE_PURE_LEAF_SB {
-        return 0;
-    }
-    if env.prog.is_lddw_second_slot_fast(pc, env.text) {
-        return 0;
-    }
-    let mut guard = env.prog.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+    // Pass 37B: Bit 31 set => `target_pc & 0x7FFF_FFFF` is `cold_ret_off` from a 5-byte
+    // `call LBL_DISPATCH_PC_RIP` cold dispatch stub; resolve exact `pc` via `disp_cold_entries`
+    // and publish `ctx.next_pc = pc` immediately so arena-wrap fallback resumes canonically!
+    let (pc, sw_code, mut guard) = if (target_pc & 0x8000_0000) != 0 {
+        let cold_ret_off = (target_pc & 0x7FFF_FFFF) as u32;
+        let guard = env.prog.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(lazy) = guard.as_ref() else {
+            return 0;
+        };
+        let Ok(idx) = lazy
+            .disp_cold_entries
+            .binary_search_by_key(&cold_ret_off, |&(off, _)| off)
+        else {
+            return 0;
+        };
+        let pc = lazy.disp_cold_entries[idx].1 as usize;
+        (*(ctx_ptr as *mut SbpfJitContext)).next_pc = pc as u64;
+        if pc >= env.prog.num_slots || env.prog.is_lddw_second_slot_fast(pc, env.text) {
+            return 0;
+        }
+        (pc, 0u8, guard)
+    } else {
+        let sw_code = ((target_pc >> 24) & 0xFF) as u8;
+        let pc = (target_pc & 0x00FF_FFFF) as usize;
+        if pc >= env.prog.num_slots || sw_code > SW_CODE_PURE_LEAF_SB {
+            return 0;
+        }
+        if env.prog.is_lddw_second_slot_fast(pc, env.text) {
+            return 0;
+        }
+        let guard = env.prog.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+        (pc, sw_code, guard)
+    };
     let Some(lazy) = guard.as_mut() else {
         return 0;
     };
@@ -23885,6 +24085,8 @@ impl SbpfCompiledProgram {
             (LBL_RCE_W_87, "RCE_W_87"),
             (LBL_RCE_DEOPT_RIP, "RCE_DEOPT_RIP"),
             (LBL_RCE_DEOPT_DIRECT, "RCE_DEOPT_DIRECT"),
+            (LBL_RCE_DEOPT_COLD_RIP, "RCE_DEOPT_COLD_RIP"),
+            (LBL_DISPATCH_PC_RIP, "DISPATCH_PC_RIP"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -24125,6 +24327,8 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::TrapDivOverflowRip
                 && code != SbpfExitCode::RceDeoptRip
                 && code != SbpfExitCode::RceDeoptDirect
+                && code != SbpfExitCode::RceDeoptColdRip
+                && code != SbpfExitCode::LazyDispatchColdRip
             {
                 return Ok((code, total_steps));
             }
@@ -24132,6 +24336,34 @@ impl SbpfCompiledProgram {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
                 return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptColdRip {
+                self.rce_deopt_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cold_ret_off = ctx.slow_mem_val as u32;
+                if let Ok(idx) = unit
+                    .rce_deopt_cold_entries
+                    .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                {
+                    let (_, fpc, st, ic) = unit.rce_deopt_cold_entries[idx];
+                    ctx.cu_remaining += (ic.saturating_sub(st)) as i64;
+                    let mat_depth = if mat && ctx.call_depth > 0 {
+                        Some(ctx.call_depth)
+                    } else {
+                        None
+                    };
+                    let code = self.run_with_text_inner(
+                        ctx,
+                        fpc as usize,
+                        text,
+                        &|h| lookup_syscall(h).then_some(u64::from(h)),
+                        lookup_internal,
+                        trampoline,
+                        true,
+                        mat_depth,
+                    )?;
+                    return Ok((code, total_steps));
+                }
             }
             if code == SbpfExitCode::RceDeoptDirect {
                 self.rce_deopt_count
@@ -24283,6 +24515,8 @@ impl SbpfCompiledProgram {
                 && code != SbpfExitCode::TrapDivOverflowRip
                 && code != SbpfExitCode::RceDeoptRip
                 && code != SbpfExitCode::RceDeoptDirect
+                && code != SbpfExitCode::RceDeoptColdRip
+                && code != SbpfExitCode::LazyDispatchColdRip
             {
                 return Ok((code, total_steps));
             }
@@ -24290,6 +24524,34 @@ impl SbpfCompiledProgram {
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
                 return Ok((code, total_steps));
+            }
+            if code == SbpfExitCode::RceDeoptColdRip {
+                self.rce_deopt_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cold_ret_off = ctx.slow_mem_val as u32;
+                if let Ok(idx) = unit
+                    .rce_deopt_cold_entries
+                    .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                {
+                    let (_, fpc, st, ic) = unit.rce_deopt_cold_entries[idx];
+                    ctx.cu_remaining += (ic.saturating_sub(st)) as i64;
+                    let mat_depth = if mat && ctx.call_depth > 0 {
+                        Some(ctx.call_depth)
+                    } else {
+                        None
+                    };
+                    let code = self.run_with_text_inner(
+                        ctx,
+                        fpc as usize,
+                        text,
+                        &|h| lookup_syscall(h).then_some(u64::from(h)),
+                        lookup_internal,
+                        trampoline,
+                        true,
+                        mat_depth,
+                    )?;
+                    return Ok((code, total_steps));
+                }
             }
             if code == SbpfExitCode::RceDeoptDirect {
                 self.rce_deopt_count
@@ -24430,6 +24692,50 @@ impl SbpfCompiledProgram {
                 let code = SbpfExitCode::from_u32(ctx.exit_code);
                 if code == SbpfExitCode::Ok {
                     return Ok((code, total_steps));
+                }
+                if code == SbpfExitCode::RceDeoptColdRip {
+                    let cold_ret_off = ctx.slow_mem_val as u32;
+                    let found = {
+                        let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().and_then(|a| {
+                            a.rce_deopt_cold_entries
+                                .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                                .ok()
+                                .map(|i| a.rce_deopt_cold_entries[i])
+                        })
+                    };
+                    if let Some((_, fpc, fstep, ic)) = found {
+                        self.rce_deopt_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ctx.cu_remaining += (ic.saturating_sub(fstep)) as i64;
+                        let code = self.run_with_text_inner(
+                            ctx,
+                            fpc as usize,
+                            text,
+                            &resolve_syscall,
+                            lookup_internal,
+                            trampoline,
+                            true,
+                            None,
+                        )?;
+                        return Ok((code, total_steps));
+                    }
+                }
+                if code == SbpfExitCode::LazyDispatchColdRip {
+                    let cold_ret_off = ctx.slow_mem_val as u32;
+                    let found = {
+                        let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().and_then(|a| {
+                            a.disp_cold_entries
+                                .binary_search_by_key(&cold_ret_off, |&(off, _)| off)
+                                .ok()
+                                .map(|i| a.disp_cold_entries[i].1 as usize)
+                        })
+                    };
+                    if let Some(resume_pc) = found {
+                        let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
+                        return Ok((code, total_steps));
+                    }
                 }
                 let resume_pc = ctx.next_pc as usize;
                 let code = self.run_with_text(ctx, resume_pc, text, lookup_syscall, lookup_internal, trampoline)?;
@@ -25269,6 +25575,63 @@ impl SbpfCompiledProgram {
                     force_adhoc_once = true;
                     continue;
                 }
+                SbpfExitCode::RceDeoptColdRip => {
+                    self.rce_deopt_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cold_ret_off = ctx.slow_mem_val as u32;
+                    let found = match active_src {
+                        ActiveSource::Eager => {
+                            let entries = &self.eager_unit.as_ref().unwrap().rce_deopt_cold_entries;
+                            entries
+                                .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                                .ok()
+                                .map(|i| entries[i])
+                        }
+                        ActiveSource::LazyArena => {
+                            let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.as_ref().and_then(|a| {
+                                a.rce_deopt_cold_entries
+                                    .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                                    .ok()
+                                    .map(|i| a.rce_deopt_cold_entries[i])
+                            })
+                        }
+                        ActiveSource::Adhoc { .. } => active_adhoc_ref.and_then(|u| {
+                            u.rce_deopt_cold_entries
+                                .binary_search_by_key(&cold_ret_off, |&(off, _, _, _)| off)
+                                .ok()
+                                .map(|i| u.rce_deopt_cold_entries[i])
+                        }),
+                    };
+                    if let Some((_, fpc, fstep, ic)) = found {
+                        ctx.cu_remaining += (ic.saturating_sub(fstep)) as i64;
+                        cur_pc = fpc as usize;
+                        force_adhoc_once = true;
+                        continue;
+                    }
+                    ctx.exit_code = SbpfExitCode::AccessViolation as u32;
+                    convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
+                    return Ok(SbpfExitCode::AccessViolation);
+                }
+                SbpfExitCode::LazyDispatchColdRip => {
+                    let cold_ret_off = ctx.slow_mem_val as u32;
+                    let found = {
+                        let guard = self.lazy_arena.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.as_ref().and_then(|a| {
+                            a.disp_cold_entries
+                                .binary_search_by_key(&cold_ret_off, |&(off, _)| off)
+                                .ok()
+                                .map(|i| a.disp_cold_entries[i].1 as usize)
+                        })
+                    };
+                    if let Some(target_pc) = found {
+                        cur_pc = target_pc;
+                        continue;
+                    }
+                    ctx.exit_code = SbpfExitCode::ExecutionOverrun as u32;
+                    convert_frames_to_vm_r10(ctx, &mut extra_frames, &mut single_step_mode);
+                    return Ok(SbpfExitCode::ExecutionOverrun);
+                }
                 SbpfExitCode::RceDeoptRip => {
                     self.rce_deopt_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -25449,6 +25812,8 @@ impl SbpfCompiledProgram {
                 ("rce_w_87", LBL_RCE_W_87),
                 ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
                 ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
+                ("rce_deopt_cold_rip", LBL_RCE_DEOPT_COLD_RIP),
+                ("dispatch_pc_rip", LBL_DISPATCH_PC_RIP),
                 ("rce_const_r", LBL_RCE_RESOLVE_CONST_R),
                 ("rce_const_w", LBL_RCE_RESOLVE_CONST_W),
             ] {
@@ -25559,6 +25924,8 @@ impl SbpfCompiledProgram {
             ("rce_w_87", LBL_RCE_W_87),
             ("rce_deopt_rip", LBL_RCE_DEOPT_RIP),
             ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
+            ("rce_deopt_cold_rip", LBL_RCE_DEOPT_COLD_RIP),
+            ("dispatch_pc_rip", LBL_DISPATCH_PC_RIP),
             ("rce_const_r", LBL_RCE_RESOLVE_CONST_R),
             ("rce_const_w", LBL_RCE_RESOLVE_CONST_W),
         ] {

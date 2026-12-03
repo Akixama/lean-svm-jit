@@ -1347,12 +1347,11 @@ fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
         let eg_ok = eg_res.is_ok();
         if lz_ok == eg_ok && lz_cu == eg_cu {
             lazy_vs_eager_match += 1;
-        } else if diff_samples < 10 {
+        } else {
             println!(
-                "  [LAZY!=EAGER] tx#{ti} cat={} lz=({lz_ok},{lz_cu},{lz_res:?}) eg=({eg_ok},{eg_cu},{eg_res:?})",
+                "  [LAZY!=EAGER] tx#{ti} cat={} ag=({ag_is_ok},{ag_cu}) lz=({lz_ok},{lz_cu},{lz_res:?}) eg=({eg_ok},{eg_cu},{eg_res:?})",
                 cat_name(tx.category_tag)
             );
-            diff_samples += 1;
         }
 
         if ag_is_ok == lz_ok && ag_is_ok == eg_ok {

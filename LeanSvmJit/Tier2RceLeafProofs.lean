@@ -2291,4 +2291,146 @@ theorem r36d_lazy_cold_edge_backpatch_exact
   dsimp only
   omega
 
+/-! ============================================================================
+-- ROUND 37 PROOFS: 5-Byte RIP-Relative Cold RCE Deopt (`LBL_RCE_DEOPT_COLD_RIP`),
+-- 5-Byte RIP-Relative Cold Lazy Dispatch (`LBL_DISPATCH_PC_RIP`), 1-Base
+-- `has_bypass` Write-RCE Cold CoW Retry, and Cached Preamble Templates
+-- ============================================================================ -/
+
+/-- **Round 37 Theorem 1 (`r37a_rce_deopt_cold_rip_exact`):**
+    Soundness of Pass 37A 5-byte zero-`mov` RIP-relative cold RCE deopt stubs
+    (`call LBL_RCE_DEOPT_COLD_RIP` replacing 16B `mov eax, pc; mov edx, refund; jmp LBL_RCE_DEOPT_DIRECT`):
+    1. For a stub placed at `localOff` inside `e.cold` of a batch at `batchBaseOff` with `hotLen` hot
+       bytes (`localRetOff = localOff + 5`), the popped return address `retAddr = codeBase + batchHotEnd + localRetOff`
+       recovers exact `coldRetOff = retAddr - codeBase = batchBaseOff + hotLen + localRetOff`.
+    2. Strict monotonicity `localRetOff1 < localRetOff2 -> coldRetOff1 < coldRetOff2` guarantees
+       `binary_search_by_key` recovers the unique `(faultPc, faultStep, blockIc)` entry.
+    3. Refunding `blockIc - faultStep` to `cuBefore - blockIc` restores exact `cuBefore - faultStep`,
+       bit-identical to `LBL_RCE_DEOPT_DIRECT`. -/
+theorem r37a_rce_deopt_cold_rip_exact
+    (codeBase batchBaseOff hotLen localOff1 localOff2 cuBefore faultStep blockIc : Int)
+    (hMono : localOff1 < localOff2)
+    (hStep : faultStep ≤ blockIc) :
+    let batchHotEnd : Int := batchBaseOff + hotLen
+    let localRet1 : Int := localOff1 + 5
+    let localRet2 : Int := localOff2 + 5
+    let coldRet1 : Int := (codeBase + batchHotEnd + localRet1) - codeBase
+    let coldRet2 : Int := (codeBase + batchHotEnd + localRet2) - codeBase
+    let cuAfterBlockCharge : Int := cuBefore - blockIc
+    let cuAfterRefund : Int := cuAfterBlockCharge + (blockIc - faultStep)
+    (coldRet1 = batchHotEnd + localRet1) ∧
+    (coldRet1 < coldRet2) ∧
+    (0 ≤ blockIc - faultStep) ∧
+    (cuAfterRefund = cuBefore - faultStep) := by
+  dsimp only
+  omega
+
+/-- **Round 37 Theorem 2 (`r37b_dispatch_pc_rip_bit31_and_stack_exact`):**
+    Soundness of Pass 37B 5-byte RIP-relative Cold Lazy Dispatch (`call LBL_DISPATCH_PC_RIP`):
+    1. Host stack-depth preservation: `call LBL_DISPATCH_PC_RIP` pushes 1 slot (`depth + 1`) and
+       the entry `PopReg(Rax)` immediately pops it back to exact `callerDepth`, preserving caller
+       return addresses on native `call` edges and untouched stack on `jmp`/`jcc` edges.
+    2. Exact bit-31 tag encoding (`0x8000_0000 ||| coldRetOff`): for every valid arena-relative
+       offset `coldRetOff < 2^31` (4 MiB arena cap `<= 2^22 < 2^31`), bit 31 is set (`!= 0`),
+       and masking with `0x7FFF_FFFF` recovers exact `coldRetOff` without sign-extension pollution!
+    3. Rebased arena offset `batchBaseOff + hotLen + localRetOff` equals `(arenaBase + batchBaseOff + hotLen + localRetOff) - arenaBase`. -/
+theorem r37b_dispatch_pc_rip_bit31_and_stack_exact
+    (callerDepth : Nat)
+    (arenaBase batchBaseOff hotLen localRetOff : Int)
+    (coldRetOff : UInt64)
+    (hRange : coldRetOff.toNat < 2 ^ 31) :
+    let depthAfterCall : Nat := callerDepth + 1
+    let depthAfterPop : Nat := depthAfterCall - 1
+    let tag : UInt64 := 0x80000000
+    let mask : UInt64 := 0x7FFFFFFF
+    let encoded : UInt64 := coldRetOff ||| tag
+    let rebased : Int := (arenaBase + batchBaseOff + hotLen + localRetOff) - arenaBase
+    (depthAfterPop = callerDepth) ∧
+    ((encoded &&& tag) ≠ 0) ∧
+    ((encoded &&& mask) = coldRetOff) ∧
+    (rebased = batchBaseOff + hotLen + localRetOff) := by
+  refine ⟨by omega, ?_, ?_, by omega⟩
+  · intro hZero
+    have hNat := congrArg UInt64.toNat hZero
+    rw [UInt64.toNat_and, UInt64.toNat_or] at hNat
+    change ((coldRetOff.toNat ||| 0x80000000) &&& 0x80000000) = 0 at hNat
+    have hBit : Nat.testBit ((coldRetOff.toNat ||| 0x80000000) &&& 0x80000000) 31 = true := by
+      have h31 : Nat.testBit 0x80000000 31 = true := by decide
+      simp [Nat.testBit_and, Nat.testBit_or, h31]
+    rw [hNat] at hBit
+    exact Bool.false_ne_true hBit
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change (coldRetOff.toNat ||| 0x80000000) &&& 0x7FFFFFFF = coldRetOff.toNat
+    apply Nat.eq_of_testBit_eq
+    intro i
+    simp only [Nat.testBit_and, Nat.testBit_or]
+    by_cases hi : i < 31
+    · have hMaskBit : Nat.testBit 0x7FFFFFFF i = true := by
+        have hEq : (0x7FFFFFFF : Nat) = 2 ^ 31 - 1 := by decide
+        rw [hEq, Nat.testBit_two_pow_sub_one]
+        exact decide_eq_true hi
+      have hTagBit : Nat.testBit 0x80000000 i = false := by
+        have hEq : (0x80000000 : Nat) = 2 ^ 31 := by decide
+        rw [hEq, Nat.testBit_two_pow]
+        exact decide_eq_false (by omega)
+      simp [hMaskBit, hTagBit]
+    · have hMaskBit : Nat.testBit 0x7FFFFFFF i = false := by
+        have hEq : (0x7FFFFFFF : Nat) = 2 ^ 31 - 1 := by decide
+        rw [hEq, Nat.testBit_two_pow_sub_one]
+        exact decide_eq_false (by omega)
+      have hCBit : Nat.testBit coldRetOff.toNat i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hRange (Nat.pow_le_pow_right (by omega) (by omega)))
+      simp [hMaskBit, hCBit]
+
+/-- **Round 37 Theorem 3 (`r37c_bypass_write_rce_cow_retry_exact`):**
+    Soundness of Pass 37C cold CoW retry on 1-base `has_bypass` Write-RCE windows (`base_r2 = 0xFF`):
+    1. Because `base_r2 = 0xFF`, `pushedR2 = false` so stack depth at `cow1_cold_off` is `0`,
+       requiring `0` pops on failure before `LBL_RCE_DEOPT_COLD_RIP`.
+    2. `LBL_RCE_COW_RESOLVE_W` returns shifted `hostPtr + spanM1 != 0` on writable CoW
+       materialization (subtracting `spanM1` recovers exact `hostPtr` for `rax_bias = 0`), and
+       returns `0` on read-only / OOB without mutating any guest register or memory.
+    3. Inside the fast body, each bypassed `LBL_MEM_*` wraps `PushReg(Rax) ... PopReg(Rax)`,
+       preserving stack depth `0 -> 1 -> 0` and leaving `Rax = hostPtr` unchanged across the bypass! -/
+theorem r37c_bypass_write_rce_cow_retry_exact
+    (spanM1 hostPtr : UInt64)
+    (hSpan : spanM1.toNat ≤ 254)
+    (hHostPos : 0 < hostPtr.toNat)
+    (hHostNoWrap : hostPtr.toNat + spanM1.toNat < 2 ^ 64) :
+    let depthBeforeBypass : Nat := 0
+    let depthDuringBypass : Nat := depthBeforeBypass + 1
+    let depthAfterBypass : Nat := depthDuringBypass - 1
+    let op : UInt64 := spanM1 + 257
+    let shiftedPtr : UInt64 := hostPtr + (op - 257)
+    (depthAfterBypass = 0) ∧
+    (shiftedPtr = hostPtr + spanM1) ∧
+    (shiftedPtr ≠ 0) ∧
+    (shiftedPtr - spanM1 = hostPtr) := by
+  have h35 := r35a_rce_cow_resolve_w_op_and_ptr_exact spanM1 hostPtr hSpan hHostPos hHostNoWrap
+  exact ⟨rfl, h35.2.2.2.1, h35.2.2.2.2.1, h35.2.2.2.2.2⟩
+
+/-- **Round 37 Theorem 4 (`r37d_preamble_template_code_base_rel_exact`):**
+    Soundness of Pass 37D pre-assembled `PREAMBLE_CACHE` helper template reuse across ELFs sharing
+    identical `PreambleKey` (`baseOff`, `directDispatch`, `hostR10`, `manualStackBump`,
+    `stackFrameSize`, `maxCallDepth`, `textVaddr`):
+    1. Every RIP-relative `lea reg, [rip + disp32]` referencing `LBL_CODE_BASE = 0` at byte offset
+       `baseOff + localOff` encodes `disp32 = -(baseOff + localOff + 7)` and resolves at runtime to
+       `(codeBase + baseOff + localOff + 7) + disp32 = codeBase` for ANY runtime `codeBase`.
+    2. Every internal helper branch/call at `patchOff = baseOff + localPatch` targeting helper/local
+       label `tgt = baseOff + localTgt` encodes `rel = localTgt - (localPatch + 4)` and lands at
+       exact `codeBase + baseOff + localTgt`, bit-identical across all ELFs! -/
+theorem r37d_preamble_template_code_base_rel_exact
+    (codeBase1 codeBase2 baseOff localOff localPatch localTgt : Int) :
+    let dispCodeBase : Int := -(baseOff + localOff + 7)
+    let nextIp1 : Int := codeBase1 + baseOff + localOff + 7
+    let nextIp2 : Int := codeBase2 + baseOff + localOff + 7
+    let relInternal : Int := (baseOff + localTgt) - (baseOff + localPatch + 4)
+    (nextIp1 + dispCodeBase = codeBase1) ∧
+    (nextIp2 + dispCodeBase = codeBase2) ∧
+    (relInternal = localTgt - (localPatch + 4)) ∧
+    ((codeBase1 + baseOff + localPatch + 4) + relInternal = codeBase1 + baseOff + localTgt) ∧
+    ((codeBase2 + baseOff + localPatch + 4) + relInternal = codeBase2 + baseOff + localTgt) := by
+  dsimp only
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

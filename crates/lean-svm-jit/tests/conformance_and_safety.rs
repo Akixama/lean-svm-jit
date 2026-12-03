@@ -131,7 +131,9 @@ fn x64_encode_decode_roundtrip_exhaustive() {
                 check(Insn::StoreSib8(Reg::Rcx, s, 1, d));
                 check(Insn::LeaSib64(d, Reg::Rdx, s, 3, -64));
                 check(Insn::CmpMemSibRR64(Reg::R15, s, 7520, d));
+                check(Insn::CmpMemSib8RR64(Reg::R15, s, 7648, d));
                 check(Insn::AddRegMemSib64(d, Reg::R15, s, 7536));
+                check(Insn::AddRegMemSib864(d, Reg::R15, s, 7712));
                 check(Insn::SubRegMemSib64(d, Reg::R15, s, 3408));
             }
         }

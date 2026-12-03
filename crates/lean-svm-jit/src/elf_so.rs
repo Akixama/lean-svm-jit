@@ -738,6 +738,14 @@ impl SharedLibVm {
                     let rhs = regs[s as usize];
                     flags = Flags::sub64(old, rhs);
                 }
+                Insn::CmpMemSib8RR64(b, idx, disp, s) => {
+                    let addr = regs[b as usize]
+                        .wrapping_add(regs[idx as usize].wrapping_shl(3))
+                        .wrapping_add(disp as i64 as u64);
+                    let old = self.read_n(addr, 8, pc)?;
+                    let rhs = regs[s as usize];
+                    flags = Flags::sub64(old, rhs);
+                }
                 Insn::AddRegMem64(d, b, disp) => {
                     let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                     let a = regs[d as usize];
@@ -748,6 +756,15 @@ impl SharedLibVm {
                 Insn::AddRegMemSib64(d, b, idx, disp) => {
                     let addr = regs[b as usize]
                         .wrapping_add(regs[idx as usize])
+                        .wrapping_add(disp as i64 as u64);
+                    let a = regs[d as usize];
+                    let rhs = self.read_n(addr, 8, pc)?;
+                    flags = Flags::add64(a, rhs);
+                    regs[d as usize] = a.wrapping_add(rhs);
+                }
+                Insn::AddRegMemSib864(d, b, idx, disp) => {
+                    let addr = regs[b as usize]
+                        .wrapping_add(regs[idx as usize].wrapping_shl(3))
                         .wrapping_add(disp as i64 as u64);
                     let a = regs[d as usize];
                     let rhs = self.read_n(addr, 8, pc)?;

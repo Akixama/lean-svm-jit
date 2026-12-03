@@ -1593,4 +1593,51 @@ theorem r29_lazy_pure_leaf_thunk_cu_depth_exact
   dsimp only
   omega
 
+-- ============================================================================
+-- Round 30 Proofs: Flat SIB*8 Fixed-Region Fast Path (`fixed_fast_*`) with
+-- Zero Underflow Branch & Pre-Subtracted `W=8`/`RCE_7`/`RCE_15` Bounds
+-- ============================================================================
+
+/-- **Round 30 Theorem 1 (`r30_fixed_fast_sib8_bounds_and_restore_exact`):**
+    Soundness of Pass 30A flat SIB*8 fixed-region fast path for `va < 4 * 2^32`:
+    1. When `vaddr = slot * 2^32`, `off = va % 2^32 = va - vaddr` has zero underflow,
+       `off + spanM1 < 2^33 < 2^64` (wrap-free), and `off + spanM1 < len ↔ off + (spanM1 + 1) ≤ len`.
+    2. On `fixed_slow_restore`, `slot * 2^32 + off = va` and `(slot * 2^32) / 2^27 = slot * 32`
+       recover exact original 64-bit `va` and `fixed_regions[slot]` byte offset. -/
+theorem r30_fixed_fast_sib8_bounds_and_restore_exact
+    (va len spanM1 : Nat)
+    (hVa : va < 4 * 4294967296) (hSpan : spanM1 ≤ 1073741822) :
+    let slot : Nat := va / 4294967296
+    let off : Nat := va % 4294967296
+    let vaddr : Nat := slot * 4294967296
+    (slot < 4) ∧
+    (vaddr ≤ va ∧ va - vaddr = off) ∧
+    (off + spanM1 < 8589934592) ∧
+    (off + spanM1 < len ↔ off + (spanM1 + 1) ≤ len) ∧
+    (slot * 4294967296 + off = va) ∧
+    ((slot * 4294967296) / 134217728 = slot * 32) := by
+  dsimp only
+  omega
+
+/-- **Round 30 Theorem 2 (`r30_fixed_fast_pre_sub_span_bounds_exact`):**
+    Soundness of pre-subtracted `lenAdj = len - spanM1` (saturating `Nat` subtraction for
+    `fixed_fast_rlen8/wlen8` with `spanM1 = 7` and `fixed_fast_rlen16/wlen16` with `spanM1 = 15`):
+    - `off < len - spanM1 ↔ off + (spanM1 + 1) ≤ len` for ALL `off, len, spanM1 : Nat`
+      (including `len ≤ spanM1`, where `len - spanM1 = 0` rejects every `off`).
+    - `off + (hostPtr + spanM1) = (hostPtr + off) + spanM1` yields the exact shifted host pointer. -/
+theorem r30_fixed_fast_pre_sub_span_bounds_exact
+    (off len spanM1 hostPtr : Nat) :
+    (off < len - spanM1 ↔ off + (spanM1 + 1) ≤ len) ∧
+    (off + (hostPtr + spanM1) = (hostPtr + off) + spanM1) := by
+  omega
+
+/-- **Round 30 Theorem 3 (`r30_fixed_fast_noncanonical_vaddr_falls_back_sound`):**
+    Whenever `fixed_regions[slot].vaddr ≠ slot * 2^32` (or `sync_fixed_fast` has not been run),
+    `fastLen = 0` ensures `¬(off < fastLen)` for every `off : Nat`, so `jbe fixed_slow_restore`
+    is unconditionally taken and exact `fixed_regions[slot]` validation runs with zero false hits. -/
+theorem r30_fixed_fast_noncanonical_vaddr_falls_back_sound
+    (off fastLen : Nat) (hZero : fastLen = 0) :
+    ¬(off < fastLen) := by
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

@@ -51,6 +51,17 @@ pub const CTX_STACK_BIAS_OFF: i32 = 7616;
 pub const CTX_HOST_RSP_OFF: i32 = 7624;
 pub const CTX_COMPILE_CB_OFF: i32 = 7632;
 pub const CTX_COMPILE_DATA_OFF: i32 = 7640;
+/// Pass 30A: Flat SIB-`*8`-indexed fast-path tables for `fixed_regions[0..4]` where
+/// `vaddr == (slot as u64) << 32` (`0` otherwise, falling back cleanly to exact `fixed_regions`).
+pub const CTX_FIXED_FAST_RLEN_OFF: i32 = 7648;
+pub const CTX_FIXED_FAST_WLEN_OFF: i32 = 7680;
+pub const CTX_FIXED_FAST_HPTR_OFF: i32 = 7712;
+pub const CTX_FIXED_FAST_RLEN8_OFF: i32 = 7744;
+pub const CTX_FIXED_FAST_WLEN8_OFF: i32 = 7776;
+pub const CTX_FIXED_FAST_HPTR8_OFF: i32 = 7808;
+pub const CTX_FIXED_FAST_RLEN16_OFF: i32 = 7840;
+pub const CTX_FIXED_FAST_WLEN16_OFF: i32 = 7872;
+pub const CTX_FIXED_FAST_HPTR16_OFF: i32 = 7904;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -174,6 +185,17 @@ pub struct SbpfJitContext {
     pub compile_cb: u64,                  // offset 7632
     /// Opaque stack-local pointer for `compile_cb`.
     pub compile_data: u64,                // offset 7640
+    /// Pass 30A: Flat SIB-`*8`-indexed fast-path tables for `fixed_regions[0..4]` where
+    /// `vaddr == (slot as u64) << 32` (`0` otherwise -> safe fallback to `fixed_regions[slot]`).
+    pub fixed_fast_rlen: [u64; 4],        // offset 7648..7680
+    pub fixed_fast_wlen: [u64; 4],        // offset 7680..7712
+    pub fixed_fast_hptr: [u64; 4],        // offset 7712..7744
+    pub fixed_fast_rlen8: [u64; 4],       // offset 7744..7776 (read_len.saturating_sub(7))
+    pub fixed_fast_wlen8: [u64; 4],       // offset 7776..7808 (write_len.saturating_sub(7))
+    pub fixed_fast_hptr8: [u64; 4],       // offset 7808..7840 (host_ptr.wrapping_add(7))
+    pub fixed_fast_rlen16: [u64; 4],      // offset 7840..7872 (read_len.saturating_sub(15))
+    pub fixed_fast_wlen16: [u64; 4],      // offset 7872..7904 (write_len.saturating_sub(15))
+    pub fixed_fast_hptr16: [u64; 4],      // offset 7904..7936 (host_ptr.wrapping_add(15))
 }
 
 impl SbpfJitContext {
@@ -187,6 +209,37 @@ impl SbpfJitContext {
             call_depth,
             regs: *regs,
             ..Self::default()
+        }
+    }
+
+    /// Pass 30A: Populate flat SIB-`*8` fast-path tables from `fixed_regions[0..4]` for every
+    /// slot `s ∈ 0..4` whose `vaddr == (s as u64) << 32` (~2 ns; slots with custom nonzero base
+    /// offsets stay `0` and fall through cleanly to exact `fixed_regions[s]`).
+    #[inline]
+    pub fn sync_fixed_fast(&mut self) {
+        for s in 0..4 {
+            let e = self.fixed_regions[s];
+            if e.vaddr == ((s as u64) << 32) {
+                self.fixed_fast_rlen[s] = e.read_len;
+                self.fixed_fast_wlen[s] = e.write_len;
+                self.fixed_fast_hptr[s] = e.host_ptr;
+                self.fixed_fast_rlen8[s] = e.read_len.saturating_sub(7);
+                self.fixed_fast_wlen8[s] = e.write_len.saturating_sub(7);
+                self.fixed_fast_hptr8[s] = e.host_ptr.wrapping_add(7);
+                self.fixed_fast_rlen16[s] = e.read_len.saturating_sub(15);
+                self.fixed_fast_wlen16[s] = e.write_len.saturating_sub(15);
+                self.fixed_fast_hptr16[s] = e.host_ptr.wrapping_add(15);
+            } else {
+                self.fixed_fast_rlen[s] = 0;
+                self.fixed_fast_wlen[s] = 0;
+                self.fixed_fast_hptr[s] = 0;
+                self.fixed_fast_rlen8[s] = 0;
+                self.fixed_fast_wlen8[s] = 0;
+                self.fixed_fast_hptr8[s] = 0;
+                self.fixed_fast_rlen16[s] = 0;
+                self.fixed_fast_wlen16[s] = 0;
+                self.fixed_fast_hptr16[s] = 0;
+            }
         }
     }
 }
@@ -219,6 +272,15 @@ impl Default for SbpfJitContext {
             host_rsp: 0,
             compile_cb: 0,
             compile_data: 0,
+            fixed_fast_rlen: [0; 4],
+            fixed_fast_wlen: [0; 4],
+            fixed_fast_hptr: [0; 4],
+            fixed_fast_rlen8: [0; 4],
+            fixed_fast_wlen8: [0; 4],
+            fixed_fast_hptr8: [0; 4],
+            fixed_fast_rlen16: [0; 4],
+            fixed_fast_wlen16: [0; 4],
+            fixed_fast_hptr16: [0; 4],
         }
     }
 }
@@ -4818,9 +4880,22 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     e.define_hot(lbl);
     let width_i32 = w.bytes() as i32;
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
+    let fixed_fast_len_off = if width_i32 == 8 {
+        if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF }
+    } else if is_store {
+        CTX_FIXED_FAST_WLEN_OFF
+    } else {
+        CTX_FIXED_FAST_RLEN_OFF
+    };
+    let fixed_fast_hptr_off = if width_i32 == 8 {
+        CTX_FIXED_FAST_HPTR8_OFF
+    } else {
+        CTX_FIXED_FAST_HPTR_OFF
+    };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
+    let fixed_slow_restore = e.fresh_local();
     let fixed_miss_undo_lbl = e.fresh_local();
     let fixed_miss_lbl = e.fresh_local();
     let acct_tlb_lbl = e.fresh_local();
@@ -4829,27 +4904,42 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     let l2_miss_undo_lbl = e.fresh_local();
     let slow_miss_lbl = e.fresh_local();
 
-    // 1. Non-account direct dispatch (`vm_addr >> 32 < 4`, Pass 24A: 4B `cmp rdx, 4`!).
-    //    `shl rdx, 5` produces `(vm_addr >> 32) * 32` as SIB index against `R15`!
+    // 1. Pass 30A flat SIB*8 fixed-region fast path (`vm_addr >> 32 < 4`, `vaddr == slot << 32`):
+    //    9 insns for W=1 & W=8 (0 `shl`, 0 `vaddr` load, 0 `jb` underflow branch!), 10 insns for W=2,4!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rdx, 32),
         X64Insn::CmpImm64(Reg::Rdx, 4),
     ]);
     e.jcc_hot(Cond::Ae, acct_tlb_lbl);
+    e.emit_hot(X64Insn::MovRR32(Reg::Rax, Reg::Rax));
+    if width_i32 == 2 || width_i32 == 4 {
+        e.emit_hot(X64Insn::AddImm64(Reg::Rax, width_i32 - 1));
+    }
+    e.emit_hot(X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rdx, fixed_fast_len_off, Reg::Rax));
+    e.jcc_hot(Cond::Be, fixed_slow_restore);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 5),
+        X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rdx, fixed_fast_hptr_off),
+        X64Insn::Ret,
+    ]);
+
+    // Cold restore + exact `fixed_regions[slot]` fallback (handles custom `vaddr != slot << 32`,
+    // direct helper unit tests without `sync_fixed_fast`, and OOB/RO faults cleanly).
+    e.define_hot(fixed_slow_restore);
+    if width_i32 == 2 || width_i32 == 4 {
+        e.emit_hot(X64Insn::SubImm64(Reg::Rax, width_i32 - 1));
+    }
+    e.emit_hot_all(&[
+        X64Insn::ShlImm64(Reg::Rdx, 32),
+        X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
+        X64Insn::ShrImm64(Reg::Rdx, 27),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     if width_i32 == 1 {
-        // Sound without `jb`: `vm_addr < 2^34` and `vaddr < 2^34`; if `vm_addr < vaddr`,
-        // `rax >= 2^64 - 2^34 > 2^34 >= len`, so `cmp [r15+rdx+len], rax; jbe` ALWAYS rejects!
         e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax));
         e.jcc_hot(Cond::Be, fixed_miss_lbl);
     } else {
         e.jcc_hot(Cond::B, fixed_miss_lbl);
-        // Wrap-free: `0 <= rax < 2^34` => `rax + (W - 1) < 2^34 + 7`.
-        // `len > rax + (W - 1)` <=> `len >= offset + W` (and returns `host_ptr + offset + (W - 1)`!).
         e.emit_hot_all(&[
             X64Insn::AddImm64(Reg::Rax, width_i32 - 1),
             X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax),
@@ -4952,9 +5042,11 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let lbl = if is_store { LBL_RCE_RESOLVE_W } else { LBL_RCE_RESOLVE_R };
     e.define_hot(lbl);
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
+    let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
+    let fixed_slow_restore = e.fresh_local();
     let fixed_miss_undo = e.fresh_local();
     let fixed_miss = e.fresh_local();
     let try_l1 = e.fresh_local();
@@ -4962,7 +5054,7 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let l1_miss = e.fresh_local();
     let miss_lbl = e.fresh_local();
 
-    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 push/pop, 4B `cmp rcx, 4` (Pass 24A)!
+    // 1. Pass 30A flat SIB*8 fixed-region fast path: 10 insns (down from 12!), 0 `shl`, 0 `jb`!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rcx, 32),
@@ -4970,12 +5062,25 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool) {
     ]);
     e.jcc_hot(Cond::Ae, try_l1);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rcx, 5),
+        X64Insn::MovRR32(Reg::Rax, Reg::Rax),
+        X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rcx, fixed_fast_len_off, Reg::Rdx),
+    ]);
+    e.jcc_hot(Cond::Be, fixed_slow_restore);
+    e.emit_hot_all(&[
+        X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_FAST_HPTR_OFF),
+        X64Insn::Ret,
+    ]);
+
+    e.define_hot(fixed_slow_restore);
+    e.emit_hot_all(&[
+        X64Insn::SubRR64(Reg::Rdx, Reg::Rax),
+        X64Insn::ShlImm64(Reg::Rcx, 32),
+        X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
+        X64Insn::ShrImm64(Reg::Rcx, 27),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
-    // Wrap-free: `0 <= rax < 2^34` and `span_len - 1 <= 0x3FFF_FFFE` => `rax + (span_len - 1) < 2^35`.
-    // `len > offset + (span_len - 1)` <=> `len > 0 && offset + span_len <= len`!
     e.emit_hot_all(&[
         X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
         X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rcx, fixed_len_off, Reg::Rdx),
@@ -5056,24 +5161,60 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     debug_assert!(span_m1 >= 0 && span_m1 <= 0x3FFF_FFFE);
     e.define_hot(lbl);
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
+    let (fixed_fast_len_off, fixed_fast_hptr_off, need_span_add) = match span_m1 {
+        7 => (
+            if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF },
+            CTX_FIXED_FAST_HPTR8_OFF,
+            false,
+        ),
+        15 => (
+            if is_store { CTX_FIXED_FAST_WLEN16_OFF } else { CTX_FIXED_FAST_RLEN16_OFF },
+            CTX_FIXED_FAST_HPTR16_OFF,
+            false,
+        ),
+        _ => (
+            if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF },
+            CTX_FIXED_FAST_HPTR_OFF,
+            span_m1 != 0,
+        ),
+    };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
+    let fixed_slow_restore = e.fresh_local();
     let fixed_miss_undo = e.fresh_local();
     let fixed_miss = e.fresh_local();
     let try_l1 = e.fresh_local();
     let l1_miss_undo = e.fresh_local();
     let l1_miss = e.fresh_local();
 
-    // 1. Fixed regions (rodata/stack/heap): 12 insns, 0 Rcx clobber, 4B `cmp rdx, 4` (Pass 24A)!
+    // 1. Pass 30A flat SIB*8 fixed-region fast path: 9 insns for span_m1 ∈ {7, 15} (RCE_W_15 = #1
+    //    hottest RCE helper!) and 10 insns for all other spans (down from 12!), 0 Rcx clobber!
     e.emit_hot_all(&[
         X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
         X64Insn::ShrImm64(Reg::Rdx, 32),
         X64Insn::CmpImm64(Reg::Rdx, 4),
     ]);
     e.jcc_hot(Cond::Ae, try_l1);
+    e.emit_hot(X64Insn::MovRR32(Reg::Rax, Reg::Rax));
+    if need_span_add {
+        e.emit_hot(X64Insn::AddImm64(Reg::Rax, span_m1));
+    }
+    e.emit_hot(X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rdx, fixed_fast_len_off, Reg::Rax));
+    e.jcc_hot(Cond::Be, fixed_slow_restore);
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 5),
+        X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rdx, fixed_fast_hptr_off),
+        X64Insn::Ret,
+    ]);
+
+    e.define_hot(fixed_slow_restore);
+    if need_span_add {
+        e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
+    }
+    e.emit_hot_all(&[
+        X64Insn::ShlImm64(Reg::Rdx, 32),
+        X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
+        X64Insn::ShrImm64(Reg::Rdx, 27),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -21798,13 +21939,15 @@ impl SbpfCompiledProgram {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
         trampoline: unsafe extern "C" fn(u64) -> u32,
     ) -> Result<(SbpfExitCode, u64), x64::HardwareTrap> {
+        ctx.sync_fixed_fast();
         let mut total_steps = 0u64;
         let stack_fast_ok = self.cfg.version.manual_stack_frame_bump()
             || (ctx.stack_bias != 0 && ctx.call_depth == 0);
         if stack_fast_ok {
         if let Some(unit) = &self.eager_unit {
             if ctx.call_depth > 0 || unit.is_root_reachable(start_pc) {
-            let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
+            ctx.sync_fixed_fast();
+        let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
                 vec![JitCallFrame::default(); self.cfg.max_call_depth]
             } else {
                 Vec::new()
@@ -21935,10 +22078,12 @@ impl SbpfCompiledProgram {
         trampoline: unsafe extern "C" fn(u64) -> u32,
         mut on_insn: F,
     ) -> Result<(SbpfExitCode, u64), x64::HardwareTrap> {
+        ctx.sync_fixed_fast();
         let mut total_steps = 0u64;
         if let Some(unit) = &self.eager_unit {
             if ctx.call_depth > 0 || unit.is_root_reachable(start_pc) {
-            let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
+            ctx.sync_fixed_fast();
+        let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
                 vec![JitCallFrame::default(); self.cfg.max_call_depth]
             } else {
                 Vec::new()
@@ -22046,7 +22191,8 @@ impl SbpfCompiledProgram {
         }
         if self.eager_unit.is_none() {
             let resolve_syscall = |h: u32| lookup_syscall(h).then_some(u64::from(h));
-            let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
+            ctx.sync_fixed_fast();
+        let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
                 vec![JitCallFrame::default(); self.cfg.max_call_depth]
             } else {
                 Vec::new()
@@ -22324,6 +22470,7 @@ impl SbpfCompiledProgram {
         mut force_adhoc_once: bool,
         mut materialized_min_depth: Option<u32>,
     ) -> Result<SbpfExitCode, x64::HardwareTrap> {
+        ctx.sync_fixed_fast();
         let mut extra_frames: Vec<JitCallFrame> = if self.cfg.max_call_depth > 64 {
             vec![JitCallFrame::default(); self.cfg.max_call_depth]
         } else {

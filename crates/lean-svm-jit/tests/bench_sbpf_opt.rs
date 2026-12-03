@@ -175,6 +175,7 @@ fn verify_x64_and_fp(name: &str, bytes: &[u8]) {
             | X64Insn::LeaSib64(Reg::Rbp, _, _, _, _)
             | X64Insn::AddRegMem64(Reg::Rbp, _, _)
             | X64Insn::AddRegMemSib64(Reg::Rbp, _, _, _)
+            | X64Insn::AddRegMemSib864(Reg::Rbp, _, _, _)
             | X64Insn::SubRegMem64(Reg::Rbp, _, _)
             | X64Insn::SubRegMemSib64(Reg::Rbp, _, _, _) => {
                 panic!("{name}: illegal write to host frame pointer rbp at offset {ioff}: {insn:?}");

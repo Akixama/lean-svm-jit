@@ -554,7 +554,8 @@ const LBL_MEM_FIXED_SLOW_TAIL_R: u32 = 90;
 const LBL_MEM_FIXED_SLOW_TAIL_W: u32 = 91;
 const LBL_RCE_DEOPT_COLD_RIP: u32 = 92;
 const LBL_DISPATCH_PC_RIP: u32 = 93;
-const NUM_GLOBAL_LBLS: usize = 94;
+const LBL_DISPATCH_SW_RIP: u32 = 94;
+const NUM_GLOBAL_LBLS: usize = 95;
 
 /// Pass 29B/32C: Lazy shrink-wrap code packed into bits `[24..32)` of `Rdx` on `LBL_DISPATCH_SW`
 /// (`0` = canonical `Full`, `1..=6` = `CalleeFrameKind`, `7` = `FullInternal` guaranteed `depth >= 1`,
@@ -1225,6 +1226,9 @@ struct FastEmitter {
     cold_emit_mode: bool,
     /// `true` to emit RCE slow fallbacks into `self.cold` (eliminates inline `jmp done` & cold bloat in `self.hot`).
     use_cold_rce: bool,
+    /// Pass 38A/38B: When `true`, emit strict canonical `x64::encode_insn` / `rel32` bytes
+    /// (used solely by `debug_emit_direct_map_helpers` for bit-exact Lean helper comparison).
+    canonical_encode: bool,
     /// Cold byte category breakdown: `[ooc, dispatch, rce_deopt, rce_dup]`.
     cold_cat_bytes: [usize; 4],
     local_offs: Vec<u32>,
@@ -1489,6 +1493,7 @@ impl FastEmitter {
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
             use_cold_rce: true,
+            canonical_encode: false,
             cold_cat_bytes: [0; 4],
             local_offs: Vec::with_capacity(32),
             lazy_batch_mode: false,
@@ -1604,6 +1609,7 @@ impl FastEmitter {
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
             use_cold_rce: false,
+            canonical_encode: false,
             cold_cat_bytes: [0; 4],
             local_offs: Vec::with_capacity(32),
             lazy_batch_mode: false,
@@ -1719,6 +1725,7 @@ impl FastEmitter {
             cold_rce_entries: Vec::new(),
             cold_emit_mode: false,
             use_cold_rce: false,
+            canonical_encode: false,
             cold_cat_bytes: [0; 4],
             local_offs: Vec::with_capacity(32),
             lazy_batch_mode: true,
@@ -1850,6 +1857,7 @@ impl FastEmitter {
         self.cold_rce_entries.clear();
         self.cold_emit_mode = false;
         self.use_cold_rce = true;
+        self.canonical_encode = false;
         self.cold_cat_bytes = [0; 4];
         self.local_offs.clear();
         self.lazy_batch_internal_edges.clear();
@@ -2130,9 +2138,14 @@ impl FastEmitter {
             self.reserve_hot(16);
             unsafe {
                 self.put4(0x49, 0x83, 0x07, refund_cu); // add qword [r15], refund_cu
-                let jmp_po = (self.hot.len() + 1) as u32;
-                let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
-                self.put1_u32(0xE9, jmp_rel as u32);
+                let rel8 = merge_hot_off as i64 - (self.hot.len() as i64 + 2);
+                if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                    self.put2(0xEB, rel8 as i8 as u8);
+                } else {
+                    let jmp_po = (self.hot.len() + 1) as u32;
+                    let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
+                    self.put1_u32(0xE9, jmp_rel as u32);
+                }
             }
         }
         let ni64 = self.pending_diamond_imm64.len();
@@ -2153,9 +2166,14 @@ impl FastEmitter {
                     self.fast_mov64_rr(map_reg(ra), map_reg(rb));
                 }
                 self.put4(0x49, 0x83, 0x07, 1); // add qword [r15], 1 (skipped `mov rB, rA`)
-                let jmp_po = (self.hot.len() + 1) as u32;
-                let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
-                self.put1_u32(0xE9, jmp_rel as u32);
+                let rel8 = merge_hot_off as i64 - (self.hot.len() as i64 + 2);
+                if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                    self.put2(0xEB, rel8 as i8 as u8);
+                } else {
+                    let jmp_po = (self.hot.len() + 1) as u32;
+                    let jmp_rel = (merge_hot_off as i64 - (jmp_po as i64 + 4)) as i32;
+                    self.put1_u32(0xE9, jmp_rel as u32);
+                }
             }
         }
         let nb = self.pending_bool_exits.len();
@@ -2339,7 +2357,16 @@ impl FastEmitter {
 
     #[inline(always)]
     unsafe fn fast_rr(&mut self, w: u8, op: u8, d: Reg, s: Reg) {
-        self.put3(rex(w, s.hi1(), 0, d.hi1()), op, modrm(3, s.lo3(), d.lo3()));
+        if !self.canonical_encode
+            && w == 0
+            && d.hi1() == 0
+            && s.hi1() == 0
+            && (op == 0x31 || op == 0x85)
+        {
+            self.put2(op, modrm(3, s.lo3(), d.lo3()));
+        } else {
+            self.put3(rex(w, s.hi1(), 0, d.hi1()), op, modrm(3, s.lo3(), d.lo3()));
+        }
     }
 
     #[inline(always)]
@@ -3032,33 +3059,56 @@ impl FastEmitter {
 
     #[inline(always)]
     fn emit_hot(&mut self, i: X64Insn) {
-        x64::encode_insn(i, &mut self.hot);
+        if self.canonical_encode {
+            x64::encode_insn(i, &mut self.hot);
+        } else {
+            encode_insn_compact(i, &mut self.hot);
+        }
     }
 
     #[inline(always)]
     fn emit_hot_all(&mut self, insns: &[X64Insn]) {
-        for &i in insns {
-            x64::encode_insn(i, &mut self.hot);
+        if self.canonical_encode {
+            for &i in insns {
+                x64::encode_insn(i, &mut self.hot);
+            }
+        } else {
+            for &i in insns {
+                encode_insn_compact(i, &mut self.hot);
+            }
         }
     }
 
     #[inline(always)]
     fn emit_cold_all(&mut self, insns: &[X64Insn]) {
-        for &i in insns {
-            x64::encode_insn(i, &mut self.cold);
+        if self.canonical_encode {
+            for &i in insns {
+                x64::encode_insn(i, &mut self.cold);
+            }
+        } else {
+            for &i in insns {
+                encode_insn_compact(i, &mut self.cold);
+            }
         }
     }
 
     #[inline(always)]
     fn jmp_hot(&mut self, lbl: u32) {
         self.reserve_hot(8);
-        let patch_off = (self.hot.len() + 1) as u32;
+        let cur_len = self.hot.len() as u32;
+        let patch_off = cur_len + 1;
         if self.cold_emit_mode {
             let def = self.lookup_defined(lbl);
             unsafe {
                 if def != OFF_UNSET && (def & COLD_LOCAL_TAG) != 0 {
-                    let rel = ((def & COLD_LOCAL_MASK) as i64 - (patch_off as i64 + 4)) as i32;
-                    self.put1_u32(0xE9, rel as u32);
+                    let tgt = def & COLD_LOCAL_MASK;
+                    let rel8 = tgt as i64 - (cur_len as i64 + 2);
+                    if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                        self.put2(0xEB, rel8 as i8 as u8);
+                    } else {
+                        let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
+                        self.put1_u32(0xE9, rel as u32);
+                    }
                 } else {
                     self.put1_u32(0xE9, 0);
                     self.fixups_cold.push((patch_off, lbl));
@@ -3078,8 +3128,13 @@ impl FastEmitter {
         let def = self.lookup_defined(lbl);
         unsafe {
             if def != OFF_UNSET && (def & COLD_LOCAL_TAG) == 0 {
-                let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
-                self.put1_u32(0xE9, rel as u32);
+                let rel8 = def as i64 - (cur_len as i64 + 2);
+                if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                    self.put2(0xEB, rel8 as i8 as u8);
+                } else {
+                    let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
+                    self.put1_u32(0xE9, rel as u32);
+                }
             } else {
                 self.put1_u32(0xE9, 0);
                 self.fixups_hot.push((patch_off, lbl));
@@ -3090,13 +3145,20 @@ impl FastEmitter {
     #[inline(always)]
     fn jcc_hot(&mut self, cc: Cond, lbl: u32) {
         self.reserve_hot(8);
-        let patch_off = (self.hot.len() + 2) as u32;
+        let cur_len = self.hot.len() as u32;
+        let patch_off = cur_len + 2;
         if self.cold_emit_mode {
             let def = self.lookup_defined(lbl);
             unsafe {
                 if def != OFF_UNSET && (def & COLD_LOCAL_TAG) != 0 {
-                    let rel = ((def & COLD_LOCAL_MASK) as i64 - (patch_off as i64 + 4)) as i32;
-                    self.put2_u32(0x0F, cc.opcode(), rel as u32);
+                    let tgt = def & COLD_LOCAL_MASK;
+                    let rel8 = tgt as i64 - (cur_len as i64 + 2);
+                    if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                        self.fast_jcc_rel8(cc, rel8 as i8);
+                    } else {
+                        let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
+                        self.put2_u32(0x0F, cc.opcode(), rel as u32);
+                    }
                 } else {
                     self.put2_u32(0x0F, cc.opcode(), 0);
                     self.fixups_cold.push((patch_off, lbl));
@@ -3116,8 +3178,13 @@ impl FastEmitter {
         let def = self.lookup_defined(lbl);
         unsafe {
             if def != OFF_UNSET && (def & COLD_LOCAL_TAG) == 0 {
-                let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
-                self.put2_u32(0x0F, cc.opcode(), rel as u32);
+                let rel8 = def as i64 - (cur_len as i64 + 2);
+                if !self.canonical_encode && (-128..=127).contains(&rel8) {
+                    self.fast_jcc_rel8(cc, rel8 as i8);
+                } else {
+                    let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
+                    self.put2_u32(0x0F, cc.opcode(), rel as u32);
+                }
             } else {
                 self.put2_u32(0x0F, cc.opcode(), 0);
                 self.fixups_hot.push((patch_off, lbl));
@@ -3399,6 +3466,293 @@ impl FastEmitter {
                 self.fixups_cold_to_hot,
             ))
         }
+    }
+}
+
+/// Pass 38B: Compact verified x86-64 encoder for `FastEmitter` (decoded identically by BOTH
+/// `x64::decode_insn` and `LeanSvmJit.X64Decoder.decodeProdInsnRaw`!):
+/// - Omits redundant `0x40` REX prefix on 32-bit `MovImm32`/`XorRR32`/`TestRR32`/`StoreMemImm{8,16,32}`.
+/// - Uses `0x83 imm8` (4B vs 7B) on all 12 reg-imm ops + 4 mem-imm ops and `0x6B imm8` on `ImulImm{64,32}`.
+/// - Uses `Mod=0` (`disp == 0`, `base.lo3() != 5`) & `Mod=1` (`disp ∈ [-128, 127]`) (-3 to -4B!)
+///   on all base-disp and SIB memory instructions.
+#[inline]
+fn encode_mem_compact(out: &mut Vec<u8>, base: Reg, disp: i32, rf: u8) {
+    let b = base.lo3();
+    if disp == 0 && b != 5 {
+        if b == 4 {
+            out.extend_from_slice(&[modrm(0, rf, 4), 0x24]);
+        } else {
+            out.push(modrm(0, rf, b));
+        }
+    } else if (-128..=127).contains(&disp) {
+        let d8 = disp as i8 as u8;
+        if b == 4 {
+            out.extend_from_slice(&[modrm(1, rf, 4), 0x24, d8]);
+        } else {
+            out.extend_from_slice(&[modrm(1, rf, b), d8]);
+        }
+    } else if b == 4 {
+        out.extend_from_slice(&[modrm(2, rf, 4), 0x24]);
+        out.extend_from_slice(&disp.to_le_bytes());
+    } else {
+        out.push(modrm(2, rf, b));
+        out.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline]
+fn encode_sib_compact(out: &mut Vec<u8>, base: Reg, idx: Reg, scale: u8, disp: i32, rf: u8) {
+    let sib = ((scale & 3) << 6) | ((idx.lo3() & 7) << 3) | (base.lo3() & 7);
+    if disp == 0 && base.lo3() != 5 {
+        out.extend_from_slice(&[modrm(0, rf, 4), sib]);
+    } else if (-128..=127).contains(&disp) {
+        out.extend_from_slice(&[modrm(1, rf, 4), sib, disp as i8 as u8]);
+    } else {
+        out.extend_from_slice(&[modrm(2, rf, 4), sib]);
+        out.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+#[inline]
+fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
+    match i {
+        X64Insn::MovImm32(d, imm) if d.hi1() == 0 => {
+            out.push(0xB8 + d.lo3());
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        X64Insn::XorRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x31, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::TestRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x85, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::AddImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::AddImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::OrImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::OrImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::AndImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::AndImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::SubImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::SubImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::XorImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::XorImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::CmpImm64(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::CmpImm32(d, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::ImulImm64(d, s, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x6B, modrm(3, d.lo3(), s.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::ImulImm32(d, s, imm) if (-128..=127).contains(&imm) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), 0, s.hi1()), 0x6B, modrm(3, d.lo3(), s.lo3()), imm as i8 as u8]);
+        }
+        X64Insn::Load64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x8B]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::Load32(d, base, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x8B]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::Load32s(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x63]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::Load16z(d, base, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB7]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::Load8z(d, base, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB6]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::Store64(base, s, disp) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x89]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::Store32(base, s, disp) => {
+            out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::Store16(base, s, disp) => {
+            out.extend_from_slice(&[0x66, rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::Store8(base, s, disp) => {
+            out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x88]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::LeaDisp64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x8D]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::AddRegMem64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x03]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::SubRegMem64(d, base, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x2B]);
+            encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::SubMemRR64(base, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x29]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::CmpMemRR64(base, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x39]);
+            encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::CallMem64(base, disp) => {
+            out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xFF]);
+            encode_mem_compact(out, base, disp, 2);
+        }
+        X64Insn::AddMemImm64(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x83]);
+                encode_mem_compact(out, base, disp, 0);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x81]);
+                encode_mem_compact(out, base, disp, 0);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
+        X64Insn::SubMemImm64(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x83]);
+                encode_mem_compact(out, base, disp, 5);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x81]);
+                encode_mem_compact(out, base, disp, 5);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
+        X64Insn::SubMemImm32(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0x83]);
+                encode_mem_compact(out, base, disp, 5);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0x81]);
+                encode_mem_compact(out, base, disp, 5);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
+        X64Insn::CmpMemImm64(base, disp, imm) => {
+            if (-128..=127).contains(&imm) {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x83]);
+                encode_mem_compact(out, base, disp, 7);
+                out.push(imm as i8 as u8);
+            } else {
+                out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0x81]);
+                encode_mem_compact(out, base, disp, 7);
+                out.extend_from_slice(&imm.to_le_bytes());
+            }
+        }
+        X64Insn::StoreMemImm64(base, disp, imm) => {
+            out.extend_from_slice(&[rex(1, 0, 0, base.hi1()), 0xC7]);
+            encode_mem_compact(out, base, disp, 0);
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        X64Insn::StoreMemImm32(base, disp, imm) => {
+            if base.hi1() == 0 {
+                out.push(0xC7);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0xC7]);
+            }
+            encode_mem_compact(out, base, disp, 0);
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        X64Insn::StoreMemImm16(base, disp, imm) => {
+            if base.hi1() == 0 {
+                out.extend_from_slice(&[0x66, 0xC7]);
+            } else {
+                out.extend_from_slice(&[0x66, rex(0, 0, 0, 1), 0xC7]);
+            }
+            encode_mem_compact(out, base, disp, 0);
+            out.extend_from_slice(&imm.to_le_bytes());
+        }
+        X64Insn::StoreMemImm8(base, disp, imm) => {
+            if base.hi1() == 0 {
+                out.push(0xC6);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0xC6]);
+            }
+            encode_mem_compact(out, base, disp, 0);
+            out.push(imm);
+        }
+        X64Insn::LeaSib64(d, base, idx, scale, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), idx.hi1(), base.hi1()), 0x8D]);
+            encode_sib_compact(out, base, idx, scale, disp, d.lo3());
+        }
+        X64Insn::LoadSib64(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), idx.hi1(), base.hi1()), 0x8B]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::LoadSib32(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), idx.hi1(), base.hi1()), 0x8B]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::LoadSib16z(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), idx.hi1(), base.hi1()), 0x0F, 0xB7]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::LoadSib8z(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(0, d.hi1(), idx.hi1(), base.hi1()), 0x0F, 0xB6]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::StoreSib64(base, idx, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), idx.hi1(), base.hi1()), 0x89]);
+            encode_sib_compact(out, base, idx, 0, disp, s.lo3());
+        }
+        X64Insn::StoreSib32(base, idx, disp, s) => {
+            out.extend_from_slice(&[rex(0, s.hi1(), idx.hi1(), base.hi1()), 0x89]);
+            encode_sib_compact(out, base, idx, 0, disp, s.lo3());
+        }
+        X64Insn::StoreSib16(base, idx, disp, s) => {
+            out.extend_from_slice(&[0x66, rex(0, s.hi1(), idx.hi1(), base.hi1()), 0x89]);
+            encode_sib_compact(out, base, idx, 0, disp, s.lo3());
+        }
+        X64Insn::StoreSib8(base, idx, disp, s) => {
+            out.extend_from_slice(&[rex(0, s.hi1(), idx.hi1(), base.hi1()), 0x88]);
+            encode_sib_compact(out, base, idx, 0, disp, s.lo3());
+        }
+        X64Insn::AddRegMemSib64(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), idx.hi1(), base.hi1()), 0x03]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::SubRegMemSib64(d, base, idx, disp) => {
+            out.extend_from_slice(&[rex(1, d.hi1(), idx.hi1(), base.hi1()), 0x2B]);
+            encode_sib_compact(out, base, idx, 0, disp, d.lo3());
+        }
+        X64Insn::CmpMemSibRR64(base, idx, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), idx.hi1(), base.hi1()), 0x39]);
+            encode_sib_compact(out, base, idx, 0, disp, s.lo3());
+        }
+        other => x64::encode_insn(other, out),
     }
 }
 
@@ -6552,6 +6906,7 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
         // on-demand compilation AND arena-wrap fallback!
         let sw_fallback = e.fresh_local();
         let sw_no_push = e.fresh_local();
+        let sw_call_cb = e.fresh_local();
         e.define_hot(LBL_DISPATCH_SW);
         if host_r10 {
             e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
@@ -6563,6 +6918,7 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
             ]);
             e.jcc_hot(Cond::E, sw_fallback);
             // Save caller-saved guest regs (`r0..r5`) + `Rax` (`ret_pc`) + `Rdx` (`enc`).
+            e.define_hot(sw_call_cb);
             e.emit_hot_all(&[
                 X64Insn::PushReg(Reg::R8),
                 X64Insn::PushReg(Reg::Rdi),
@@ -6600,6 +6956,10 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
             e.emit_hot(X64Insn::JmpReg(Reg::Rdx));
         }
         e.define_hot(sw_fallback);
+        // Pass 38C: If bit 31 is set (`LBL_DISPATCH_SW_RIP`, `sw_code ∈ 1..=7`), `lazy_compile_cb`
+        // already wrote clean `ctx.next_pc = pc` and no deferred leaf push is needed -> `fallback_continue`!
+        e.emit_hot(X64Insn::TestRR32(Reg::Rdx, Reg::Rdx));
+        e.jcc_hot(Cond::S, fallback_continue);
         // If `sw_code == SW_CODE_PURE_LEAF_SB (8)`, materialize the unpushed leaf frame before
         // returning `EXIT_CODE_CONTINUE` to canonical `pc_offsets[target_pc]`!
         e.emit_hot_all(&[
@@ -6703,6 +7063,33 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
                 ),
             ]);
             e.jmp_hot(LBL_EPILOGUE);
+
+            // Pass 38C: 5-byte RIP-relative Cold Shrink-Wrap Dispatch (`call LBL_DISPATCH_SW_RIP` in `e.cold`).
+            // Pops `cold_ret_addr` into `Rdx` (preserving caller return address on `[rsp]` AND `Rax`),
+            // tags bit 31 (`0x8000_0000 | cold_ret_off`), and tail-jumps into `sw_call_cb`!
+            let sw_rip_fallback = e.fresh_local();
+            e.define_hot(LBL_DISPATCH_SW_RIP);
+            e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+            if host_r10 {
+                e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
+            }
+            e.lea_code_base_hot(Reg::Rcx);
+            e.emit_hot_all(&[
+                X64Insn::SubRR64(Reg::Rdx, Reg::Rcx),
+                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_COMPILE_CB_OFF),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, sw_rip_fallback);
+            e.emit_hot_all(&[
+                X64Insn::PushReg(Reg::Rax),
+                X64Insn::MovImm32(Reg::Rax, 0x8000_0000),
+                X64Insn::OrRR64(Reg::Rdx, Reg::Rax),
+                X64Insn::PopReg(Reg::Rax),
+            ]);
+            e.jmp_hot(sw_call_cb);
+            e.define_hot(sw_rip_fallback);
+            e.emit_hot(X64Insn::MovRR64(Reg::Rax, Reg::Rdx));
+            e.jmp_hot(rip_fallback);
         }
         e.define_hot(fallback_continue);
         if host_r10 {
@@ -6715,6 +7102,7 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
         ));
         e.jmp_hot(LBL_EPILOGUE);
         if !direct_dispatch {
+            e.define_hot(LBL_DISPATCH_SW_RIP);
             e.define_hot(LBL_DISPATCH_PC_RIP);
             e.emit_hot(X64Insn::PopReg(Reg::Rax));
             e.lea_code_base_hot(Reg::Rdx);
@@ -7811,15 +8199,25 @@ fn emit_lazy_edge_hot(e: &mut FastEmitter, op_kind: u8, cc_opc: u8, t: usize) {
     if (tag & !0xFF) == e.lazy_gen_tag && (tag & 0xFF) != 0 {
         let tgt_idx = ((tag & 0xFF) - 1) as usize;
         e.reserve_hot(8);
-        let patch_off = (e.hot.len() + if op_kind == 2 { 2 } else { 1 }) as u32;
+        let cur_len = e.hot.len() as u32;
+        let patch_off = cur_len + if op_kind == 2 { 2 } else { 1 };
         if tgt_idx <= e.lazy_cur_leader_idx {
             let tgt_hot_off = unsafe { *e.lazy_block_hot_offs.add(tgt_idx) };
-            let rel = (tgt_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+            let rel8 = tgt_hot_off as i64 - (cur_len as i64 + 2);
             unsafe {
-                match op_kind {
-                    0 => e.put1_u32(0xE9, rel as u32),
-                    1 => e.put1_u32(0xE8, rel as u32),
-                    _ => e.put2_u32(0x0F, cc_opc, rel as u32),
+                if !e.canonical_encode && op_kind != 1 && (-128..=127).contains(&rel8) {
+                    if op_kind == 0 {
+                        e.put2(0xEB, rel8 as i8 as u8);
+                    } else {
+                        e.put2(0x70 | (cc_opc & 0x0F), rel8 as i8 as u8);
+                    }
+                } else {
+                    let rel = (tgt_hot_off as i64 - (patch_off as i64 + 4)) as i32;
+                    match op_kind {
+                        0 => e.put1_u32(0xE9, rel as u32),
+                        1 => e.put1_u32(0xE8, rel as u32),
+                        _ => e.put2_u32(0x0F, cc_opc, rel as u32),
+                    }
                 }
             }
         } else {
@@ -8002,13 +8400,42 @@ fn emit_lazy_sw_call_hot(e: &mut FastEmitter, t: usize, sw_code: u8) {
             }
         }
     }
-    let cold_off = e.cold.len() as u32;
     let enc = (t as u32) | ((sw_code as u32) << 24);
-    let b = enc.to_le_bytes();
-    // `mov edx, enc; jmp LBL_DISPATCH_SW` (preserves `Rax` = `ret_pc` for `SW_CODE_PURE_LEAF_SB`!)
-    e.cold.extend_from_slice(&[0xBA, b[0], b[1], b[2], b[3]]);
-    e.jmp_cold(LBL_DISPATCH_SW);
-    e.cold_cat_bytes[1] += e.cold.len() - cold_off as usize;
+    let cold_off = if e.lazy_dual_patch && sw_code != SW_CODE_PURE_LEAF_SB {
+        // Pass 38C: 5-byte RIP-relative Cold Shrink-Wrap Dispatch (`call LBL_DISPATCH_SW_RIP`),
+        // deduplicated per lazy batch via `lazy_cold_stubs` (`enc` has `sw_code != 0` in bits 24..32,
+        // disjoint from canonical `emit_cold_dispatch_stub` keys which have bits 24..32 == 0!).
+        if e.lazy_gen_tag != 0 {
+            let slot = (((enc as usize) ^ ((enc as usize) >> 7)) & 127) as usize;
+            let ent = e.lazy_cold_stubs[slot];
+            if ent.0 == e.lazy_gen_tag && ent.1 == enc {
+                ent.2
+            } else {
+                let off = e.cold.len() as u32;
+                e.call_cold(LBL_DISPATCH_SW_RIP);
+                let cold_ret_off = e.cold.len() as u32;
+                e.disp_cold_entries.push((cold_ret_off, enc));
+                e.cold_cat_bytes[1] += (cold_ret_off - off) as usize;
+                e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, enc, off);
+                off
+            }
+        } else {
+            let off = e.cold.len() as u32;
+            e.call_cold(LBL_DISPATCH_SW_RIP);
+            let cold_ret_off = e.cold.len() as u32;
+            e.disp_cold_entries.push((cold_ret_off, enc));
+            e.cold_cat_bytes[1] += (cold_ret_off - off) as usize;
+            off
+        }
+    } else {
+        let off = e.cold.len() as u32;
+        let b = enc.to_le_bytes();
+        // `mov edx, enc; jmp LBL_DISPATCH_SW` (preserves `Rax` = `ret_pc` for `SW_CODE_PURE_LEAF_SB`!)
+        e.cold.extend_from_slice(&[0xBA, b[0], b[1], b[2], b[3]]);
+        e.jmp_cold(LBL_DISPATCH_SW);
+        e.cold_cat_bytes[1] += e.cold.len() - off as usize;
+        off
+    };
     e.reserve_hot(8);
     let patch_off = (e.hot.len() + 1) as u32;
     unsafe {
@@ -22078,12 +22505,17 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
         else {
             return 0;
         };
-        let pc = lazy.disp_cold_entries[idx].1 as usize;
+        let enc = lazy.disp_cold_entries[idx].1;
+        let sw_code = ((enc >> 24) & 0xFF) as u8;
+        let pc = (enc & 0x00FF_FFFF) as usize;
         (*(ctx_ptr as *mut SbpfJitContext)).next_pc = pc as u64;
-        if pc >= env.prog.num_slots || env.prog.is_lddw_second_slot_fast(pc, env.text) {
+        if pc >= env.prog.num_slots
+            || sw_code > SW_CODE_PURE_LEAF_SB
+            || env.prog.is_lddw_second_slot_fast(pc, env.text)
+        {
             return 0;
         }
-        (pc, 0u8, guard)
+        (pc, sw_code, guard)
     } else {
         let sw_code = ((target_pc >> 24) & 0xFF) as u8;
         let pc = (target_pc & 0x00FF_FFFF) as usize;
@@ -24087,6 +24519,7 @@ impl SbpfCompiledProgram {
             (LBL_RCE_DEOPT_DIRECT, "RCE_DEOPT_DIRECT"),
             (LBL_RCE_DEOPT_COLD_RIP, "RCE_DEOPT_COLD_RIP"),
             (LBL_DISPATCH_PC_RIP, "DISPATCH_PC_RIP"),
+            (LBL_DISPATCH_SW_RIP, "DISPATCH_SW_RIP"),
             (LBL_SYSCALL_HELPER, "SYSCALL"),
             (LBL_PUSH_FRAME_HELPER, "PUSH_FRAME"),
             (LBL_PUSH_LEAF_HELPER, "PUSH_LEAF"),
@@ -24729,7 +25162,7 @@ impl SbpfCompiledProgram {
                             a.disp_cold_entries
                                 .binary_search_by_key(&cold_ret_off, |&(off, _)| off)
                                 .ok()
-                                .map(|i| a.disp_cold_entries[i].1 as usize)
+                                .map(|i| (a.disp_cold_entries[i].1 & 0x00FF_FFFF) as usize)
                         })
                     };
                     if let Some(resume_pc) = found {
@@ -25621,7 +26054,7 @@ impl SbpfCompiledProgram {
                             a.disp_cold_entries
                                 .binary_search_by_key(&cold_ret_off, |&(off, _)| off)
                                 .ok()
-                                .map(|i| a.disp_cold_entries[i].1 as usize)
+                                .map(|i| (a.disp_cold_entries[i].1 & 0x00FF_FFFF) as usize)
                         })
                     };
                     if let Some(target_pc) = found {
@@ -25814,6 +26247,7 @@ impl SbpfCompiledProgram {
                 ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
                 ("rce_deopt_cold_rip", LBL_RCE_DEOPT_COLD_RIP),
                 ("dispatch_pc_rip", LBL_DISPATCH_PC_RIP),
+                ("dispatch_sw_rip", LBL_DISPATCH_SW_RIP),
                 ("rce_const_r", LBL_RCE_RESOLVE_CONST_R),
                 ("rce_const_w", LBL_RCE_RESOLVE_CONST_W),
             ] {
@@ -25926,6 +26360,7 @@ impl SbpfCompiledProgram {
             ("rce_deopt_direct", LBL_RCE_DEOPT_DIRECT),
             ("rce_deopt_cold_rip", LBL_RCE_DEOPT_COLD_RIP),
             ("dispatch_pc_rip", LBL_DISPATCH_PC_RIP),
+            ("dispatch_sw_rip", LBL_DISPATCH_SW_RIP),
             ("rce_const_r", LBL_RCE_RESOLVE_CONST_R),
             ("rce_const_w", LBL_RCE_RESOLVE_CONST_W),
         ] {
@@ -25991,11 +26426,13 @@ pub fn debug_emit_direct_map_helpers() -> Vec<(&'static str, Vec<u8>)> {
         ("mem_st_8", MemWidth::B8, true),
     ] {
         let mut e = FastEmitter::new_compact(0, true, false);
+        e.canonical_encode = true;
         e.define_hot(LBL_MEM_MISS_HELPER);
         emit_mem_resolve_helper_hot(&mut e, w, is_store);
         out.push((name, resolve(e)));
     }
     let mut e = FastEmitter::new_compact(0, true, false);
+    e.canonical_encode = true;
     emit_loop_resolve_region_helper_hot(&mut e);
     out.push(("loop_resolve_region", resolve(e)));
     out

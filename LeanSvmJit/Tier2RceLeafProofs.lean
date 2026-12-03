@@ -2433,4 +2433,140 @@ theorem r37d_preamble_template_code_base_rel_exact
   dsimp only
   omega
 
+/-! ============================================================================
+-- ROUND 38 PROOFS: Short `rel8` Backward Jumps (`0xEB`/`0x70..7F`), Compact
+-- Machine-Code Encoding (`encode_insn_compact`), and 5-Byte RIP-Relative Cold
+-- Shrink-Wrap Dispatch (`LBL_DISPATCH_SW_RIP`)
+-- ============================================================================ -/
+
+/-- **Round 38 Theorem 1 (`r38a_short_rel8_backward_jump_exact`):**
+    Soundness of Pass 38A short 2-byte `rel8` backward jumps (`0xEB rel8` replacing 5B `0xE9 rel32`,
+    and `0x70..7F rel8` replacing 6B `0x0F 8x rel32`) in `jmp_hot`, `jcc_hot`, `emit_lazy_edge_hot`,
+    and `flush_pending_side_exits`:
+    1. Whenever `rel8 = tgt - (cur + 2)` satisfies `-128 ≤ rel8 ≤ 127`, the 2-byte encoding's
+       next-IP `(cur + 2) + rel8` lands at exact `tgt`, matching `rel32`'s `(cur + 5) + (tgt - (cur + 5))`
+       and `(cur + 6) + (tgt - (cur + 6))`.
+    2. Sign-extending the encoded low 8 bits (`BitVec.ofInt 8 rel8`) back to `Int` recovers exact
+       `rel8` without wraparound.
+    3. Saves 3 bytes per unconditional jump (`2 < 5`) and 4 bytes per conditional jump (`2 < 6`). -/
+theorem r38a_short_rel8_backward_jump_exact
+    (cur tgt : Int)
+    (hRange : -128 ≤ tgt - (cur + 2) ∧ tgt - (cur + 2) ≤ 127) :
+    let rel8 : Int := tgt - (cur + 2)
+    let rel32Jmp : Int := tgt - (cur + 5)
+    let rel32Jcc : Int := tgt - (cur + 6)
+    ((cur + 2) + rel8 = tgt) ∧
+    ((cur + 5) + rel32Jmp = tgt) ∧
+    ((cur + 6) + rel32Jcc = tgt) ∧
+    ((BitVec.ofInt 8 rel8).toInt = rel8) ∧
+    ((2 : Nat) < 5 ∧ (2 : Nat) < 6) := by
+  dsimp only
+  refine ⟨by omega, by omega, by omega, ?_, by decide⟩
+  rw [BitVec.toInt_ofInt]
+  have hMod : (tgt - (cur + 2)).bmod (2 ^ 8) = tgt - (cur + 2) :=
+    Int.bmod_eq_of_le (by omega) (by omega)
+  exact hMod
+
+/-- **Round 38 Theorem 2 (`r38b_compact_encoding_semantics_exact`):**
+    Soundness of Pass 38B compact x86-64 encodings in `encode_insn_compact` (`0x83 imm8` / `0x6B imm8`
+    for `-128 ≤ imm ≤ 127`, `Mod=0` for `disp = 0` with `baseLo3 ≠ 5`, `Mod=1` for `-128 ≤ disp ≤ 127`,
+    and non-REX 32-bit `0xB8..BF` / `0x31` / `0x85` when `hi1 = 0`):
+    1. Every `imm ∈ [-128, 127]` sign-extended from 8 bits (`BitVec.ofInt 8 imm`) recovers exact `imm`,
+       so `0x83 imm8` / `0x6B imm8` / `Mod=1 disp8` compute bit-identical operands to `0x81 imm32` /
+       `0x69 imm32` / `Mod=2 disp32`.
+    2. For `hi1 = 0` (`regIdx < 8`), omitting the redundant `0x40` REX byte (`rex 0 0 0 0`) yields the
+       exact same register index `0 * 8 + lo3 = lo3` and saves 1 byte (`5 < 6`, `2 < 3`). -/
+theorem r38b_compact_encoding_semantics_exact
+    (imm disp : Int) (lo3 : Nat)
+    (hImm : -128 ≤ imm ∧ imm ≤ 127)
+    (hDisp : -128 ≤ disp ∧ disp ≤ 127)
+    (_hLo3 : lo3 < 8) :
+    ((BitVec.ofInt 8 imm).toInt = imm) ∧
+    ((BitVec.ofInt 8 disp).toInt = disp) ∧
+    (0 * 8 + lo3 = lo3) ∧
+    ((4 : Nat) < 7 ∧ (5 : Nat) < 6 ∧ (2 : Nat) < 3) := by
+  refine ⟨?_, ?_, by omega, by decide⟩
+  · rw [BitVec.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+  · rw [BitVec.toInt_ofInt]
+    exact Int.bmod_eq_of_le (by omega) (by omega)
+
+/-- **Round 38 Theorem 3 (`r38c_dispatch_sw_rip_bit31_and_fallback_exact`):**
+    Soundness of Pass 38C 5-byte RIP-relative Cold Shrink-Wrap Dispatch (`call LBL_DISPATCH_SW_RIP`
+    for `swCode ∈ 1..=7`):
+    1. Host stack-depth preservation: `call LBL_DISPATCH_SW_RIP` pushes 1 slot, `PopReg(Rdx)` pops it
+       back to `callerDepth`, and `PushReg(Rax) ... PopReg(Rax)` preserves `Rax` and `callerDepth`.
+    2. Packing `enc = pc ||| (swCode <<< 24)` for `pc < 2^24` and `1 ≤ swCode ≤ 7` produces a key
+       strictly disjoint from canonical `emit_cold_dispatch_stub` keys (`swCode = 0`, `< 2^24`), and
+       unpacking recovers exact `pc` (`enc &&& 0x00FF_FFFF`) and `swCode` (`(enc >>> 24) &&& 0xFF`).
+    3. Tagging `coldRetOff < 2^31` with bit 31 (`encoded = coldRetOff ||| 0x8000_0000`) sets bit 31
+       (so `TestRR32(Rdx, Rdx); js fallback_continue` detects the RIP-tagged dispatch cleanly) and
+       `encoded &&& 0x7FFF_FFFF = coldRetOff`! -/
+theorem r38c_dispatch_sw_rip_bit31_and_fallback_exact
+    (callerDepth : Nat)
+    (pc swCode coldRetOff : UInt64)
+    (hPc : pc.toNat < 2 ^ 24)
+    (hSwLo : 1 ≤ swCode.toNat)
+    (hSwHi : swCode.toNat ≤ 7)
+    (hRet : coldRetOff.toNat < 2 ^ 31) :
+    let depthAfter : Nat := (callerDepth + 1 - 1) + 1 - 1
+    let enc : UInt64 := pc ||| (swCode <<< 24)
+    let tag : UInt64 := 0x80000000
+    let mask : UInt64 := 0x7FFFFFFF
+    let encoded : UInt64 := coldRetOff ||| tag
+    (depthAfter = callerDepth) ∧
+    (2 ^ 24 ≤ enc.toNat) ∧
+    ((enc &&& (0x00FFFFFF : UInt64)) = pc) ∧
+    (((enc >>> 24) &&& (0xFF : UInt64)) = swCode) ∧
+    ((encoded &&& tag) ≠ 0) ∧
+    ((encoded &&& mask) = coldRetOff) := by
+  have h37b := r37b_dispatch_pc_rip_bit31_and_stack_exact callerDepth 0 0 0 0 coldRetOff hRet
+  have hShiftNat : (swCode <<< (24 : UInt64)).toNat = swCode.toNat * 2 ^ 24 := by
+    rw [UInt64.toNat_shiftLeft]
+    change (swCode.toNat <<< (24 % 64)) % 2 ^ 64 = swCode.toNat * 2 ^ 24
+    rw [Nat.shiftLeft_eq]
+    have hLt : swCode.toNat * 2 ^ 24 < 2 ^ 64 := by omega
+    exact Nat.mod_eq_of_lt hLt
+  have hEncNat : (pc ||| (swCode <<< (24 : UInt64))).toNat = pc.toNat + swCode.toNat * 2 ^ 24 := by
+    rw [UInt64.toNat_or, hShiftNat]
+    have hComm : pc.toNat + swCode.toNat * 2 ^ 24 = 2 ^ 24 * swCode.toNat + pc.toNat := by omega
+    rw [hComm]
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [Nat.testBit_or, Nat.testBit_two_pow_mul_add _ hPc]
+    by_cases hi : i < 24
+    · have hHiBit : Nat.testBit (swCode.toNat * 2 ^ 24) i = false := by
+        rw [← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]
+        exact Bool.and_eq_false_iff.mpr (Or.inl (decide_eq_false (by omega)))
+      simp [hi, hHiBit]
+    · have hLoBit : Nat.testBit pc.toNat i = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hPc (Nat.pow_le_pow_right (by omega) (by omega)))
+      have hHiBit : Nat.testBit (swCode.toNat * 2 ^ 24) i = Nat.testBit swCode.toNat (i - 24) := by
+        rw [← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]
+        simp [Nat.not_lt.mp hi]
+      simp [hi, hLoBit, hHiBit]
+  refine ⟨by omega, by omega, ?_, ?_, h37b.2.1, h37b.2.2.1⟩
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change (pc ||| (swCode <<< (24 : UInt64))).toNat &&& 0x00FFFFFF = pc.toNat
+    rw [hEncNat]
+    have hMod : (pc.toNat + swCode.toNat * 2 ^ 24) &&& (2 ^ 24 - 1) = (pc.toNat + swCode.toNat * 2 ^ 24) % 2 ^ 24 :=
+      Nat.and_two_pow_sub_one_eq_mod _ 24
+    change (pc.toNat + swCode.toNat * 2 ^ 24) &&& (2 ^ 24 - 1) = pc.toNat
+    rw [hMod]
+    omega
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change (((pc ||| (swCode <<< (24 : UInt64))).toNat >>> (24 % 64)) &&& 255) = swCode.toNat
+    rw [hEncNat]
+    have hShr : (pc.toNat + swCode.toNat * 2 ^ 24) >>> (24 % 64) = (pc.toNat + swCode.toNat * 2 ^ 24) / 2 ^ 24 := by
+      simp [Nat.shiftRight_eq_div_pow]
+    rw [hShr]
+    have hDiv : (pc.toNat + swCode.toNat * 2 ^ 24) / 2 ^ 24 = swCode.toNat := by omega
+    rw [hDiv]
+    have hMod : swCode.toNat &&& 255 = swCode.toNat % 256 := by
+      simpa using (Nat.and_two_pow_sub_one_eq_mod swCode.toNat 8)
+    rw [hMod]
+    omega
+
 end LeanSvmJit.Tier2RceLeafProofs

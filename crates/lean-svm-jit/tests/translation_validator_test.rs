@@ -1149,11 +1149,18 @@ fn negative_mutation_10_tier3_bytecopy_weakened_overlap_guard() {
     );
 
     // Mutate the exact overlap guard `sub r8, 1; cmp r8, 7` (`r0` = `r8`:
-    // imm32 `49 81 E8 01 00 00 00; 49 81 F8 07 00 00 00`) -> `cmp r8, 3` (allowing 4..7B overlaps!).
+    // Pass 38B compact imm8 `49 83 E8 01; 49 83 F8 07` or imm32 `49 81 E8 01..; 49 81 F8 07..`)
+    // -> `cmp r8, 3` (allowing 4..7B overlaps!).
     let mut x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let mut patched = false;
-    for pos in 0..x64.len().saturating_sub(14) {
-        if x64[pos] == 0x49
+    for pos in 0..x64.len().saturating_sub(8) {
+        if x64[pos..pos + 8] == [0x49, 0x83, 0xE8, 0x01, 0x49, 0x83, 0xF8, 0x07] {
+            x64[pos + 7] = 0x03;
+            patched = true;
+            break;
+        }
+        if pos + 14 <= x64.len()
+            && x64[pos] == 0x49
             && x64[pos + 1] == 0x81
             && x64[pos + 2] == 0xE8
             && &x64[pos + 3..pos + 7] == &1u32.to_le_bytes()

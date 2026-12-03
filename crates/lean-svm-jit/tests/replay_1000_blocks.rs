@@ -32,7 +32,7 @@ use lean_svm_jit::memory::{
     MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
 };
 use lean_svm_jit::runtime::{DEFAULT_COMPUTE_BUDGET, DEFAULT_HEAP_SIZE, MAX_COMPUTE_BUDGET};
-use lean_svm_jit::sbpf::{parse_elf, LoadedElf};
+use lean_svm_jit::sbpf::{parse_elf_shared_text, LoadedElfShared};
 use lean_svm_jit::sbpf_jit::{
     small_tlb_bucket, tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode,
     SbpfJitContext, TlbEntry, CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM, CB_KIND_SYSCALL,
@@ -257,42 +257,6 @@ fn known_syscall_hashes() -> HashSet<u32> {
     .collect()
 }
 
-fn prepare_sbpf_text(elf: &mut LoadedElf, syscalls: &HashSet<u32>) -> (Vec<u8>, HashMap<u32, usize>) {
-    let mut text = std::mem::take(&mut elf.text);
-    let mut internal_targets = HashMap::new();
-    if elf.version.static_syscalls() {
-        return (text, internal_targets);
-    }
-    let n = text.len() / 8;
-    let disable_lddw = elf.version.disable_lddw();
-    let mut pc = 0usize;
-    while pc < n {
-        let off = pc * 8;
-        let opc = text[off];
-        if opc == 0x18 && !disable_lddw {
-            pc += 2;
-            continue;
-        }
-        if opc == 0x85 {
-            let src = text[off + 1] >> 4;
-            if src == 1 {
-                let imm_s = i32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
-                let target_pc = ((pc as isize) + 1 + (imm_s as isize)) as usize;
-                let mut h = 0x9E37_79B9u32 ^ ((target_pc as u32).wrapping_mul(0x85EB_CA6B));
-                while syscalls.contains(&h)
-                    || internal_targets.get(&h).is_some_and(|&t| t != target_pc)
-                {
-                    h = h.wrapping_add(1);
-                }
-                internal_targets.insert(h, target_pc);
-                text[off + 4..off + 8].copy_from_slice(&h.to_le_bytes());
-            }
-        }
-        pc += 1;
-    }
-    (text, internal_targets)
-}
-
 unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
     let ctx = &mut *(ctx_ptr as *mut SbpfJitContext);
     let kind = ctx.cb_kind as i32;
@@ -474,9 +438,7 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
 // ============================================================================
 
 struct CompiledProg {
-    elf: LoadedElf,
-    text: Vec<u8>,
-    internal_targets: HashMap<u32, usize>,
+    elf: LoadedElfShared,
     compiled: SbpfCompiledProgram,
 }
 
@@ -527,11 +489,10 @@ impl ReplayEngine {
         }
 
         for (pid, elf_bytes) in all_elfs {
-            let mut elf = match parse_elf(elf_bytes) {
+            let elf = match parse_elf_shared_text(elf_bytes) {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let (text, internal_targets) = prepare_sbpf_text(&mut elf, &syscalls);
             let cfg = SbpfCompileConfig {
                 version: elf.version,
                 text_vaddr: elf.text_vaddr,
@@ -539,13 +500,12 @@ impl ReplayEngine {
                 stack_frame_size: STACK_FRAME_SIZE,
                 ..SbpfCompileConfig::default()
             };
-            let compiled = SbpfCompiledProgram::compile_borrowed_with_mode(
+            let compiled = SbpfCompiledProgram::compile_borrowed_tagged_calls(
                 cfg,
-                &text,
+                elf.text(),
                 elf.entry_pc,
                 lazy,
                 &|h| syscalls.contains(&h),
-                &|h| internal_targets.get(&h).copied(),
             )
             .unwrap_or_else(|e| panic!("compile program {} lazy={lazy}: {e:?}", Address::new_from_array(pid)));
 
@@ -553,8 +513,6 @@ impl ReplayEngine {
                 pid,
                 Arc::new(CompiledProg {
                     elf,
-                    text,
-                    internal_targets,
                     compiled,
                 }),
             );
@@ -1113,9 +1071,9 @@ impl ReplayEngine {
                 .run_with_text(
                     &mut ctx,
                     prog.elf.entry_pc,
-                    &prog.text,
+                    prog.elf.text(),
                     &|h| syscalls_ref.contains(&h),
-                    &|h| prog.internal_targets.get(&h).copied(),
+                    &|_| None,
                     cow_mainnet_trampoline,
                 )
                 .map_err(|t| format!("hw trap: {t:?}"))?

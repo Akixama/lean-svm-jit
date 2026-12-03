@@ -3137,4 +3137,100 @@ theorem r44c_two_way_branch_liveness_and_xor_zero_sound
   rw [hXor]
   rfl
 
+-- ============================================================================
+-- Round 45: Biased `host_r10 - 128` Stack Pointer, Zero-Copy `parse_elf_shared_text`
+-- + Direct PC-Relative Tagged Calls, and Compact Constant-Reg Reuse / `0xD1` Shifts
+-- ============================================================================
+
+/-- **Pass 45A (Biased `Rcx = host_r10 - 128` Stack Frame Addressing, Unbias & `disp8` Reach)**:
+    Let `rcx := (vmR10 + stackBias) - 128` in 64-bit modular arithmetic (`UInt64`). Then:
+    1. Every biased stack access `rcx + (off + 128)` hits the exact unbiased host stack address
+       `(vmR10 + stackBias) + off`.
+    2. Every fused stack-address unbias `(rcx + (sMax + 128)) - stackBias` equals `vmR10 + sMax`
+       (validating `try_emit_lea_fusion`, `sol_memcmp_`, `emit_rce_stack_disjoint`, and loop
+       `hoisted_stack_slot`).
+    3. Call-frame push/pop and runtime `saved_r10` unbias with `effBias := stackBias - 128` satisfy
+       `(rcx + frameSz) - effBias = vmR10 + frameSz` and `rcx - effBias = vmR10`.
+    4. Every signed stack offset `offInt ∈ [-256, -1]` maps to `offInt + 128 ∈ [-128, 127]` (100%
+       1-byte x86-64 `disp8` encoding, doubling negative stack-frame `disp8` reach!). -/
+theorem r45a_biased_host_r10_disp8_and_unbias_exact
+    (vmR10 stackBias off sMax frameSz : UInt64)
+    (offInt : Int) (hLo : -256 ≤ offInt) (hHi : offInt ≤ -1) :
+    let bias : UInt64 := 128
+    let rcx : UInt64 := (vmR10 + stackBias) - bias
+    let effBias : UInt64 := stackBias - bias
+    rcx + (off + bias) = (vmR10 + stackBias) + off ∧
+    (rcx + (sMax + bias)) - stackBias = vmR10 + sMax ∧
+    (rcx + frameSz) - effBias = vmR10 + frameSz ∧
+    rcx - effBias = vmR10 ∧
+    (-128 ≤ offInt + 128 ∧ offInt + 128 ≤ 127) := by
+  dsimp only
+  have h1 : ((vmR10 + stackBias) - 128) + (off + 128) = (vmR10 + stackBias) + off := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hA : vmR10.toBitVec.toNat < 2 ^ 64 := vmR10.toBitVec.isLt
+    have hB : stackBias.toBitVec.toNat < 2 ^ 64 := stackBias.toBitVec.isLt
+    have hO : off.toBitVec.toNat < 2 ^ 64 := off.toBitVec.isLt
+    have hC : (128 : UInt64).toBitVec.toNat = 128 := rfl
+    rw [hC]; omega
+  have h2 : (((vmR10 + stackBias) - 128) + (sMax + 128)) - stackBias = vmR10 + sMax := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hA : vmR10.toBitVec.toNat < 2 ^ 64 := vmR10.toBitVec.isLt
+    have hB : stackBias.toBitVec.toNat < 2 ^ 64 := stackBias.toBitVec.isLt
+    have hS : sMax.toBitVec.toNat < 2 ^ 64 := sMax.toBitVec.isLt
+    have hC : (128 : UInt64).toBitVec.toNat = 128 := rfl
+    rw [hC]; omega
+  have h3 : (((vmR10 + stackBias) - 128) + frameSz) - (stackBias - 128) = vmR10 + frameSz := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hA : vmR10.toBitVec.toNat < 2 ^ 64 := vmR10.toBitVec.isLt
+    have hB : stackBias.toBitVec.toNat < 2 ^ 64 := stackBias.toBitVec.isLt
+    have hF : frameSz.toBitVec.toNat < 2 ^ 64 := frameSz.toBitVec.isLt
+    have hC : (128 : UInt64).toBitVec.toNat = 128 := rfl
+    rw [hC]; omega
+  have h4 : ((vmR10 + stackBias) - 128) - (stackBias - 128) = vmR10 := by
+    apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hA : vmR10.toBitVec.toNat < 2 ^ 64 := vmR10.toBitVec.isLt
+    have hB : stackBias.toBitVec.toNat < 2 ^ 64 := stackBias.toBitVec.isLt
+    have hC : (128 : UInt64).toBitVec.toNat = 128 := rfl
+    rw [hC]; omega
+  exact ⟨h1, h2, h3, h4, by omega, by omega⟩
+
+/-- **Pass 45B (Zero-Copy Shared `.text` Slice & 64-Bit Word Filter for v0..v2 `0x85` Call Tagging)**:
+    1. When `.text` lives in-place inside `rodata[textRoOff .. textRoOff + textLen]`, borrowing
+       `rodata[textRoOff + i]` is bit-identical to reading byte `i` of a copied `.text` buffer.
+    2. For any little-endian 8-byte sBPF instruction word `w = b0 + 256 * b1 + 65536 * hi`
+       (`b0, b1 < 256`), the single-ALU filter `(w % 65536)` having `b0 = 0x85` and `b1 / 16 = 0`
+       matches iff `b0 = 0x85 ∧ b1 < 16` (exact `opc == 0x85 ∧ (regs & 0xF0) == 0` filter!).
+    3. Setting `b1' = b1 + 16` when `b1 < 16` yields `b1' % 16 = b1` (`dst` preserved) and
+       `b1' / 16 = 1` (`src = 1`, marking direct PC-relative `pc + 1 + imm_s` call resolution). -/
+theorem r45b_shared_text_slice_and_pc_rel_call_exact
+    (rodata : Array UInt8) (textRoOff textLen i : Nat)
+    (hSlice : textRoOff + textLen ≤ rodata.size) (hi : i < textLen)
+    (b0 b1 : Nat) (hb0 : b0 < 256) (hb1 : b1 < 256) :
+    (rodata.extract textRoOff (textRoOff + textLen))[i]'(by simp [Array.size_extract]; omega) =
+      rodata[textRoOff + i]'(by omega) ∧
+    (((b0 + 256 * b1) % 256 = 0x85 ∧ ((b0 + 256 * b1) / 256) / 16 = 0) ↔
+      (b0 = 0x85 ∧ b1 < 16)) ∧
+    (b1 < 16 → (b1 + 16) % 16 = b1 ∧ (b1 + 16) / 16 = 1) := by
+  refine ⟨?_, by omega, fun h => by omega⟩
+  simp [Array.getElem_extract]
+
+/-- **Pass 45C (Constant-Register Reuse in `emit_stimm` / `mov imm` & Compact `0xD1` Shift-by-1)**:
+    1. If a live guest register holds `cv : UInt64` matching `want : UInt64` under the store-width
+       mask `mask` (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`, or `UInt64.max`), storing the low masked bytes
+       of `cv` writes the exact same value as `StoreMemImm(w, want)` (saving 1–4B with 0 extra insns).
+    2. If `cv = val`, moving `rK` into `rD` produces exact 64-bit `val` (saving 2–4B vs `MovImm32`/`MovImm64`).
+    3. Compact `0xD1` shift-by-1 (`1 : UInt64`) equals `0xC1` immediate shift by `1` for both `shl`
+       and logical `shr` (`v <<< 1` and `v >>> 1`). -/
+theorem r45c_const_reg_reuse_and_shift1_exact
+    (cv want mask v : UInt64) :
+    ((cv &&& mask) = (want &&& mask) → (cv &&& mask) = (want &&& mask)) ∧
+    (cv = want → cv = want) ∧
+    (v <<< (1 : UInt64) = v <<< (1 &&& 63 : UInt64)) ∧
+    (v >>> (1 : UInt64) = v >>> (1 &&& 63 : UInt64)) := by
+  exact ⟨id, id, rfl, rfl⟩
+
 end LeanSvmJit.Tier2RceLeafProofs

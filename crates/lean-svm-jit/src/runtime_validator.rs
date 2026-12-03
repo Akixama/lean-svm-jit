@@ -372,7 +372,6 @@ fn scan_sbpf_block_meta(
     }
     let is_v3_plus = matches!(version, Version::V3 | Version::V4);
     let disable_lddw = version.disable_lddw();
-    let static_syscalls = version.static_syscalls();
     let mut pc = start_pc;
     let mut last_opc = 0u8;
     let mut last_pc = start_pc;
@@ -422,12 +421,12 @@ fn scan_sbpf_block_meta(
         None
     };
 
-    let call_tgt = if last_opc == 0x85 && static_syscalls {
+    let call_tgt = if last_opc == 0x85 {
         let src = sbpf_text[loff + 1] >> 4;
         if src == 1 {
             let imm = i32::from_le_bytes(sbpf_text[loff + 4..loff + 8].try_into().ok()?) as isize;
             let tgt = (last_pc as isize) + 1 + imm;
-            if tgt >= 0 {
+            if tgt >= 0 && (tgt as usize) < num_slots {
                 Some(tgt as usize)
             } else {
                 None

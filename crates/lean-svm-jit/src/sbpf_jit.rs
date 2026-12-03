@@ -446,6 +446,12 @@ enum MemFaultOp {
 /// entire duration of JIT execution (enabling `perf --call-graph fp` / `samply` / `gdb` unwinding).
 const HOST_R10_RBP_OFF: i32 = -48;
 
+/// Pass 45A: Constant `-128` bias applied to `host_r10` (`Rcx = vm_r10 + stack_bias - 128`) when
+/// `use_host_r10` is active. Every valid negative stack offset `off in [-256, -1]` maps to
+/// `off + 128 in [-128, +127]`, doubling 1-byte `disp8` reach (and folding `-128` to 3B `disp0`!),
+/// saving 3 bytes per `[-256, -129]` load/store/`lea`/`StoreMemImm` with zero extra dynamic insns!
+const HOST_R10_DISP_BIAS: i32 = 128;
+
 const ALL_GUEST_REGS_R0_R9: [(usize, Reg); 10] = [
     (0, Reg::R8),
     (1, Reg::Rdi),
@@ -1103,6 +1109,7 @@ fn acquire_pooled_lazy_arena(num_slots: usize) -> Result<LazySbpfArena, SbpfComp
         batch_count: 0,
         wrap_count: 0,
         cold_cat_bytes: [0; 4],
+        pc_rel_calls: false,
     })
 }
 
@@ -1314,6 +1321,10 @@ struct FastEmitter {
     /// Per-block cache tracking whether `Rcx` currently holds active `host_r10` from `[rbp - 48]`
     /// so consecutive stack accesses emit 0 reload instructions while keeping `rbp` as host FP!
     rcx_is_host_r10: bool,
+    /// Pass 45B: When `true` (`ver.static_syscalls() || pc_relative_tagged_calls`), `0x85` with
+    /// `src == 1` resolves directly as PC-relative `pc + 1 + imm_s` (and `src == 0` as syscall),
+    /// bypassing `prepare_sbpf_text` rescan + synthetic `HashMap`!
+    pc_rel_calls: bool,
     /// Pass 31A: When `true` (`use_host_r10(cfg, use_stack_fast)` — all sBPF v0/v1 mainnet programs),
     /// `Rcx` is pinned globally to `host_r10` across every block entry/exit, `PUSH`, `EXIT`, and
     /// helper, eliminating ALL per-block `Load64(Rcx, Rbp, -48)` reloads and `[rbp-48]` RMWs!
@@ -1559,6 +1570,7 @@ impl FastEmitter {
             const_fixed_checked: [(0, 0, false); 4],
             rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
+            pc_rel_calls: false,
             global_rcx_r10: false,
             zf_reg: None,
             saw_internal_branch: false,
@@ -1682,6 +1694,7 @@ impl FastEmitter {
             const_fixed_checked: [(0, 0, false); 4],
             rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
+            pc_rel_calls: false,
             global_rcx_r10: false,
             zf_reg: None,
             saw_internal_branch: false,
@@ -1805,6 +1818,7 @@ impl FastEmitter {
             const_fixed_checked: [(0, 0, false); 4],
             rax_fixed_slot: 0xFF,
             rcx_is_host_r10: false,
+            pc_rel_calls: false,
             global_rcx_r10: false,
             zf_reg: None,
             saw_internal_branch: false,
@@ -2877,61 +2891,17 @@ impl FastEmitter {
     }
 
     /// Direct `[rcx + disp]` host-stack load (`Rcx.lo3() == 1`: 3B disp0, 4B disp8, 7B disp32).
+    /// Pass 45A: Delegates to `fast_load_base02(1, ...)` for `no_rex` REX-elision on 8/16/32-bit loads!
     #[inline(always)]
     unsafe fn fast_load_rcx(&mut self, w: MemWidth, xd: Reg, disp: i32) {
-        let (r, l) = (xd.hi1(), xd.lo3());
-        if disp == 0 {
-            match w {
-                MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x8B, modrm(0, l, 1)),
-                MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x8B, modrm(0, l, 1)),
-                MemWidth::B2 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(0, l, 1)),
-                MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(0, l, 1)),
-            }
-        } else if (-128..=127).contains(&disp) {
-            let d8 = disp as i8 as u8;
-            match w {
-                MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x8B, modrm(1, l, 1), d8),
-                MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x8B, modrm(1, l, 1), d8),
-                MemWidth::B2 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(1, l, 1), d8),
-                MemWidth::B1 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(1, l, 1), d8),
-            }
-        } else {
-            match w {
-                MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x8B, modrm(2, l, 1), disp as u32),
-                MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x8B, modrm(2, l, 1), disp as u32),
-                MemWidth::B2 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(2, l, 1), disp as u32),
-                MemWidth::B1 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(2, l, 1), disp as u32),
-            }
-        }
+        self.fast_load_base02(1, w, xd, disp);
     }
 
     /// Direct `[rcx + disp]` host-stack store (`Rcx.lo3() == 1`).
+    /// Pass 45A: Delegates to `fast_store_base02(1, ...)` for `no_rex` REX-elision on 8/16/32-bit stores!
     #[inline(always)]
     unsafe fn fast_store_rcx(&mut self, w: MemWidth, xs: Reg, disp: i32) {
-        let (r, l) = (xs.hi1(), xs.lo3());
-        if disp == 0 {
-            match w {
-                MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x89, modrm(0, l, 1)),
-                MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x89, modrm(0, l, 1)),
-                MemWidth::B2 => self.put4(0x66, rex(0, r, 0, 0), 0x89, modrm(0, l, 1)),
-                MemWidth::B1 => self.put3(rex(0, r, 0, 0), 0x88, modrm(0, l, 1)),
-            }
-        } else if (-128..=127).contains(&disp) {
-            let d8 = disp as i8 as u8;
-            match w {
-                MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x89, modrm(1, l, 1), d8),
-                MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x89, modrm(1, l, 1), d8),
-                MemWidth::B2 => self.put5(0x66, rex(0, r, 0, 0), 0x89, modrm(1, l, 1), d8),
-                MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x88, modrm(1, l, 1), d8),
-            }
-        } else {
-            match w {
-                MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
-                MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
-                MemWidth::B2 => self.put4_u32(0x66, rex(0, r, 0, 0), 0x89, modrm(2, l, 1), disp as u32),
-                MemWidth::B1 => self.put3_u32(rex(0, r, 0, 0), 0x88, modrm(2, l, 1), disp as u32),
-            }
-        }
+        self.fast_store_base02(1, w, xs, disp);
     }
 
     /// Direct 1-instruction `[rcx + disp] = imm` store (preserves `Rax`, `Rcx`, AND `Rdx`!).
@@ -3091,12 +3061,36 @@ impl FastEmitter {
         }
     }
 
+    /// Pass 45C: Compact immediate shift (`shl`/`shr`/`sar`, `ext in {4, 5, 7}`):
+    /// uses 2-3B `0xD1` for shift-by-1 and elides redundant `0x40` REX on 32-bit low-reg shifts!
+    #[inline(always)]
+    unsafe fn fast_shift_imm(&mut self, w: u8, ext: u8, xd: Reg, sh: u8) {
+        if !self.canonical_encode && sh == 1 {
+            if w == 0 && xd.hi1() == 0 {
+                self.put2(0xD1, modrm(3, ext, xd.lo3()));
+            } else {
+                self.put3(rex(w, 0, 0, xd.hi1()), 0xD1, modrm(3, ext, xd.lo3()));
+            }
+        } else if !self.canonical_encode && w == 0 && xd.hi1() == 0 {
+            self.put3(0xC1, modrm(3, ext, xd.lo3()), sh);
+        } else {
+            self.put4(rex(w, 0, 0, xd.hi1()), 0xC1, modrm(3, ext, xd.lo3()), sh);
+        }
+    }
+
     /// 1-instruction 3-operand immediate multiply: `imul xd, xs, imm` (preserves `Rax`/`Rcx`/`Rdx`!).
     #[inline(always)]
     unsafe fn fast_imul_imm(&mut self, w: u8, xd: Reg, xs: Reg, imm: i32) {
+        let no_rex = !self.canonical_encode && w == 0 && xd.hi1() == 0 && xs.hi1() == 0;
         let rx = rex(w, xd.hi1(), 0, xs.hi1());
         if (-128..=127).contains(&imm) {
-            self.put4(rx, 0x6B, modrm(3, xd.lo3(), xs.lo3()), imm as i8 as u8);
+            if no_rex {
+                self.put3(0x6B, modrm(3, xd.lo3(), xs.lo3()), imm as i8 as u8);
+            } else {
+                self.put4(rx, 0x6B, modrm(3, xd.lo3(), xs.lo3()), imm as i8 as u8);
+            }
+        } else if no_rex {
+            self.put2_u32(0x69, modrm(3, xd.lo3(), xs.lo3()), imm as u32);
         } else {
             self.put3_u32(rx, 0x69, modrm(3, xd.lo3(), xs.lo3()), imm as u32);
         }
@@ -4059,6 +4053,7 @@ fn next_set_bit(bits: &[u64], from: usize, limit: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn scan_leaders(
     ver: Version,
+    pc_rel_calls: bool,
     text_vaddr: u64,
     text: &[u8],
     num_slots: usize,
@@ -4104,7 +4099,7 @@ fn scan_leaders(
 
     let enable_jmp32 = ver.enable_jmp32();
     let disable_lddw = ver.disable_lddw();
-    let static_syscalls = ver.static_syscalls();
+    let static_syscalls = ver.static_syscalls() || pc_rel_calls;
 
     let mut pc = 0usize;
     while pc < num_slots {
@@ -4225,6 +4220,7 @@ fn scan_leaders(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn classify_eager_cold_blocks(
     cfg: SbpfCompileConfig,
+    pc_rel_calls: bool,
     text: &[u8],
     num_slots: usize,
     entry_pc: usize,
@@ -4247,7 +4243,7 @@ fn classify_eager_cold_blocks(
     if blocks.is_empty() {
         return;
     }
-    let static_syscalls = cfg.version.static_syscalls();
+    let static_syscalls = cfg.version.static_syscalls() || pc_rel_calls;
     let enable_jmp32 = cfg.version.enable_jmp32();
     let abort_h = crate::syscalls::SYSCALL_HASHES.abort;
     let panic_h = crate::syscalls::SYSCALL_HASHES.sol_panic;
@@ -4482,6 +4478,7 @@ fn get_kind4(bits: &[u64], pc: usize) -> CalleeFrameKind {
 #[allow(clippy::too_many_arguments)]
 fn detect_callee_frame_kinds(
     cfg: SbpfCompileConfig,
+    pc_rel_calls: bool,
     text: &[u8],
     num_slots: usize,
     entry_pc: usize,
@@ -4515,7 +4512,7 @@ fn detect_callee_frame_kinds(
     let disable_lddw = cfg.version.disable_lddw();
     let enable_jmp32 = cfg.version.enable_jmp32();
     let move_mem = cfg.version.move_mem_classes();
-    let static_syscalls = cfg.version.static_syscalls();
+    let static_syscalls = cfg.version.static_syscalls() || pc_rel_calls;
     let swap_sub = cfg.version.swap_sub_imm();
     let memcpy_h = crate::syscalls::SYSCALL_HASHES.sol_memcpy;
     let memmove_h = crate::syscalls::SYSCALL_HASHES.sol_memmove;
@@ -5227,7 +5224,7 @@ fn detect_callee_frame_kinds(
                 continue;
             }
             let (_, _, s, _, imm_u, imm_s) = read_raw_insn(text, fs);
-            let inner_tgt = if cfg.version.static_syscalls() {
+            let inner_tgt = if static_syscalls {
                 if s == 1 {
                     let t = (fs as isize) + 1 + (imm_s as isize);
                     if t >= 0 && (t as usize) < num_slots { Some(t as usize) } else { None }
@@ -5322,7 +5319,7 @@ fn emit_load_guest_regs_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
     if use_host_r10(cfg, e.use_stack_fast) {
         e.emit_hot_all(&[
             X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_STACK_BIAS_OFF),
-            X64Insn::AddRR64(Reg::Rcx, Reg::Rdx),
+            X64Insn::LeaSib64(Reg::Rcx, Reg::Rcx, Reg::Rdx, 0, -HOST_R10_DISP_BIAS),
         ]);
     }
     e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
@@ -5334,9 +5331,9 @@ fn emit_store_guest_regs_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter) {
         e.emit_hot(X64Insn::Store64(Reg::R15, xr, CTX_REGS_OFF + (idx as i32) * 8));
     }
     if host_r10 {
-        // Pass 31A: `Rcx` IS canonical `host_r10` globally across all blocks/traps/exits!
+        // Pass 31A + 45A: `Rcx` IS canonical `host_r10 - HOST_R10_DISP_BIAS` globally!
         e.emit_hot_all(&[
-            X64Insn::MovRR64(Reg::Rax, Reg::Rcx),
+            X64Insn::LeaDisp64(Reg::Rax, Reg::Rcx, HOST_R10_DISP_BIAS),
             X64Insn::SubRegMem64(Reg::Rax, Reg::R15, CTX_STACK_BIAS_OFF),
             X64Insn::Store64(Reg::R15, Reg::Rax, CTX_REGS_OFF + 80),
         ]);
@@ -6732,7 +6729,10 @@ fn emit_all_helpers_hot_uncached(cfg: SbpfCompileConfig, e: &mut FastEmitter, di
         }
         e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
         if host_r10 {
-            e.emit_hot(X64Insn::SubRegMem64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF));
+            e.emit_hot_all(&[
+                X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS),
+                X64Insn::SubRegMem64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
+            ]);
         }
         e.emit_hot(X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_REGS_OFF + 80));
         e.jmp_hot(LBL_EPILOGUE_NOSTORE);
@@ -7915,16 +7915,16 @@ fn emit_mul32_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32, need_sext: bool) {
 #[inline(always)]
 unsafe fn emit_read_vm_reg(host_r10: bool, e: &mut FastEmitter, reg: u8, tmp: Reg) -> Reg {
     if reg == 10 {
-        if e.rcx_is_host_r10 {
-            if tmp == Reg::Rcx {
-                e.rcx_is_host_r10 = false;
-            } else {
-                e.fast_mov64_rr(tmp, Reg::Rcx);
-            }
-        } else {
-            e.fast_load_rbp(MemWidth::B8, tmp, HOST_R10_RBP_OFF);
-        }
         if host_r10 {
+            if e.rcx_is_host_r10 {
+                if tmp == Reg::Rcx {
+                    e.rcx_is_host_r10 = false;
+                }
+                e.fast_lea_disp64(tmp, Reg::Rcx, HOST_R10_DISP_BIAS);
+            } else {
+                e.fast_load_rbp(MemWidth::B8, tmp, HOST_R10_RBP_OFF);
+                e.fast_lea_disp64(tmp, tmp, HOST_R10_DISP_BIAS);
+            }
             // SubRegMem64(tmp, R15, CTX_STACK_BIAS_OFF): 49 2B ... <disp32> (0 Rdx clobber!)
             e.put3_u32(
                 rex(1, tmp.hi1(), 0, 1),
@@ -7932,6 +7932,8 @@ unsafe fn emit_read_vm_reg(host_r10: bool, e: &mut FastEmitter, reg: u8, tmp: Re
                 modrm(2, tmp.lo3(), 7),
                 CTX_STACK_BIAS_OFF as u32,
             );
+        } else {
+            e.fast_load_rbp(MemWidth::B8, tmp, HOST_R10_RBP_OFF);
         }
         tmp
     } else {
@@ -8006,13 +8008,14 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         e.rax_fixed_slot = 0xFF;
         e.vn_kill(dst);
         unsafe {
+            let biased_off = rbp_off + HOST_R10_DISP_BIAS;
             if e.loop_fast_streams == 2 {
                 e.fast_load_rbp(MemWidth::B8, Reg::Rax, HOST_R10_RBP_OFF);
-                e.fast_load_rax(w, xd, rbp_off);
+                e.fast_load_rax(w, xd, biased_off);
                 e.last_mem_rax = None;
             } else {
                 e.ensure_rcx_host_r10();
-                e.fast_load_rcx(w, xd, rbp_off);
+                e.fast_load_rcx(w, xd, biased_off);
             }
         }
         if (dst as usize) < 10 {
@@ -8182,14 +8185,15 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
             } else {
                 map_reg(src)
             };
+            let biased_off = rbp_off + HOST_R10_DISP_BIAS;
             if e.loop_fast_streams == 2 {
                 debug_assert_ne!(src, 10);
                 e.fast_load_rbp(MemWidth::B8, Reg::Rax, HOST_R10_RBP_OFF);
-                e.fast_store_rax(w, xs, rbp_off);
+                e.fast_store_rax(w, xs, biased_off);
                 e.last_mem_rax = None;
             } else {
                 e.ensure_rcx_host_r10();
-                e.fast_store_rcx(w, xs, rbp_off);
+                e.fast_store_rcx(w, xs, biased_off);
             }
         }
         if e.loop_fast_streams == 0 {
@@ -8270,15 +8274,57 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     e.rax_fixed_slot = 0xFF;
     let host_r10 = use_host_r10(cfg, e.use_stack_fast);
     e.reserve_hot(64);
+    // Pass 45C: If any live guest register `k in 0..10` already holds the exact low `w` bytes of
+    // `sext32_to_64(imm)`, emit `mov [base+disp], rK` (`-4B` for B8/B4, `-1..-2B` for B2/B1,
+    // 0 extra dynamic insns!) instead of 7..11B `mov [base+disp], imm32`!
+    let cached_src_reg: Option<Reg> = if !e.canonical_encode {
+        let mask: u64 = match w {
+            MemWidth::B1 => 0xFF,
+            MemWidth::B2 => 0xFFFF,
+            MemWidth::B4 => 0xFFFF_FFFF,
+            MemWidth::B8 => u64::MAX,
+        };
+        let want = sext32_to_64(imm) & mask;
+        let mut best: Option<Reg> = None;
+        for r in 0..10u8 {
+            if let Some(cv) = e.const_reg_val[r as usize] {
+                if (cv & mask) == want {
+                    let xr = map_reg(r);
+                    let saves = match w {
+                        MemWidth::B8 | MemWidth::B4 | MemWidth::B2 => true,
+                        MemWidth::B1 => xr.hi1() == 0 && xr.lo3() < 4,
+                    };
+                    if saves {
+                        best = Some(xr);
+                        if xr.hi1() == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        best
+    } else {
+        None
+    };
     if let Some(rbp_off) = static_stack_rbp_off(cfg, e, dst, off, w) {
         unsafe {
+            let biased_off = rbp_off + HOST_R10_DISP_BIAS;
             if e.loop_fast_streams == 2 {
                 e.fast_load_rbp(MemWidth::B8, Reg::Rax, HOST_R10_RBP_OFF);
-                e.fast_store_imm_rax(w, rbp_off, imm);
+                if let Some(xs) = cached_src_reg {
+                    e.fast_store_rax(w, xs, biased_off);
+                } else {
+                    e.fast_store_imm_rax(w, biased_off, imm);
+                }
                 e.last_mem_rax = None;
             } else {
                 e.ensure_rcx_host_r10();
-                e.fast_store_imm_rcx(w, rbp_off, imm);
+                if let Some(xs) = cached_src_reg {
+                    e.fast_store_rcx(w, xs, biased_off);
+                } else {
+                    e.fast_store_imm_rcx(w, biased_off, imm);
+                }
             }
         }
         if e.loop_fast_streams == 0 {
@@ -8288,8 +8334,13 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         return;
     }
     if (dst as usize) < 11 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off;
         unsafe {
-            e.fast_store_imm_rax(w, (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off, imm);
+            if let Some(xs) = cached_src_reg {
+                e.fast_store_rax(w, xs, disp);
+            } else {
+                e.fast_store_imm_rax(w, disp, imm);
+            }
         }
         e.svc_reset();
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
@@ -8298,8 +8349,13 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         return;
     }
     if (dst as usize) < 11 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2;
         unsafe {
-            e.fast_store_imm_rdx(w, (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2, imm);
+            if let Some(xs) = cached_src_reg {
+                e.fast_store_rdx(w, xs, disp);
+            } else {
+                e.fast_store_imm_rdx(w, disp, imm);
+            }
         }
         e.svc_reset();
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
@@ -8312,14 +8368,22 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
         let stream = e.loop_pc_stream[pc - e.loop_fast_start_pc];
         let bias_reg = if stream == 1 { Reg::Rcx } else { Reg::Rdx };
         unsafe {
-            e.fast_store_imm_sib(w, bias_reg, map_reg(dst), off as i32, imm);
+            if let Some(xs) = cached_src_reg {
+                e.fast_store_sib(w, bias_reg, map_reg(dst), off as i32, xs);
+            } else {
+                e.fast_store_imm_sib(w, bias_reg, map_reg(dst), off as i32, imm);
+            }
         }
         return;
     }
     if let Some((cb, co, cw, cwritable)) = e.last_mem_rax {
         if cb == dst && co == off && (w.bytes() as u8) <= cw && cwritable {
             unsafe {
-                e.fast_store_imm_rax(w, e.last_mem_rax_disp as i32, imm);
+                if let Some(xs) = cached_src_reg {
+                    e.fast_store_rax(w, xs, e.last_mem_rax_disp as i32);
+                } else {
+                    e.fast_store_imm_rax(w, e.last_mem_rax_disp as i32, imm);
+                }
             }
             return;
         }
@@ -8338,7 +8402,11 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     // Pass 19B: `LBL_MEM_W_*` preserves `Rcx` (`host_r10`)!
     e.zf_reg = None;
     unsafe {
-        e.fast_store_imm_rax(w, rax_disp, imm);
+        if let Some(xs) = cached_src_reg {
+            e.fast_store_rax(w, xs, rax_disp);
+        } else {
+            e.fast_store_imm_rax(w, rax_disp, imm);
+        }
     }
     e.last_mem_rax = Some((dst, off, w.bytes() as u8, true));
     e.last_mem_rax_disp = rax_disp as i8;
@@ -9139,6 +9207,7 @@ enum LazyInlineCallee {
 
 fn classify_lazy_inline_callee(
     cfg: SbpfCompileConfig,
+    pc_rel_calls: bool,
     use_stack_fast: bool,
     text: &[u8],
     num_slots: usize,
@@ -9151,6 +9220,7 @@ fn classify_lazy_inline_callee(
         return None;
     }
     let static_syscalls = cfg.version.static_syscalls();
+    let pc_rel = static_syscalls || pc_rel_calls;
     let disable_lddw = cfg.version.disable_lddw();
     let move_mem = cfg.version.move_mem_classes();
     let swap_sub = cfg.version.swap_sub_imm();
@@ -9168,7 +9238,7 @@ fn classify_lazy_inline_callee(
         let off = p * 8;
         let src = text[off + 1] >> 4;
         let imm_u = u32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
-        if static_syscalls {
+        if pc_rel {
             if src == 0 {
                 (true, imm_u, None)
             } else if src == 1 {
@@ -9399,6 +9469,7 @@ fn classify_lazy_inline_callee(
 /// dedicated `sw_entries` while `pc_offsets` stays canonical `Full`).
 fn classify_lazy_shrink_wrap(
     cfg: SbpfCompileConfig,
+    pc_rel_calls: bool,
     text: &[u8],
     num_slots: usize,
     target_pc: usize,
@@ -9430,6 +9501,7 @@ fn classify_lazy_shrink_wrap(
     let win_end = num_slots.min(target_pc + SW_WIN);
     let ver = cfg.version;
     let static_syscalls = ver.static_syscalls();
+    let pc_rel = static_syscalls || pc_rel_calls;
     let disable_lddw = ver.disable_lddw();
     let enable_jmp32 = ver.enable_jmp32();
     let move_mem = ver.move_mem_classes();
@@ -9468,7 +9540,7 @@ fn classify_lazy_shrink_wrap(
                 num_slots,
                 pc,
                 disable_lddw,
-                static_syscalls,
+                pc_rel,
                 abort_hash,
                 panic_hash,
             ) == ColdBlockKind::Panic
@@ -9545,7 +9617,7 @@ fn classify_lazy_shrink_wrap(
                     break;
                 }
                 if op == 0x85 {
-                    let is_sys = if static_syscalls {
+                    let is_sys = if pc_rel {
                         if s == 0 {
                             true
                         } else if s == 1 {
@@ -10112,18 +10184,21 @@ fn emit_sbpf_insn(
                         } else {
                             // Load guest `r10` from `Rcx` (if cached) or `[rbp + HOST_R10_RBP_OFF]`,
                             // subtracting `ctx.stack_bias` via 1-insn `SubRegMem64` (0 Rdx clobber!).
-                            if e.rcx_is_host_r10 {
-                                e.fast_mov64_rr(xd, Reg::Rcx);
-                            } else {
-                                e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
-                            }
                             if host_r10 {
+                                if e.rcx_is_host_r10 {
+                                    e.fast_lea_disp64(xd, Reg::Rcx, HOST_R10_DISP_BIAS);
+                                } else {
+                                    e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
+                                    e.fast_lea_disp64(xd, xd, HOST_R10_DISP_BIAS);
+                                }
                                 e.put3_u32(
                                     rex(1, xd.hi1(), 0, 1),
                                     0x2B,
                                     modrm(2, xd.lo3(), 7),
                                     CTX_STACK_BIAS_OFF as u32,
                                 );
+                            } else {
+                                e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
                             }
                         }
                     } else {
@@ -10232,6 +10307,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -10259,6 +10335,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -10312,6 +10389,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -10358,16 +10436,45 @@ fn emit_sbpf_insn(
                             || (!is64 && ver.enable_jmp32() && (on == 0x16 || on == 0x56)))
                 };
             if preserve_zf {
-                // Flag-preserving `mov r32, 0` keeps prior ZF live for the immediately following
-                // `jeq/jne zr, 0` (avoids `xor` clobbering ZF + redundant `test`!).
-                e.emit_hot(X64Insn::MovImm32(map_reg(dst), 0));
+                // Flag-preserving `mov r32, 0` (or 3B `mov rD, rK` if another reg already holds 0!)
+                // keeps prior ZF live for the immediately following `jeq/jne zr, 0`.
+                let zero_src = if !e.canonical_encode {
+                    (0..10u8).find(|&k| k != dst && e.const_reg_val[k as usize] == Some(0))
+                } else {
+                    None
+                };
+                if let Some(k) = zero_src {
+                    unsafe { e.fast_mov32_rr(map_reg(dst), map_reg(k)); }
+                } else {
+                    e.emit_hot(X64Insn::MovImm32(map_reg(dst), 0));
+                }
                 e.zf_reg = prev_zf;
             } else {
-                unsafe { e.fast_mov_imm64(map_reg(dst), val); }
-                if imm_s == 0 {
-                    if dst < 10 { e.zf_reg = Some((dst, false)); }
-                } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
-                    e.zf_reg = prev_zf;
+                // Pass 45C: Reuse any live guest reg `k != dst` already holding non-zero `val`
+                // via 3B `mov rD, rK` (-2 to -4B vs 5-7B `MovImm32`/`MovImm64_sext32`, 0 extra insns!).
+                let reuse_k = if !e.canonical_encode && val != 0 {
+                    (0..10u8).find(|&k| k != dst && e.const_reg_val[k as usize] == Some(val))
+                } else {
+                    None
+                };
+                if let Some(k) = reuse_k {
+                    unsafe {
+                        if val <= u32::MAX as u64 {
+                            e.fast_mov32_rr(map_reg(dst), map_reg(k));
+                        } else {
+                            e.fast_mov64_rr(map_reg(dst), map_reg(k));
+                        }
+                    }
+                    if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                        e.zf_reg = prev_zf;
+                    }
+                } else {
+                    unsafe { e.fast_mov_imm64(map_reg(dst), val); }
+                    if imm_s == 0 {
+                        if dst < 10 { e.zf_reg = Some((dst, false)); }
+                    } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                        e.zf_reg = prev_zf;
+                    }
                 }
             }
             (1, false)
@@ -10511,7 +10618,7 @@ fn emit_sbpf_insn(
             let sh = (imm_u & 63) as u8;
             if sh != 0 {
                 let xd = map_reg(dst);
-                unsafe { e.put4(rex(1, 0, 0, xd.hi1()), 0xC1, modrm(3, 4, xd.lo3()), sh); }
+                unsafe { e.fast_shift_imm(1, 4, xd, sh); }
                 if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
@@ -10520,7 +10627,7 @@ fn emit_sbpf_insn(
             let sh = (imm_u & 63) as u8;
             if sh != 0 {
                 let xd = map_reg(dst);
-                unsafe { e.put4(rex(1, 0, 0, xd.hi1()), 0xC1, modrm(3, 5, xd.lo3()), sh); }
+                unsafe { e.fast_shift_imm(1, 5, xd, sh); }
                 if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
@@ -10549,7 +10656,7 @@ fn emit_sbpf_insn(
             let sh = (imm_u & 63) as u8;
             if sh != 0 {
                 let xd = map_reg(dst);
-                unsafe { e.put4(rex(1, 0, 0, xd.hi1()), 0xC1, modrm(3, 7, xd.lo3()), sh); }
+                unsafe { e.fast_shift_imm(1, 7, xd, sh); }
                 if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
@@ -10591,14 +10698,35 @@ fn emit_sbpf_insn(
                             || (!is64 && ver.enable_jmp32() && (on == 0x16 || on == 0x56)))
                 };
             if preserve_zf {
-                e.emit_hot(X64Insn::MovImm32(map_reg(dst), 0));
+                let zero_src = if !e.canonical_encode {
+                    (0..10u8).find(|&k| k != dst && e.const_reg_val[k as usize] == Some(0))
+                } else {
+                    None
+                };
+                if let Some(k) = zero_src {
+                    unsafe { e.fast_mov32_rr(map_reg(dst), map_reg(k)); }
+                } else {
+                    e.emit_hot(X64Insn::MovImm32(map_reg(dst), 0));
+                }
                 e.zf_reg = prev_zf;
             } else {
-                unsafe { e.fast_mov_imm32(map_reg(dst), imm_u); }
-                if imm_u == 0 {
-                    if dst < 10 { e.zf_reg = Some((dst, false)); }
-                } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
-                    e.zf_reg = prev_zf;
+                let reuse_k = if !e.canonical_encode && imm_u != 0 {
+                    (0..10u8).find(|&k| k != dst && e.const_reg_val[k as usize] == Some(val))
+                } else {
+                    None
+                };
+                if let Some(k) = reuse_k {
+                    unsafe { e.fast_mov32_rr(map_reg(dst), map_reg(k)); }
+                    if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                        e.zf_reg = prev_zf;
+                    }
+                } else {
+                    unsafe { e.fast_mov_imm32(map_reg(dst), imm_u); }
+                    if imm_u == 0 {
+                        if dst < 10 { e.zf_reg = Some((dst, false)); }
+                    } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
+                        e.zf_reg = prev_zf;
+                    }
                 }
             }
             (1, false)
@@ -10669,7 +10797,7 @@ fn emit_sbpf_insn(
                 if sh == 0 {
                     e.fast_mov32_rr(xd, xd);
                 } else {
-                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 4, xd.lo3()), sh);
+                    e.fast_shift_imm(0, 4, xd, sh);
                     if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
@@ -10682,7 +10810,7 @@ fn emit_sbpf_insn(
                 if sh == 0 {
                     e.fast_mov32_rr(xd, xd);
                 } else {
-                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 5, xd.lo3()), sh);
+                    e.fast_shift_imm(0, 5, xd, sh);
                     if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
@@ -10717,7 +10845,7 @@ fn emit_sbpf_insn(
                 if sh == 0 {
                     e.fast_mov32_rr(xd, xd);
                 } else {
-                    e.put4(rex(0, 0, 0, xd.hi1()), 0xC1, modrm(3, 7, xd.lo3()), sh);
+                    e.fast_shift_imm(0, 7, xd, sh);
                     if dst < 10 { e.zf_reg = Some((dst, false)); }
                 }
             }
@@ -10808,6 +10936,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -10836,6 +10965,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -10887,6 +11017,7 @@ fn emit_sbpf_insn(
                     if !host_r10 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                     } else {
+                        e.fast_lea_disp64(Reg::Rcx, Reg::Rcx, HOST_R10_DISP_BIAS);
                         e.put3_u32(
                             rex(1, Reg::Rcx.hi1(), 0, 1),
                             0x2B,
@@ -11333,7 +11464,7 @@ fn emit_sbpf_insn(
         // ---- CALL_IMM / SYSCALL ----
         0x85 => {
             let mut sym_cache = sym_cache;
-            let (syscall_target, call_tgt) = if !ver.static_syscalls() {
+            let (syscall_target, call_tgt) = if !(ver.static_syscalls() || e.pc_rel_calls) {
                 if let Some(cache) = sym_cache.as_deref_mut() {
                     let (tag, val) =
                         resolve_call_cached(cache, imm_u, resolve_syscall, lookup_internal);
@@ -11450,6 +11581,7 @@ fn emit_sbpf_insn(
                 {
                     if let Some(inline_kind) = classify_lazy_inline_callee(
                         cfg,
+                        e.pc_rel_calls,
                         e.use_stack_fast,
                         text,
                         num_slots,
@@ -11616,9 +11748,10 @@ fn emit_sbpf_insn(
                                 if !e.global_rcx_r10 {
                                     e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
                                 }
+                                let biased_slot_rel = slot_rel + HOST_R10_DISP_BIAS;
                                 e.emit_hot_all(&[
-                                    X64Insn::StoreMemImm32(Reg::Rcx, slot_rel, 0),
-                                    X64Insn::LeaDisp64(Reg::R10, Reg::Rcx, slot_rel),
+                                    X64Insn::StoreMemImm32(Reg::Rcx, biased_slot_rel, 0),
+                                    X64Insn::LeaDisp64(Reg::R10, Reg::Rcx, biased_slot_rel),
                                     X64Insn::SubRegMem64(Reg::R10, Reg::R15, CTX_STACK_BIAS_OFF),
                                 ]);
                                 e.reserve_hot(24);
@@ -11638,7 +11771,7 @@ fn emit_sbpf_insn(
                                 if !e.global_rcx_r10 {
                                     e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
                                 }
-                                e.emit_hot(X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel));
+                                e.emit_hot(X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel + HOST_R10_DISP_BIAS));
                                 let done_hot_off = e.hot.len() as u32;
 
                                 e.begin_cold_emit();
@@ -11783,6 +11916,7 @@ fn emit_sbpf_insn(
                         }
                     } else if let Some(sw_code) = classify_lazy_shrink_wrap(
                         cfg,
+                        e.pc_rel_calls,
                         text,
                         num_slots,
                         target_pc,
@@ -12935,16 +13069,17 @@ fn try_emit_lea_fusion(
                     true
                 } else {
                     e.reserve_hot(24);
+                    let biased_disp = if host_r10 { disp.wrapping_add(HOST_R10_DISP_BIAS) } else { disp };
                     unsafe {
                         if e.rcx_is_host_r10 {
-                            e.fast_lea_sib64(xd, Reg::Rcx, xb, 0, disp);
+                            e.fast_lea_sib64(xd, Reg::Rcx, xb, 0, biased_disp);
                         } else if host_r10 && e.loop_fast_streams != 2 {
                             e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                             e.rcx_is_host_r10 = true;
-                            e.fast_lea_sib64(xd, Reg::Rcx, xb, 0, disp);
+                            e.fast_lea_sib64(xd, Reg::Rcx, xb, 0, biased_disp);
                         } else {
                             e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
-                            e.fast_lea_sib64(xd, xd, xb, 0, disp);
+                            e.fast_lea_sib64(xd, xd, xb, 0, biased_disp);
                         }
                         if host_r10 {
                             e.put3_u32(
@@ -12985,17 +13120,18 @@ fn try_emit_lea_fusion(
                 true
             } else {
                 e.reserve_hot(24);
+                let biased_disp = if host_r10 { disp.wrapping_add(HOST_R10_DISP_BIAS) } else { disp };
                 unsafe {
                     if e.rcx_is_host_r10 {
-                        e.fast_lea_disp64(xd, Reg::Rcx, disp);
-                    } else if host_r10 && disp != 0 && e.loop_fast_streams != 2 {
+                        e.fast_lea_disp64(xd, Reg::Rcx, biased_disp);
+                    } else if host_r10 && biased_disp != 0 && e.loop_fast_streams != 2 {
                         e.fast_load_rbp(MemWidth::B8, Reg::Rcx, HOST_R10_RBP_OFF);
                         e.rcx_is_host_r10 = true;
-                        e.fast_lea_disp64(xd, Reg::Rcx, disp);
+                        e.fast_lea_disp64(xd, Reg::Rcx, biased_disp);
                     } else {
                         e.fast_load_rbp(MemWidth::B8, xd, HOST_R10_RBP_OFF);
-                        if disp != 0 {
-                            e.fast_lea_disp64(xd, xd, disp);
+                        if biased_disp != 0 {
+                            e.fast_lea_disp64(xd, xd, biased_disp);
                         }
                     }
                     if host_r10 {
@@ -13348,6 +13484,7 @@ struct RceWindow {
 #[inline]
 fn is_direct_panic_block(
     cfg: SbpfCompileConfig,
+    pc_rel_calls: bool,
     text: &[u8],
     num_slots: usize,
     lookup_internal: &dyn Fn(u32) -> Option<usize>,
@@ -13357,7 +13494,7 @@ fn is_direct_panic_block(
     let abort_h = crate::syscalls::SYSCALL_HASHES.abort;
     let panic_h = crate::syscalls::SYSCALL_HASHES.sol_panic;
     let log_h = crate::syscalls::SYSCALL_HASHES.sol_log;
-    let static_syscalls = cfg.version.static_syscalls();
+    let static_syscalls = cfg.version.static_syscalls() || pc_rel_calls;
     let disable_lddw = cfg.version.disable_lddw();
     let mut p = start;
     let mut steps = 0usize;
@@ -13395,7 +13532,7 @@ fn is_direct_panic_block(
                     lookup_internal(imm_u).filter(|&t| t < num_slots)
                 };
                 if let Some(c) = callee {
-                    if is_direct_panic_block(cfg, text, num_slots, lookup_internal, c, depth + 1) {
+                    if is_direct_panic_block(cfg, pc_rel_calls, text, num_slots, lookup_internal, c, depth + 1) {
                         return true;
                     }
                 }
@@ -13684,6 +13821,7 @@ fn find_rce_window(
                             && (e.is_cold_target(tgt as usize)
                                 || is_direct_panic_block(
                                     cfg,
+                                    e.pc_rel_calls,
                                     text,
                                     e.num_slots,
                                     lookup_internal,
@@ -14533,12 +14671,12 @@ fn try_emit_mem_rmw_fusion(
     if !reg_is_dead_in_sb(cfg, e.use_stack_fast, text, p + 3, block_limit, r_t) {
         return false;
     }
-    let (host_base, disp, is_static_stack) =
+    let (host_base, disp, stack_unbiased_off) =
         if let Some(s_off) = static_stack_rbp_off(cfg, e, br0, mo0, MemWidth::B8) {
             if !e.rcx_is_host_r10 {
                 return false;
             }
-            (Reg::Rcx, s_off, true)
+            (Reg::Rcx, s_off + HOST_R10_DISP_BIAS, Some(s_off))
         } else if rce_w0
             && e.rce_base_reg != 0xFF
             && (br0 as usize) < 11
@@ -14547,7 +14685,7 @@ fn try_emit_mem_rmw_fusion(
             let disp = (mo0 as i32)
                 .wrapping_add(e.rce_alias0[br0 as usize])
                 .wrapping_sub(e.rce_min_off);
-            (Reg::Rax, disp, false)
+            (Reg::Rax, disp, None)
         } else if rce_w1
             && e.rce_base_reg2 != 0xFF
             && (br0 as usize) < 11
@@ -14556,7 +14694,7 @@ fn try_emit_mem_rmw_fusion(
             let disp = (mo0 as i32)
                 .wrapping_add(e.rce_alias1[br0 as usize])
                 .wrapping_sub(e.rce_min_off2);
-            (Reg::Rdx, disp, false)
+            (Reg::Rdx, disp, None)
         } else {
             return false;
         };
@@ -14575,9 +14713,9 @@ fn try_emit_mem_rmw_fusion(
     if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == r_t) {
         e.last_mem_rax = None;
     }
-    if is_static_stack {
-        vn_stack_invalidate_arr(&mut e.vn_stack, disp, 8);
-        e.svc_kill_overlap(disp, 8);
+    if let Some(s_off) = stack_unbiased_off {
+        vn_stack_invalidate_arr(&mut e.vn_stack, s_off, 8);
+        e.svc_kill_overlap(s_off, 8);
     } else {
         e.svc_reset();
         e.vn_stack_mark_dirty();
@@ -16115,7 +16253,7 @@ fn emit_block_body(
                             e.emit_hot(X64Insn::LeaDisp64(scratch_reg, xbr, delta));
                             scratch_reg
                         };
-                        e.emit_hot(X64Insn::CmpMemRR64(stack_base_reg, rbp_off, cmp_reg));
+                        e.emit_hot(X64Insn::CmpMemRR64(stack_base_reg, rbp_off + HOST_R10_DISP_BIAS, cmp_reg));
                         e.reserve_hot(8);
                         let po = (e.hot.len() + 2) as u32;
                         unsafe {
@@ -16165,14 +16303,12 @@ fn emit_block_body(
                     };
                     let mut ok_rel8_pos = ok_rel8_pos;
                     if e.global_rcx_r10 {
-                        // Pass 31A: Use `Rdx` scratch (preserving canonical `Rcx == host_r10`!)
+                        // Pass 31A + 45A: `Rcx == host_r10 - 128`, so `lea rdx, [rcx + (s_max + 128)];
+                        // sub rdx, [r15+bias]` computes `vm_r10 + s_max` in 2 insns (saves 1 insn when s_max != 0!).
                         e.emit_hot_all(&[
-                            X64Insn::MovRR64(Reg::Rdx, Reg::Rcx),
+                            X64Insn::LeaDisp64(Reg::Rdx, Reg::Rcx, s_max + HOST_R10_DISP_BIAS),
                             X64Insn::SubRegMem64(Reg::Rdx, Reg::R15, CTX_STACK_BIAS_OFF),
                         ]);
-                        if s_max != 0 {
-                            e.emit_hot(X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, s_max));
-                        }
                         e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rdx));
                         if !e.canonical_encode {
                             e.reserve_hot(4);
@@ -16198,11 +16334,9 @@ fn emit_block_body(
                     } else {
                         e.emit_hot_all(&[
                             X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                            X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, s_max + HOST_R10_DISP_BIAS),
                             X64Insn::SubRegMem64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
                         ]);
-                        if s_max != 0 {
-                            e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, s_max));
-                        }
                         e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rcx));
                         if !e.canonical_encode {
                             e.reserve_hot(4);
@@ -19952,7 +20086,7 @@ fn emit_loop_preheader(
                 let off = s.base_stack_off.expect("invariant stream has base_reg or base_stack_off");
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::Load64(Reg::Rax, Reg::Rax, off as i32),
+                    X64Insn::Load64(Reg::Rax, Reg::Rax, (off as i32) + HOST_R10_DISP_BIAS),
                 ]);
             }
             e.reserve_hot(24);
@@ -20016,7 +20150,7 @@ fn emit_loop_preheader(
                     } else if let Some(off) = s.base_stack_off {
                         e.emit_hot_all(&[
                             X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                            X64Insn::Load64(Reg::Rcx, Reg::Rcx, off as i32),
+                            X64Insn::Load64(Reg::Rcx, Reg::Rcx, (off as i32) + HOST_R10_DISP_BIAS),
                             X64Insn::AddRR64(Reg::Rax, Reg::Rcx),
                         ]);
                         jcc_slow(e, Cond::B, sp);
@@ -20099,7 +20233,7 @@ fn emit_loop_preheader(
                 } else if let Some(off) = s.base_stack_off {
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rdx, Reg::Rbp, HOST_R10_RBP_OFF),
-                        X64Insn::Load64(Reg::Rdx, Reg::Rdx, off as i32),
+                        X64Insn::Load64(Reg::Rdx, Reg::Rdx, (off as i32) + HOST_R10_DISP_BIAS),
                         X64Insn::AddRR64(Reg::Rax, Reg::Rdx),
                     ]);
                     jcc_slow(e, Cond::B, sp);
@@ -20209,11 +20343,9 @@ fn emit_loop_preheader(
             let ok_disjoint = if e.canonical_encode { e.fresh_local() } else { 0 };
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
+                X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, plan.hoisted_stack_max + HOST_R10_DISP_BIAS),
                 X64Insn::SubRegMem64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
             ]);
-            if plan.hoisted_stack_max != 0 {
-                e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, plan.hoisted_stack_max));
-            }
             e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rcx));
             let ok_rel8_pos = if !e.canonical_encode {
                 e.reserve_hot(4);
@@ -20332,7 +20464,7 @@ fn emit_loop_preheader(
                     LoopBoundOp::StackOff(off) => {
                         e.emit_hot_all(&[
                             X64Insn::Load64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-                            X64Insn::Load64(Reg::Rax, Reg::Rax, off as i32),
+                            X64Insn::Load64(Reg::Rax, Reg::Rax, (off as i32) + HOST_R10_DISP_BIAS),
                         ]);
                     }
                 }
@@ -20372,7 +20504,7 @@ fn emit_loop_preheader(
                 LoopBoundOp::StackOff(off) => {
                     e.emit_hot_all(&[
                         X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                        X64Insn::Load64(Reg::Rcx, Reg::Rcx, off as i32),
+                        X64Insn::Load64(Reg::Rcx, Reg::Rcx, (off as i32) + HOST_R10_DISP_BIAS),
                     ]);
                 }
             }
@@ -21900,6 +22032,8 @@ struct LazySbpfArena {
     batch_count: usize,
     wrap_count: usize,
     cold_cat_bytes: [usize; 4],
+    /// Pass 45B: When `true`, v0..v2 `0x85` calls with `src == 1` resolve directly as PC-relative.
+    pc_rel_calls: bool,
 }
 
 unsafe impl Send for LazySbpfArena {}
@@ -21911,6 +22045,7 @@ impl LazySbpfArena {
     /// AND compile Trace #1 (`start_pc`).
     fn init_and_compile_first(
         cfg: SbpfCompileConfig,
+        pc_rel_calls: bool,
         num_slots: usize,
         start_pc: usize,
         text: &[u8],
@@ -21918,6 +22053,7 @@ impl LazySbpfArena {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<(Self, u64), SbpfCompileError> {
         let mut this = acquire_pooled_lazy_arena(num_slots)?;
+        this.pc_rel_calls = pc_rel_calls;
         let reuse_preamble = this
             .preamble_cfg
             .is_some_and(|p| p.same_preamble_params(cfg))
@@ -22060,7 +22196,7 @@ impl LazySbpfArena {
         let ver = cfg.version;
         let enable_jmp32 = ver.enable_jmp32();
         let disable_lddw = ver.disable_lddw();
-        let static_syscalls = ver.static_syscalls();
+        let static_syscalls = ver.static_syscalls() || self.pc_rel_calls;
 
         let load_pc_off = |pc_offsets: &[std::sync::atomic::AtomicU32], pc: usize| -> u32 {
             pc_offsets[pc].load(std::sync::atomic::Ordering::Relaxed)
@@ -22271,6 +22407,7 @@ impl LazySbpfArena {
                                                 && cfg.max_call_depth <= 64
                                                 && (classify_lazy_inline_callee(
                                                     cfg,
+                                                    self.pc_rel_calls,
                                                     true,
                                                     text,
                                                     n,
@@ -22282,6 +22419,7 @@ impl LazySbpfArena {
                                                 .is_some()
                                                     || classify_lazy_shrink_wrap(
                                                         cfg,
+                                                        self.pc_rel_calls,
                                                         text,
                                                         n,
                                                         t,
@@ -23015,6 +23153,7 @@ impl LazySbpfArena {
                     &self.sw_entries as *const _
                 };
             e.global_rcx_r10 = use_host_r10(cfg, e.use_stack_fast);
+            e.pc_rel_calls = self.pc_rel_calls;
             e.reset_lazy_batch(
                 n,
                 existing_ptr,
@@ -23971,6 +24110,9 @@ pub struct CodeSizeStats {
 /// Complete compiled `solana-sbpf` program backed by `lean-svm-jit` x86-64 machine code.
 pub struct SbpfCompiledProgram {
     cfg: SbpfCompileConfig,
+    /// Pass 45B: When `true`, v0..v2 `0x85` calls with `src == 1` resolve directly as PC-relative
+    /// `pc + 1 + imm_s` (and `src == 0` as syscall) with zero `prepare_sbpf_text` rescan/HashMap!
+    pc_relative_tagged_calls: bool,
     num_slots: usize,
     owned_text: Option<Box<[u8]>>,
     /// Pass 26C + Pass 41C: Lazy-on-demand 1-bit-per-slot `LDDW` second-slot bitmap
@@ -24086,6 +24228,28 @@ impl SbpfCompiledProgram {
         )
     }
 
+    /// Pass 45B: Zero-copy compilation for ELFs parsed by [`crate::sbpf::parse_elf`] or
+    /// [`crate::sbpf::parse_elf_shared_text`] where v0..v2 internal calls are already tagged
+    /// with `src == 1` (PC-relative `pc + 1 + imm_s`) and syscalls keep `src == 0` (`imm = hash`).
+    /// Eliminates the `O(|.text|)` `prepare_sbpf_text` rescan and synthetic `HashMap<u32, usize>`!
+    pub fn compile_borrowed_tagged_calls(
+        cfg: SbpfCompileConfig,
+        text: &[u8],
+        entry_pc: usize,
+        lazy: bool,
+        lookup_syscall: &dyn Fn(u32) -> bool,
+    ) -> Result<Self, SbpfCompileError> {
+        Self::compile_borrowed_inner(
+            cfg,
+            true,
+            text,
+            entry_pc,
+            lazy,
+            &|h| lookup_syscall(h).then_some(u64::from(h)),
+            &|_| None,
+        )
+    }
+
     /// Zero-copy compilation with **compile-time syscall target resolution**: `resolve_syscall(hash)`
     /// returns `Some(target_u64)` (e.g. direct 64-bit `BuiltinFunction` pointer) baked directly
     /// into emitted `movabs rax, target_u64` at every syscall site, eliminating per-call runtime
@@ -24098,10 +24262,31 @@ impl SbpfCompiledProgram {
         resolve_syscall: &dyn Fn(u32) -> Option<u64>,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
+        Self::compile_borrowed_inner(
+            cfg,
+            false,
+            text,
+            entry_pc,
+            lazy,
+            resolve_syscall,
+            lookup_internal,
+        )
+    }
+
+    fn compile_borrowed_inner(
+        cfg: SbpfCompileConfig,
+        pc_relative_tagged_calls: bool,
+        text: &[u8],
+        entry_pc: usize,
+        lazy: bool,
+        resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
         if lazy || num_slots == 0 {
             return Ok(Self {
                 cfg,
+                pc_relative_tagged_calls,
                 num_slots,
                 owned_text: None,
                 lddw_second_bitmap: std::sync::OnceLock::new(),
@@ -24122,6 +24307,7 @@ impl SbpfCompiledProgram {
         let mut sc = EAGER_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let _has_callx = scan_leaders(
             cfg.version,
+            pc_relative_tagged_calls,
             cfg.text_vaddr,
             text,
             num_slots,
@@ -24198,6 +24384,7 @@ impl SbpfCompiledProgram {
         // blocks and panic-formatting helpers out of `e.hot` into `e.cold`!
         classify_eager_cold_blocks(
             cfg,
+            pc_relative_tagged_calls,
             text,
             num_slots,
             entry_pc,
@@ -24214,6 +24401,7 @@ impl SbpfCompiledProgram {
         );
         detect_callee_frame_kinds(
             cfg,
+            pc_relative_tagged_calls,
             text,
             num_slots,
             entry_pc,
@@ -24344,6 +24532,7 @@ impl SbpfCompiledProgram {
         );
         e.global_rcx_r10 = use_host_r10(cfg, true);
         e.rcx_is_host_r10 = e.global_rcx_r10;
+        e.pc_rel_calls = pc_relative_tagged_calls;
 
         // Offset 0: jump over shared helpers to entry prologue + dynamic dispatch.
         let entry_lbl = e.fresh_local();
@@ -24576,9 +24765,10 @@ impl SbpfCompiledProgram {
                                 // Use callee's stack slot directly at `[host_r10_caller + frame_sz + slot_off]`
                                 // without pushing/popping `JitCallFrame` or bumping `[rbp - 48]`!
                                 // Pass 31A: `Rcx` already holds canonical `host_r10` globally!
+                                let biased_slot_rel = slot_rel + HOST_R10_DISP_BIAS;
                                 e.emit_hot_all(&[
-                                    X64Insn::StoreMemImm32(Reg::Rcx, slot_rel, 0),
-                                    X64Insn::LeaDisp64(Reg::R10, Reg::Rcx, slot_rel),
+                                    X64Insn::StoreMemImm32(Reg::Rcx, biased_slot_rel, 0),
+                                    X64Insn::LeaDisp64(Reg::R10, Reg::Rcx, biased_slot_rel),
                                     X64Insn::SubRegMem64(Reg::R10, Reg::R15, CTX_STACK_BIAS_OFF),
                                 ]);
                                 e.reserve_hot(24);
@@ -24596,7 +24786,7 @@ impl SbpfCompiledProgram {
                                     e.put2_u32(0x0F, Cond::S.opcode(), 0);
                                 }
                                 e.emit_hot_all(&[
-                                    X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel),
+                                    X64Insn::Load32s(Reg::R8, Reg::Rcx, slot_rel + HOST_R10_DISP_BIAS),
                                     X64Insn::Ret,
                                 ]);
 
@@ -25598,6 +25788,7 @@ impl SbpfCompiledProgram {
 
         let prog = Self {
             cfg,
+            pc_relative_tagged_calls,
             num_slots,
             owned_text: None,
             lddw_second_bitmap: std::sync::OnceLock::new(),
@@ -25989,6 +26180,7 @@ impl SbpfCompiledProgram {
         let mut e = FastEmitter::new_compact(n, false, use_stack_fast);
         e.global_rcx_r10 = use_host_r10(self.cfg, use_stack_fast);
         e.rcx_is_host_r10 = e.global_rcx_r10;
+        e.pc_rel_calls = self.pc_relative_tagged_calls;
         let entry_lbl = e.fresh_local();
         e.jmp_hot(entry_lbl);
         emit_all_helpers_hot(self.cfg, &mut e, false);
@@ -26115,9 +26307,10 @@ impl SbpfCompiledProgram {
             // Convert any live `host_r10` frames back to canonical VM-space `saved_r10` before
             // returning to the caller OR handing off to `run_with_text` (which expects VM `r10`!).
             if use_host_r10(self.cfg, stack_fast_ok) && ctx.call_depth > 0 {
+                let eff_bias = ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64);
                 let depth = (ctx.call_depth as usize).min(ctx.frames.len());
                 for fr in &mut ctx.frames[..depth] {
-                    fr.saved_r10 = fr.saved_r10.wrapping_sub(ctx.stack_bias);
+                    fr.saved_r10 = fr.saved_r10.wrapping_sub(eff_bias);
                 }
             }
             let code = SbpfExitCode::from_u32(ctx.exit_code);
@@ -26301,8 +26494,9 @@ impl SbpfCompiledProgram {
                     let len = depth.min(extra_frames.len());
                     &mut extra_frames[..len]
                 };
+                let eff_bias = ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64);
                 for fr in frames_slice {
-                    fr.saved_r10 = fr.saved_r10.wrapping_sub(ctx.stack_bias);
+                    fr.saved_r10 = fr.saved_r10.wrapping_sub(eff_bias);
                 }
             }
             let _ = stack_fast_ok;
@@ -26426,7 +26620,10 @@ impl SbpfCompiledProgram {
             let dispatch = {
                 let mut guard = self.lazy_arena.lock().unwrap();
                 let lazy = guard.get_or_insert_with(|| {
-                    acquire_pooled_lazy_arena(self.num_slots).unwrap_or_else(|e| panic!("lazy arena init: {e:?}"))
+                    let mut a = acquire_pooled_lazy_arena(self.num_slots)
+                        .unwrap_or_else(|e| panic!("lazy arena init: {e:?}"));
+                    a.pc_rel_calls = self.pc_relative_tagged_calls;
+                    a
                 });
                 let existing = if start_pc < lazy.pc_offsets.len() {
                     lazy.pc_offsets[start_pc].load(std::sync::atomic::Ordering::Acquire)
@@ -26488,8 +26685,9 @@ impl SbpfCompiledProgram {
                         let len = depth.min(extra_frames.len());
                         &mut extra_frames[..len]
                     };
+                    let eff_bias = ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64);
                     for fr in frames_slice {
-                        fr.saved_r10 = fr.saved_r10.wrapping_sub(ctx.stack_bias);
+                        fr.saved_r10 = fr.saved_r10.wrapping_sub(eff_bias);
                     }
                 }
                 let code = SbpfExitCode::from_u32(ctx.exit_code);
@@ -26595,7 +26793,7 @@ impl SbpfCompiledProgram {
                     if fixed_r10_bump {
                         cur_r10 = cur_r10.wrapping_sub(cfg.stack_frame_size as u64);
                         fr.saved_r10 = if host_r10 {
-                            cur_r10.wrapping_add(ctx.stack_bias)
+                            cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                         } else {
                             cur_r10
                         };
@@ -26610,7 +26808,7 @@ impl SbpfCompiledProgram {
                     fr.saved_r8 = cur_r8;
                     fr.saved_r9 = cur_r9;
                     fr.saved_r10 = if host_r10 {
-                        cur_r10.wrapping_add(ctx.stack_bias)
+                        cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                     } else {
                         cur_r10
                     };
@@ -26624,7 +26822,7 @@ impl SbpfCompiledProgram {
                     fr.saved_r8 = cur_r8;
                     fr.saved_r9 = cur_r9;
                     fr.saved_r10 = if host_r10 {
-                        cur_r10.wrapping_add(ctx.stack_bias)
+                        cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                     } else {
                         cur_r10
                     };
@@ -26639,7 +26837,7 @@ impl SbpfCompiledProgram {
                     if fixed_r10_bump {
                         cur_r10 = cur_r10.wrapping_sub(cfg.stack_frame_size as u64);
                         fr.saved_r10 = if host_r10 {
-                            cur_r10.wrapping_add(ctx.stack_bias)
+                            cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                         } else {
                             cur_r10
                         };
@@ -26652,7 +26850,7 @@ impl SbpfCompiledProgram {
                     if fixed_r10_bump {
                         cur_r10 = cur_r10.wrapping_sub(cfg.stack_frame_size as u64);
                         fr.saved_r10 = if host_r10 {
-                            cur_r10.wrapping_add(ctx.stack_bias)
+                            cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                         } else {
                             cur_r10
                         };
@@ -26665,7 +26863,7 @@ impl SbpfCompiledProgram {
                     if fixed_r10_bump {
                         cur_r10 = cur_r10.wrapping_sub(cfg.stack_frame_size as u64);
                         fr.saved_r10 = if host_r10 {
-                            cur_r10.wrapping_add(ctx.stack_bias)
+                            cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                         } else {
                             cur_r10
                         };
@@ -26678,7 +26876,7 @@ impl SbpfCompiledProgram {
                     if fixed_r10_bump {
                         cur_r10 = cur_r10.wrapping_sub(cfg.stack_frame_size as u64);
                         fr.saved_r10 = if host_r10 {
-                            cur_r10.wrapping_add(ctx.stack_bias)
+                            cur_r10.wrapping_add(ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64))
                         } else {
                             cur_r10
                         };
@@ -26768,8 +26966,9 @@ impl SbpfCompiledProgram {
                         let len = depth.min(extra_frames.len());
                         &mut extra_frames[..len]
                     };
+                    let eff_bias = ctx.stack_bias.wrapping_sub(HOST_R10_DISP_BIAS as u64);
                     for fr in frames_slice {
-                        fr.saved_r10 = fr.saved_r10.wrapping_sub(ctx.stack_bias);
+                        fr.saved_r10 = fr.saved_r10.wrapping_sub(eff_bias);
                     }
                 }
                 *ssm = true;
@@ -26910,6 +27109,7 @@ impl SbpfCompiledProgram {
                         let res = if guard.is_none() {
                             match LazySbpfArena::init_and_compile_first(
                                 self.cfg,
+                                self.pc_relative_tagged_calls,
                                 num_slots,
                                 cur_pc,
                                 text,

@@ -721,24 +721,29 @@ fn negative_mutation_6_tier1_memory_wrong_width_offset_and_clobber() {
     let mut load_pos = None;
     let mut is_disp32 = false;
     for pos in (b0_off + 10)..x64_off.len().saturating_sub(7) {
-        if x64_off[pos] == 0x44 && x64_off[pos + 1] == 0x8B && x64_off[pos + 2] == 0x41 && x64_off[pos + 3] == 0xF0 {
+        if x64_off[pos] == 0x44
+            && x64_off[pos + 1] == 0x8B
+            && x64_off[pos + 2] == 0x41
+            && (x64_off[pos + 3] == 0x70 || x64_off[pos + 3] == 0xF0)
+        {
             load_pos = Some(pos);
             is_disp32 = false;
             break;
         }
         if x64_off[pos] == 0x44 && x64_off[pos + 1] == 0x8B && x64_off[pos + 2] == 0x81
-            && &x64_off[pos + 3..pos + 7] == &(-16i32).to_le_bytes()
+            && (&x64_off[pos + 3..pos + 7] == &(-16i32).to_le_bytes()
+                || &x64_off[pos + 3..pos + 7] == &(112i32).to_le_bytes())
         {
             load_pos = Some(pos);
             is_disp32 = true;
             break;
         }
     }
-    let lpos = load_pos.expect("failed to find stack-fast load [rcx-16] to mutate");
+    let lpos = load_pos.expect("failed to find stack-fast load [rcx+112]/[rcx-16] to mutate");
     if is_disp32 {
         x64_off[lpos + 3..lpos + 7].copy_from_slice(&(-24i32).to_le_bytes());
     } else {
-        x64_off[lpos + 3] = 0xE8;
+        x64_off[lpos + 3] = x64_off[lpos + 3].wrapping_sub(8);
     }
     let mut_off = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_off)), 1);
     let (ok_a, _, err_a) = run_lean_validator(&mut_off);

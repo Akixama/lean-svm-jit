@@ -685,6 +685,32 @@ pub struct LoadedElf {
     pub entry_pc: usize,
 }
 
+/// Pass 45B: Zero-duplicate-copy parsed sBPF ELF64 `.so` image.
+/// For v0..v2 ELFs where `.text` lives inside the contiguous `rodata` image, `text_range` points
+/// directly into `rodata` (`0` second `.text` allocation/memcpy!). For v3 strict `PT_LOAD` ELFs
+/// with separate executable segments, `separate_text` holds `.text` and `text_range` is `None`.
+#[derive(Debug, Clone)]
+pub struct LoadedElfShared {
+    pub version: Version,
+    pub rodata: Vec<u8>,
+    pub rodata_vaddr: u64,
+    pub text_range: Option<(usize, usize)>,
+    pub separate_text: Vec<u8>,
+    pub text_vaddr: u64,
+    pub entry_pc: usize,
+}
+
+impl LoadedElfShared {
+    /// Borrow the relocated `.text` bytecode slice (zero-copy for both v0..v2 and v3 ELFs).
+    #[inline]
+    pub fn text(&self) -> &[u8] {
+        match self.text_range {
+            Some((s, e)) => &self.rodata[s..e],
+            None => &self.separate_text,
+        }
+    }
+}
+
 #[inline]
 fn read_u16_le(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
@@ -726,6 +752,26 @@ fn read_cstr(buf: &[u8], off: usize) -> Option<&[u8]> {
 ///   relocations, resolves v0 PC-relative internal `call`s, and maps the contiguous read-only
 ///   section image at `0x1_0000_0000 + lowest_ro_addr` (matching `solana-sbpf 0.26.0` 1:1).
 pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
+    let shared = parse_elf_shared_text(elf)?;
+    let text = match shared.text_range {
+        Some((s, e)) => shared.rodata[s..e].to_vec(),
+        None => shared.separate_text,
+    };
+    Ok(LoadedElf {
+        version: shared.version,
+        rodata: shared.rodata,
+        rodata_vaddr: shared.rodata_vaddr,
+        text,
+        text_vaddr: shared.text_vaddr,
+        entry_pc: shared.entry_pc,
+    })
+}
+
+/// Pass 45B: Zero-duplicate-copy sBPF v0..v3 ELF64 parser & dynamic relocator.
+/// Identical semantics to [`parse_elf`], but keeps v0..v2 `.text` in-place inside `rodata`
+/// (`text_range = Some((text_ro_off, text_ro_off + text_len))`) instead of allocating a duplicate
+/// `Vec<u8>` copy of `.text`.
+pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError> {
     if elf.len() < 64 {
         return Err(VerifyError::InvalidElf("ELF header < 64 bytes".into()));
     }
@@ -898,24 +944,24 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
 
         // 1. Pre-pass: resolve v0..v2 PC-relative internal calls (`opc == 0x85, src == 0, imm != -1`,
         //    not an R_BPF_64_32 syscall reloc) by tagging `src = 1` so our decoder produces `CallImm`!
-        //    Uses O(1) amortized monotone cursor over `rel32_offsets` + fast `opc == 0x85` filter.
+        //    Pass 45B: Single 64-bit word load + `(w & 0xF0FF) == 0x0085` fast filter (checks BOTH
+        //    `opc == 0x85` and `src == 0` in one ALU op!) + O(1) amortized monotone `rel32` cursor.
         if !ver.static_syscalls() {
             let text_mut = &mut rodata[text_ro_off..text_ro_off + text_sh.sh_size];
             let mut rel_idx = 0usize;
             let rel_len = rel32_offsets.len();
-            for pc in 0..num_slots {
-                let rel_off = pc * 8;
-                if text_mut[rel_off] != 0x85 {
+            for (pc, chunk) in text_mut.chunks_exact_mut(8).enumerate() {
+                let w = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                if (w & 0xF0FF) != 0x0085 {
                     continue;
                 }
-                let regs = text_mut[rel_off + 1];
-                if (regs & 0xF0) != 0 {
-                    continue;
-                }
-                let imm = read_u32_le(text_mut, rel_off + 4) as i32;
+                let imm = (w >> 32) as i32;
                 if imm == -1 {
                     continue;
                 }
+                let rel_off = pc * 8;
                 while rel_idx < rel_len && rel32_offsets[rel_idx] < rel_off {
                     rel_idx += 1;
                 }
@@ -926,7 +972,7 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
                 if tgt < 0 || (tgt as usize) >= num_slots {
                     return Err(VerifyError::CallOutOfBounds(pc, tgt));
                 }
-                text_mut[rel_off + 1] = (regs & 0x0F) | 0x10; // tag as resolved internal CallImm
+                chunk[1] |= 0x10; // tag as resolved internal PC-relative CallImm (`src = 1`)
             }
         }
 
@@ -1050,13 +1096,13 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
             }
         }
 
-        // 3. Extract relocated `.text` slice from `rodata` (single copy instead of 3!).
+        // 3. Reference relocated `.text` directly in-place inside `rodata` (0 duplicate copy!).
         let rodata_vaddr = if (lowest_addr as u64) >= 0x1_0000_0000 {
             lowest_addr as u64
         } else {
             0x1_0000_0000u64.saturating_add(lowest_addr as u64)
         };
-        let text = rodata[text_ro_off..text_ro_off + text_sh.sh_size].to_vec();
+        let text_len = text_sh.sh_size;
         let text_vaddr = if text_sh.sh_addr >= 0x1_0000_0000 {
             text_sh.sh_addr
         } else {
@@ -1069,14 +1115,15 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
         } else {
             return Err(VerifyError::InvalidElf("entry point below .text".into()));
         };
-        if (entry_off as usize) % 8 != 0 || (entry_off as usize) >= text.len() {
+        if (entry_off as usize) % 8 != 0 || (entry_off as usize) >= text_len {
             return Err(VerifyError::InvalidElf("entry point out of .text bounds".into()));
         }
-        return Ok(LoadedElf {
+        return Ok(LoadedElfShared {
             version: ver,
             rodata,
             rodata_vaddr,
-            text,
+            text_range: Some((text_ro_off, text_ro_off + text_len)),
+            separate_text: Vec::new(),
             text_vaddr,
             entry_pc: (entry_off as usize) / 8,
         });
@@ -1135,11 +1182,12 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
     if (entry_off as usize) % 8 != 0 || (entry_off as usize) >= text.len() {
         return Err(VerifyError::InvalidElf("entry point out of .text bounds".into()));
     }
-    Ok(LoadedElf {
+    Ok(LoadedElfShared {
         version: ver,
         rodata,
         rodata_vaddr,
-        text,
+        text_range: None,
+        separate_text: text,
         text_vaddr,
         entry_pc: (entry_off as usize) / 8,
     })

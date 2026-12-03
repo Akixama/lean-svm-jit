@@ -2852,6 +2852,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
 
   let mut stackOff : Array (Option Int) := Array.replicate 11 none
   stackOff := stackOff.set! 10 (some 0)
+  let hostR10Bias : Int := if ver.manualStackFrameBump then 0 else 128
   let mut lastMem : Option (Nat × Int16 × MemWidth × Bool) := none
   let mut si : Nat := 0
   let mut ok := jccOk
@@ -2863,7 +2864,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         | some boff =>
           let tot := boff + off.toInt
           if -(stackFrameSize : Int) ≤ tot && tot + (w.bytes.toNat : Int) ≤ 0 then
-            some (Int32.ofInt tot)
+            some (Int32.ofInt (tot + hostR10Bias))
           else none
         | none => none
       else none
@@ -2918,7 +2919,8 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
     | .stx w dst src off =>
       if let some tot := stackFastOff? dst.toNat off w then
         if src.toNat == 10 then
-          if xi < endIdx && decArr[xi]!.2.1 == .load64 .rax .rbp (-48) then xi := xi + 1
+          if xi < endIdx && (decArr[xi]!.2.1 == .load64 .rax .rbp (-48) || decArr[xi]!.2.1 == .leaDisp64 .rax .rcx (Int32.ofInt hostR10Bias)) then xi := xi + 1
+          if xi < endIdx && decArr[xi]!.2.1 == .leaDisp64 .rax .rax (Int32.ofInt hostR10Bias) then xi := xi + 1
           if xi < endIdx then
             match decArr[xi]!.2.1 with
             | .subRegMem64 .rax .r15 _ | .addRegMem64 .rax .r15 _ => xi := xi + 1
@@ -2969,9 +2971,10 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
               let mut sk := k + 1
               let mut xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
               if src.toNat == 10 then
-                if sk < endIdx && (decArr[sk]!.2.1 == .movRR64 .rdx .rcx || decArr[sk]!.2.1 == .load64 .rdx .rbp (-48)) then
+                if sk < endIdx && (decArr[sk]!.2.1 == .movRR64 .rdx .rcx || decArr[sk]!.2.1 == .load64 .rdx .rbp (-48) || decArr[sk]!.2.1 == .leaDisp64 .rdx .rcx (Int32.ofInt hostR10Bias)) then
                   xs? := some X64.Reg.rdx
                   sk := sk + 1
+                  if sk < endIdx && decArr[sk]!.2.1 == .leaDisp64 .rdx .rdx (Int32.ofInt hostR10Bias) then sk := sk + 1
                 else if sk < endIdx && decArr[sk]!.2.1 == .load64 .rcx .rbp (-48) then
                   sk := sk + 1
                 if sk < endIdx then
@@ -3001,9 +3004,16 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
             let (mOff, mInsn, _) := decArr[xi]!
             match memAccessMeta mInsn with
             | some (.rcx, disp, aw, true) =>
-              throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={mOff} stack-fast stImm expected ({repr w}, disp={tot.toInt}), got ({repr aw}, disp={disp.toInt}) ({repr mInsn})"
-            | _ => pure ()
-          ok := false
+              -- Pass 45C: `emit_stimm` may reuse a live guest register holding `sext32 imm`
+              -- (`store{8,16,32,64} rcx rK tot`) with identical `(w, disp = tot)`. Only flag
+              -- `ERR_TIER1_MEM` on actual width or displacement mismatch!
+              if aw != w || disp != tot then
+                throw s!"ERR_TIER1_MEM: block[{blkIdx}] bo={bo} sp={sp} off={mOff} stack-fast stImm expected ({repr w}, disp={tot.toInt}), got ({repr aw}, disp={disp.toInt}) ({repr mInsn})"
+              else
+                xi := xi + 1
+            | _ => ok := false
+          else
+            ok := false
       else if match lastMem with
               | some (cb, co, cw, cwr) => cb == dst.toNat && co == off && w.bytes ≤ cw.bytes && cwr
               | none => false then
@@ -3078,7 +3088,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
                     if k < endIdx then
                       match decArr[k]!.2.1 with
                       | .leaSib64 xd2 br xb2 0 disp2 =>
-                        if xd2 == xd && br == baseReg && xb2 == xb && disp2.toInt == targetOff then
+                        if xd2 == xd && br == baseReg && xb2 == xb && (disp2.toInt == targetOff + hostR10Bias || disp2.toInt == targetOff) then
                           k := k + 1
                           if k < endIdx then
                             match decArr[k]!.2.1 with
@@ -3134,7 +3144,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
             if k < endIdx then
               match decArr[k]!.2.1 with
               | .leaDisp64 xd2 .rcx disp2 =>
-                if xd2 == xd && disp2.toInt == targetOff then
+                if xd2 == xd && (disp2.toInt == targetOff + hostR10Bias || disp2.toInt == targetOff) then
                   k := k + 1
                   if k < endIdx then
                     match decArr[k]!.2.1 with
@@ -3147,12 +3157,12 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
                   si := si + 2
                   matched := true
               | _ => pure ()
-          if !matched && xi < endIdx && (decArr[xi]!.2.1 == .load64 xd .rbp (-48) || decArr[xi]!.2.1 == .movRR64 xd .rcx) then
+          if !matched && xi < endIdx && (decArr[xi]!.2.1 == .load64 xd .rbp (-48) || decArr[xi]!.2.1 == .movRR64 xd .rcx || decArr[xi]!.2.1 == .leaDisp64 xd .rcx (Int32.ofInt hostR10Bias)) then
             let mut k := xi + 1
             if k < endIdx then
               match decArr[k]!.2.1 with
               | .leaDisp64 xd2 xd3 disp2 =>
-                if targetConsume == 2 && xd2 == xd && xd3 == xd && disp2.toInt == targetOff then
+                if targetConsume == 2 && xd2 == xd && xd3 == xd && (disp2.toInt == targetOff + hostR10Bias || disp2.toInt == targetOff) then
                   k := k + 1
                   if k < endIdx then
                     match decArr[k]!.2.1 with
@@ -3202,7 +3212,10 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
                 let mut k := xi
                 if k < endIdx && decArr[k]!.2.1 == .load64 .rcx .rbp (-48) then
                   k := k + 1
-                if k < endIdx && isExactStoreImm w .rcx tot imm decArr[k]!.2.1 then
+                if k < endIdx && (isExactStoreImm w .rcx tot imm decArr[k]!.2.1
+                    || match memAccessMeta decArr[k]!.2.1 with
+                       | some (.rcx, disp, aw, true) => aw == w && disp == tot
+                       | _ => false) then
                   xi := k + 1
                   stackOff := stackOff.set! rx.toNat none
                   if let some (cb, _, _, _) := lastMem then
@@ -3270,19 +3283,28 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         | .alu64Reg op d 10 =>
           if let some xd := sbpfRegToX64 d.toNat then
             let mut k := xi
+            let mut srcR := X64.Reg.rcx
             if k < endIdx && decArr[k]!.2.1 == .load64 .rcx .rbp (-48) then k := k + 1
+            else if k < endIdx && decArr[k]!.2.1 == .leaDisp64 .rdx .rcx (Int32.ofInt hostR10Bias) then
+              k := k + 1
+              srcR := .rdx
+            else if k < endIdx && decArr[k]!.2.1 == .load64 .rdx .rbp (-48) then
+              k := k + 1
+              srcR := .rdx
+              if k < endIdx && decArr[k]!.2.1 == .leaDisp64 .rdx .rdx (Int32.ofInt hostR10Bias) then
+                k := k + 1
             if k < endIdx then
               match decArr[k]!.2.1 with
-              | .subRegMem64 .rcx .r15 _ => k := k + 1
+              | .subRegMem64 r2 .r15 _ => if r2 == srcR then k := k + 1
               | _ => pure ()
             if k < endIdx then
               let opOk := match op, decArr[k]!.2.1 with
-                | .add, .addRR64 d2 .rcx => d2 == xd
-                | .sub, .subRR64 d2 .rcx => d2 == xd
-                | .or,  .orRR64  d2 .rcx => d2 == xd
-                | .and, .andRR64 d2 .rcx => d2 == xd
-                | .xor, .xorRR64 d2 .rcx => d2 == xd
-                | .mul, .imulRR64 d2 .rcx => d2 == xd
+                | .add, .addRR64 d2 s2 => d2 == xd && s2 == srcR
+                | .sub, .subRR64 d2 s2 => d2 == xd && s2 == srcR
+                | .or,  .orRR64  d2 s2 => d2 == xd && s2 == srcR
+                | .and, .andRR64 d2 s2 => d2 == xd && s2 == srcR
+                | .xor, .xorRR64 d2 s2 => d2 == xd && s2 == srcR
+                | .mul, .imulRR64 d2 s2 => d2 == xd && s2 == srcR
                 | _, _ => false
               if opOk then
                 stackOff := stackOff.set! d.toNat none
@@ -3530,8 +3552,19 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
       | some (sbpfArr, _) =>
         if sbpfArr.isEmpty then none
         else
-          match sbpfArr[sbpfArr.size - 1]!.2.2 with
+          let (lastPc, _, lastSbpf) := sbpfArr[sbpfArr.size - 1]!
+          match lastSbpf with
           | .callImm tgt => some tgt
+          | .callSyscall imm =>
+            -- Pass 45B: v0..v2 `parse_elf` PC-relative tagged internal call (`src == 1`)!
+            match readRawWord art.sbpfText lastPc with
+            | some raw =>
+              if raw.opc == 0x85 && raw.src == 1 then
+                let immI : Int := if imm.toNat ≥ 2147483648 then (imm.toNat : Int) - 4294967296 else (imm.toNat : Int)
+                let tgt : Int := (lastPc : Int) + 1 + immI
+                if tgt ≥ 0 && tgt.toNat < art.numSlots then some tgt.toNat else none
+              else none
+            | none => none
           | _ => none
       | none => none
 

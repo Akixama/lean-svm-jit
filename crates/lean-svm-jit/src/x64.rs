@@ -1019,7 +1019,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         (b0, 1usize, *bs.get(1)?)
     } else if matches!(
         b0,
-        0x01 | 0x09 | 0x21 | 0x29 | 0x39 | 0x81 | 0x83 | 0x88 | 0x89 | 0x8B | 0xC1 | 0xD3 | 0xF7 | 0xFF
+        0x01 | 0x09 | 0x21 | 0x29 | 0x39 | 0x69 | 0x6B | 0x81 | 0x83 | 0x88 | 0x89 | 0x8B | 0xC1 | 0xD1 | 0xD3 | 0xF7 | 0xFF
     ) {
         (0x40u8, 0usize, b0)
     } else {
@@ -1114,7 +1114,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 _ => None,
             }
         }
-        0x69 if has_rex => {
+        0x69 => {
             let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
                 return None;
@@ -1122,9 +1122,9 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             let d = dec_reg(rx_r, (m >> 3) & 7)?;
             let s = dec_reg(rx_b, m & 7)?;
             let (imm, n) = dec_i32(&rest[1..])?;
-            Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, 3 + n))
+            Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, p + 2 + n))
         }
-        0x6B if has_rex => {
+        0x6B => {
             let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
                 return None;
@@ -1132,7 +1132,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             let d = dec_reg(rx_r, (m >> 3) & 7)?;
             let s = dec_reg(rx_b, m & 7)?;
             let imm = (*rest.get(1)? as i8) as i32;
-            Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, 4))
+            Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, p + 3))
         }
         0x8B => {
             let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
@@ -1347,6 +1347,27 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 _ => return None,
             };
             Some((insn, p + 3))
+        }
+        0xD1 => {
+            let m = *rest.first()?;
+            if rx_r != 0 || ((m >> 6) & 3) != 3 {
+                return None;
+            }
+            let d = dec_reg(rx_b, m & 7)?;
+            let insn = match ((m >> 3) & 7, rx_w == 1) {
+                (0, true) => Insn::Rol64Imm(d, 1),
+                (0, false) => Insn::Rol32Imm(d, 1),
+                (1, true) => Insn::Ror64Imm(d, 1),
+                (1, false) => Insn::Ror32Imm(d, 1),
+                (4, true) => Insn::ShlImm64(d, 1),
+                (4, false) => Insn::ShlImm32(d, 1),
+                (5, true) => Insn::ShrImm64(d, 1),
+                (5, false) => Insn::ShrImm32(d, 1),
+                (7, true) => Insn::SarImm64(d, 1),
+                (7, false) => Insn::SarImm32(d, 1),
+                _ => return None,
+            };
+            Some((insn, p + 2))
         }
         0xD3 => {
             let m = *rest.first()?;

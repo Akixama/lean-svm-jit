@@ -1673,10 +1673,17 @@ private def hotTermEndIdx (decArr : Array DecItem) (bodyStart : Nat) : Nat := Id
     if kOff ≥ bodyStart then
       match ki with
       | .ret => return k + 1
-      | .jmpRel32 _ =>
+      | .jmpRel32 rel =>
         let nextOff := kOff + kLen
         let mut isInlineSideExit := false
-        if k + 1 < decArr.size then
+        -- Cold-block inline `Jcc +1` diamond stub: `jmp +4; add qword [r15], remK; <rest of block>`
+        if rel.toInt > 0 && k + 2 < decArr.size then
+          if (nextOff : Int) + rel.toInt == (decArr[k + 2]!.1 : Int) then
+            match decArr[k + 1]!.2.1 with
+            | .addMemImm64 .r15 0 remK =>
+              if remK.toInt > 0 then isInlineSideExit := true
+            | _ => pure ()
+        if !isInlineSideExit && k + 1 < decArr.size then
           for j in [:k] do
             let (jOff, ji, jLen) := decArr[j]!
             if jOff ≥ bodyStart && j + 1 < k then

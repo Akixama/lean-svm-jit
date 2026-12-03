@@ -229,6 +229,7 @@ pub enum Insn {
     AddMemImm64(Reg, i32, i32),
     SubMemImm64(Reg, i32, i32),
     SubMemImm32(Reg, i32, i32),
+    AddMemRR64(Reg, i32, Reg),
     SubMemRR64(Reg, i32, Reg),
     CmpMemRR64(Reg, i32, Reg),
     CmpMemImm64(Reg, i32, i32),
@@ -378,6 +379,7 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::Store32(base, _, _)
         | Insn::Store8(base, _, _)
         | Insn::LeaDisp64(_, base, _)
+        | Insn::AddMemRR64(base, _, _)
         | Insn::SubMemRR64(base, _, _)
         | Insn::CmpMemRR64(base, _, _)
         | Insn::AddRegMem64(_, base, _)
@@ -634,6 +636,10 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
                 push_mem_disp32(out, 5, base, disp);
                 out.extend_from_slice(&imm.to_le_bytes());
             }
+        }
+        Insn::AddMemRR64(base, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x01]);
+            push_mem_disp32(out, s.lo3(), base, disp);
         }
         Insn::SubMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x29]);
@@ -1426,10 +1432,11 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 => {
             let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
-                if has_rex && rx_w == 1 && (opc == 0x29 || opc == 0x39) {
+                if has_rex && rx_w == 1 && (opc == 0x01 || opc == 0x29 || opc == 0x39) {
                     let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
                     let s = dec_reg(rx_r, rf)?;
                     let insn = match (opc, mem) {
+                        (0x01, DecMem::BaseDisp(base, disp)) => Insn::AddMemRR64(base, disp, s),
                         (0x29, DecMem::BaseDisp(base, disp)) => Insn::SubMemRR64(base, disp, s),
                         (0x39, DecMem::BaseDisp(base, disp)) => Insn::CmpMemRR64(base, disp, s),
                         (0x39, DecMem::Sib(base, idx, 0, disp)) => {
@@ -2089,6 +2096,13 @@ unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
                 let rhs = imm as u32;
                 flags = Flags::sub32(old, rhs);
                 write_host(addr, old.wrapping_sub(rhs) as u64, 4, pc)?;
+            }
+            Insn::AddMemRR64(b, disp, s) => {
+                let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                let old = read_host(addr, 8, pc)?;
+                let rhs = regs[s as usize];
+                flags = Flags::add64(old, rhs);
+                write_host(addr, old.wrapping_add(rhs), 8, pc)?;
             }
             Insn::SubMemRR64(b, disp, s) => {
                 let addr = regs[b as usize].wrapping_add(disp as i64 as u64);

@@ -725,6 +725,13 @@ impl SharedLibVm {
                     self.write_n(addr, old.wrapping_sub(rhs) as u64, 4, pc)?;
                     flags = Flags::sub32(old, rhs);
                 }
+                Insn::AddMemRR64(b, disp, s) => {
+                    let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
+                    let old = self.read_n(addr, 8, pc)?;
+                    let rhs = regs[s as usize];
+                    self.write_n(addr, old.wrapping_add(rhs), 8, pc)?;
+                    flags = Flags::add64(old, rhs);
+                }
                 Insn::SubMemRR64(b, disp, s) => {
                     let addr = regs[b as usize].wrapping_add(disp as i64 as u64);
                     let old = self.read_n(addr, 8, pc)?;

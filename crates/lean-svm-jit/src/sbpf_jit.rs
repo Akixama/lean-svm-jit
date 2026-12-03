@@ -1344,9 +1344,10 @@ struct FastEmitter {
     /// Per-function warm fused bool-branch / constant-LHS taken stubs `(jcc_patch_off, reg_idx, taken_val, rem_k, target_pc)`:
     /// `mov/xor rXd, taken_val; add qword [r15], rem_k; jmp target_pc`, flushed into the same warm pool.
     pending_bool_exits: Vec<(u32, u8, i32, u8, isize)>,
-    /// Pass 40C: Per-function warm Borsh `jlt64 rD, k, exit; sub64 rD, k` taken undo stubs
-    /// `(jcc_patch_off, reg_idx, undo_k, rem_k, target_pc)`: `add rXd, undo_k; add [r15], rem_k; jmp target_pc`.
-    pending_undo_exits: Vec<(u32, u8, i32, u8, isize)>,
+    /// Pass 40C/41B: Per-function warm Borsh/balance `jlt64`/`jgt64` + `sub64`/`add64` taken undo stubs
+    /// `(jcc_patch_off, reg_idx, undo_k, undo_src_reg, rem_k, target_pc)`:
+    /// `add rXd, undo_k` (when `undo_src_reg == 0xFF`) or `add rXd, rXs`; `add [r15], rem_k; jmp target_pc`.
+    pending_undo_exits: Vec<(u32, u8, i32, u8, u8, isize)>,
     /// Pass 40B: 2-pass monotone short forward `rel8` jump relaxation state (active ONLY during
     /// one-time `PREAMBLE_CACHE` template assembly; `0` = off, `1` = record, `2` = apply).
     fwd_rel8_mode: u8,
@@ -2244,7 +2245,7 @@ impl FastEmitter {
         }
         let nu = self.pending_undo_exits.len();
         for i in 0..nu {
-            let (jcc_po, reg_idx, undo_k, rem_k, target_pc) = self.pending_undo_exits[i];
+            let (jcc_po, reg_idx, undo_k, undo_src_reg, rem_k, target_pc) = self.pending_undo_exits[i];
             let stub_off = self.hot.len() as u32;
             let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
             unsafe {
@@ -2253,7 +2254,11 @@ impl FastEmitter {
                     (rel as u32).to_le(),
                 );
             }
-            self.emit_hot(X64Insn::AddImm64(map_reg(reg_idx), undo_k));
+            if undo_src_reg == 0xFF {
+                self.emit_hot(X64Insn::AddImm64(map_reg(reg_idx), undo_k));
+            } else {
+                self.emit_hot(X64Insn::AddRR64(map_reg(reg_idx), map_reg(undo_src_reg)));
+            }
             if rem_k > 0 {
                 self.reserve_hot(16);
                 unsafe {
@@ -3830,6 +3835,10 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
         X64Insn::SubRegMem64(d, base, disp) => {
             out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x2B]);
             encode_mem_compact(out, base, disp, d.lo3());
+        }
+        X64Insn::AddMemRR64(base, disp, s) => {
+            out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x01]);
+            encode_mem_compact(out, base, disp, s.lo3());
         }
         X64Insn::SubMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x29]);
@@ -14006,12 +14015,15 @@ fn reg_is_dead_in_sb(
     let disable_lddw = ver.disable_lddw();
     let host_r10 = use_host_r10(cfg, use_stack_fast);
     let frame_sz = cfg.stack_frame_size as i32;
+    let num_slots = text.len() / 8;
+    let mut cur_limit = limit;
+    let mut ja_hops = 0u8;
     let mut p = start_pc;
     let mut steps = 0usize;
-    while p < limit && steps < 16 {
+    while p < cur_limit && steps < 16 {
         let (opc, d, s, o16, _, _) = read_raw_insn(text, p);
         if opc == 0x18 {
-            if disable_lddw || p + 1 >= limit {
+            if disable_lddw || p + 1 >= cur_limit {
                 return false;
             }
             if d == reg {
@@ -14020,6 +14032,22 @@ fn reg_is_dead_in_sb(
             p += 2;
             steps += 1;
             continue;
+        }
+        // Pass 41A: Follow at most 1 unconditional `ja` hop and recognize `exit` as unconditionally
+        // killing callee-saved `r6..r9` (overwritten from shadow frame on internal exit; ignored at depth 0).
+        if opc == 0x05 && ja_hops == 0 {
+            let tgt = (p as isize) + 1 + (o16 as isize);
+            if tgt >= 0 && (tgt as usize) < num_slots {
+                p = tgt as usize;
+                cur_limit = num_slots;
+                ja_hops = 1;
+                steps += 1;
+                continue;
+            }
+            return false;
+        }
+        if (!ver.static_syscalls() && opc == 0x95) || (ver.static_syscalls() && opc == 0x9d) {
+            return (6..10).contains(&reg);
         }
         let cls = opc & 0x07;
         if cls == 0x05 || cls == 0x06 {
@@ -14122,23 +14150,148 @@ fn emit_cmp_jcc_operands_zf(
     }
 }
 
-/// Pass 40C (proved in `Tier2RceLeafProofs.r40c_jlt_sub_carry_fusion_and_undo_exact`):
-/// Fuse Borsh slice-length check + decrement:
-///   `jlt64 rD, k, exit; add64 rD, -k` (or `sub64 rD, k` when `!swap_sub_imm()`, `1 <= k <= i32::MAX`)
-/// into a single `sub rXd, k; jb undo_stub`, saving 1 dynamic x86-64 insn and 4 hot bytes per check!
-/// On fallthrough (`CF == 0`, i.e., `rD_in >= k`), `rD = rD_in - k` and `ZF = (rD == 0)`.
-/// On taken (`CF == 1`, i.e., `rD_in < k`), `undo_stub` restores `rD = (rD_in - k) + k = rD_in`,
-/// refunds `total_k - (cur_step + 1)` CU, and transfers to `exit`!
+/// Pass 41A (proved in `Tier2RceLeafProofs.r41a_in_memory_rmw_fusion_exact`):
+/// Fuse 64-bit Read-Modify-Write sequences when the temporary register `rT` is provably dead
+/// after the store (`reg_is_dead_in_sb` incl. 1-hop `ja` & `exit` for `r6..r9`) and the memory
+/// location is non-faulting (static `r10`-relative stack `[Rcx + off]` OR an active Write-RCE
+/// window `[Rax + disp]` / `[Rdx + disp]`):
+///   `ldxdw rT, [base + off]; add64/sub64 rT, imm/rS; stxdw [base + off], rT`
+/// -> single x86-64 `AddMemImm64` / `SubMemImm64` / `AddMemRR64` / `SubMemRR64`
+/// saving 2 dynamic x86-64 insns and 7 hot bytes per site!
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn try_emit_mem_rmw_fusion(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    p: usize,
+    end_limit: usize,
+    block_limit: usize,
+    rce_w0: bool,
+    rce_w1: bool,
+    e: &mut FastEmitter,
+) -> bool {
+    if e.cold_emit_mode || e.pending_diamond_jcc.is_some() || p + 3 > end_limit {
+        return false;
+    }
+    let (opc0, d0, s0, o16_0, _, _) = read_raw_insn(text, p);
+    let Some((true, false, br0, r_t, mo0, MemWidth::B8)) =
+        decode_mem_meta(cfg.version, opc0, d0, s0, o16_0)
+    else {
+        return false;
+    };
+    if r_t >= 10 || r_t == br0 {
+        return false;
+    }
+    if r_t == e.rce_base_reg
+        || r_t == e.rce_base_reg2
+        || (e.rce_base_reg != 0xFF
+            && (e.rce_alias0[r_t as usize] != STACK_OFF_UNKNOWN
+                || e.rce_alias1[r_t as usize] != STACK_OFF_UNKNOWN))
+    {
+        return false;
+    }
+    let (opc1, d1, s1, _, _, imm1_s) = read_raw_insn(text, p + 1);
+    if d1 != r_t {
+        return false;
+    }
+    // 0 = AddImm, 1 = SubImm, 2 = AddReg, 3 = SubReg
+    let rmw_kind: u8 = match opc1 {
+        0x07 if imm1_s != 0 => 0,
+        0x17 if !cfg.version.swap_sub_imm() && imm1_s != 0 => 1,
+        0x0f if s1 < 10 && s1 != r_t => 2,
+        0x1f if s1 < 10 && s1 != r_t => 3,
+        _ => return false,
+    };
+    let (opc2, d2, s2, o16_2, _, _) = read_raw_insn(text, p + 2);
+    let Some((false, true, br2, _, mo2, MemWidth::B8)) =
+        decode_mem_meta(cfg.version, opc2, d2, s2, o16_2)
+    else {
+        return false;
+    };
+    let is_stx2 = (opc2 & 0x07) == 0x03
+        || (cfg.version.move_mem_classes() && (opc2 & 0x0F) == 0x0F);
+    if !is_stx2 || br2 != br0 || mo2 != mo0 || s2 != r_t {
+        return false;
+    }
+    if !reg_is_dead_in_sb(cfg, e.use_stack_fast, text, p + 3, block_limit, r_t) {
+        return false;
+    }
+    let (host_base, disp, is_static_stack) =
+        if let Some(s_off) = static_stack_rbp_off(cfg, e, br0, mo0, MemWidth::B8) {
+            if !e.rcx_is_host_r10 {
+                return false;
+            }
+            (Reg::Rcx, s_off, true)
+        } else if rce_w0
+            && e.rce_base_reg != 0xFF
+            && (br0 as usize) < 11
+            && e.rce_alias0[br0 as usize] != STACK_OFF_UNKNOWN
+        {
+            let disp = (mo0 as i32)
+                .wrapping_add(e.rce_alias0[br0 as usize])
+                .wrapping_sub(e.rce_min_off);
+            (Reg::Rax, disp, false)
+        } else if rce_w1
+            && e.rce_base_reg2 != 0xFF
+            && (br0 as usize) < 11
+            && e.rce_alias1[br0 as usize] != STACK_OFF_UNKNOWN
+        {
+            let disp = (mo0 as i32)
+                .wrapping_add(e.rce_alias1[br0 as usize])
+                .wrapping_sub(e.rce_min_off2);
+            (Reg::Rdx, disp, false)
+        } else {
+            return false;
+        };
+
+    match rmw_kind {
+        0 => e.emit_hot(X64Insn::AddMemImm64(host_base, disp, imm1_s)),
+        1 => e.emit_hot(X64Insn::SubMemImm64(host_base, disp, imm1_s)),
+        2 => e.emit_hot(X64Insn::AddMemRR64(host_base, disp, map_reg(s1))),
+        _ => e.emit_hot(X64Insn::SubMemRR64(host_base, disp, map_reg(s1))),
+    }
+    e.zf_reg = None;
+    e.const_reg_val[r_t as usize] = None;
+    e.stack_reg_off[r_t as usize] = STACK_OFF_UNKNOWN;
+    e.vn_kill(r_t);
+    e.svc_kill_reg(r_t);
+    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == r_t) {
+        e.last_mem_rax = None;
+    }
+    if is_static_stack {
+        vn_stack_invalidate_arr(&mut e.vn_stack, disp, 8);
+        e.svc_kill_overlap(disp, 8);
+    } else {
+        e.svc_reset();
+        e.vn_stack_mark_dirty();
+    }
+    true
+}
+
+/// Pass 40C + Pass 41B (proved in `Tier2RceLeafProofs.r40c_jlt_sub_carry_fusion_and_undo_exact`
+/// and `r41b_jlt_jgt_reg_sub_and_gap_hoist_exact`):
+/// Fuse Borsh/balance length checks + decrement (both immediate & reg-reg, with 0..=2 intervening
+/// pure non-clobbering ALU instructions):
+///   - `jlt64 rD, k, exit; [pure_alu*0..2]; add64 rD, -k` (or v0 `sub64 rD, k`, `1 <= k <= i32::MAX`)
+///   - `jlt64 rD, rS, exit; [pure_alu*0..2]; sub64 rD, rS` (`rD != rS`)
+///   - `jgt64 rS, rD, exit; [pure_alu*0..2]; sub64 rD, rS` (`rD != rS`, since `rS > rD <-> rD < rS`)
+/// into `sub rXd, k/rXs; jb undo_stub; [pure_alu*0..2]`, saving 1 dynamic x86-64 insn & 3–4 hot bytes!
+/// Returns total sBPF slots consumed (`0` if not matched, `2 + gap` otherwise).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn try_emit_jlt_sub_fusion(
     cfg: SbpfCompileConfig,
     text: &[u8],
+    num_slots: usize,
     start_pc: usize,
     p: usize,
     end_limit: usize,
     cur_step: u32,
+    resolve_syscall: &dyn Fn(u32) -> Option<u64>,
+    lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    sym_cache: &mut Option<&mut [SymCacheEntry; 256]>,
     e: &mut FastEmitter,
-) -> bool {
+) -> usize {
     if e.superblock_total_k == 0
         || e.loop_fast_streams != 0
         || !(e.eager || e.lazy_batch_mode)
@@ -14148,39 +14301,101 @@ fn try_emit_jlt_sub_fusion(
         || p + 2 > end_limit
         || p + 1 >= e.superblock_end_pc
     {
-        return false;
+        return 0;
     }
-    let (opc, rd, _, o16, _, k) = read_raw_insn(text, p);
-    if opc != 0xa5 || rd >= 10 || o16 == 1 || k <= 0 {
-        return false;
+    let (opc, rd0, rs0, o16, _, k0) = read_raw_insn(text, p);
+    if o16 == 1 {
+        return 0;
     }
-    let (o1, d1, _, _, _, imm1_s) = read_raw_insn(text, p + 1);
-    let matches_sub = (o1 == 0x07 && d1 == rd && imm1_s == -k)
-        || (!cfg.version.swap_sub_imm() && o1 == 0x17 && d1 == rd && imm1_s == k);
-    if !matches_sub {
-        return false;
-    }
-    if rd == e.rce_base_reg
-        || rd == e.rce_base_reg2
+    let (target_rd, sub_src_reg, sub_k): (u8, u8, i32) = match opc {
+        0xa5 if rd0 < 10 && k0 > 0 => (rd0, 0xFF, k0),
+        0xad if rd0 < 10 && rs0 < 10 && rd0 != rs0 => (rd0, rs0, 0),
+        0x2d if rd0 < 10 && rs0 < 10 && rd0 != rs0 => (rs0, rd0, 0),
+        _ => return 0,
+    };
+    if target_rd == e.rce_base_reg
+        || target_rd == e.rce_base_reg2
         || (e.rce_base_reg != 0xFF
-            && (e.rce_alias0[rd as usize] != STACK_OFF_UNKNOWN
-                || e.rce_alias1[rd as usize] != STACK_OFF_UNKNOWN))
+            && (e.rce_alias0[target_rd as usize] != STACK_OFF_UNKNOWN
+                || e.rce_alias1[target_rd as usize] != STACK_OFF_UNKNOWN))
     {
-        return false;
+        return 0;
     }
     let t_exit = (p as isize) + 1 + (o16 as isize);
     if t_exit < 0
         || (t_exit as usize) >= e.num_slots
         || (t_exit >= (start_pc as isize) && t_exit < (e.superblock_end_pc as isize))
     {
-        return false;
+        return 0;
     }
     let taken_refund = e.superblock_total_k.saturating_sub(cur_step + 1);
     if taken_refund > 127 {
-        return false;
+        return 0;
     }
-    let xrd = map_reg(rd);
-    e.emit_hot(X64Insn::SubImm64(xrd, k));
+
+    // Match decrement at `p + 1 + gap` for `gap in 0..=2`, verifying every intervening insn
+    // `q in p+1..p+1+gap` is a pure non-faulting register ALU/mov op independent of `target_rd`
+    // (and not clobbering `sub_src_reg` or RCE base/aliases).
+    let mut matched_gap: Option<usize> = None;
+    let ver = cfg.version;
+    for gap in 0..=2usize {
+        let sub_pc = p + 1 + gap;
+        if sub_pc >= end_limit || sub_pc >= e.superblock_end_pc {
+            break;
+        }
+        if gap > 0 {
+            let q = p + gap;
+            let (oq, dq, sq, _, _, _) = read_raw_insn(text, q);
+            let clsq = oq & 0x07;
+            let is_div = if !ver.enable_pqr() {
+                matches!(oq, 0x34 | 0x3c | 0x37 | 0x3f | 0x94 | 0x9c | 0x97 | 0x9f)
+            } else {
+                matches!(
+                    oq,
+                    0x46 | 0x4e | 0x56 | 0x5e | 0x66 | 0x6e | 0x76 | 0x7e
+                        | 0xc6 | 0xce | 0xd6 | 0xde | 0xe6 | 0xee | 0xf6 | 0xfe
+                )
+            };
+            let is_pure_alu = (clsq == 0x07 || clsq == 0x04) && !is_div;
+            if !is_pure_alu || dq >= 10 || dq == target_rd || dq == sub_src_reg {
+                break;
+            }
+            if dq == e.rce_base_reg
+                || dq == e.rce_base_reg2
+                || (e.rce_base_reg != 0xFF
+                    && (e.rce_alias0[dq as usize] != STACK_OFF_UNKNOWN
+                        || e.rce_alias1[dq as usize] != STACK_OFF_UNKNOWN))
+            {
+                break;
+            }
+            // Must not read `target_rd` (or r10, keeping pure register independence simple).
+            let reads_src = (oq & 0x08) != 0;
+            if reads_src && (sq >= 10 || sq == target_rd) {
+                break;
+            }
+        }
+        let (o1, d1, s1, _, _, imm1_s) = read_raw_insn(text, sub_pc);
+        let ok = if sub_src_reg == 0xFF {
+            (o1 == 0x07 && d1 == target_rd && imm1_s == -sub_k)
+                || (!ver.swap_sub_imm() && o1 == 0x17 && d1 == target_rd && imm1_s == sub_k)
+        } else {
+            o1 == 0x1f && d1 == target_rd && s1 == sub_src_reg
+        };
+        if ok {
+            matched_gap = Some(gap);
+            break;
+        }
+    }
+    let Some(gap) = matched_gap else {
+        return 0;
+    };
+
+    let xrd = map_reg(target_rd);
+    if sub_src_reg == 0xFF {
+        e.emit_hot(X64Insn::SubImm64(xrd, sub_k));
+    } else {
+        e.emit_hot(X64Insn::SubRR64(xrd, map_reg(sub_src_reg)));
+    }
     let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
         && e.callee_body_kind_at(t_exit as usize) != e.callee_body_kind
     {
@@ -14202,7 +14417,8 @@ fn try_emit_jlt_sub_fusion(
         unsafe {
             e.put2_u32(0x0F, Cond::B.opcode(), 0);
         }
-        e.pending_undo_exits.push((po, rd, k, taken_refund as u8, t_exit));
+        e.pending_undo_exits
+            .push((po, target_rd, sub_k, sub_src_reg, taken_refund as u8, t_exit));
     } else {
         if e.lazy_batch_mode
             && e.lazy_dual_patch
@@ -14212,9 +14428,14 @@ fn try_emit_jlt_sub_fusion(
             let _ = emit_cold_dispatch_stub(e, t_exit as usize);
         }
         let cold_off = e.cold.len() as u32;
-        e.emit_cold_all(&[X64Insn::AddImm64(xrd, k)]);
+        if sub_src_reg == 0xFF {
+            e.emit_cold_all(&[X64Insn::AddImm64(xrd, sub_k)]);
+        } else {
+            e.emit_cold_all(&[X64Insn::AddRR64(xrd, map_reg(sub_src_reg))]);
+        }
         if taken_refund > 0 {
-            e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
+            e.cold
+                .extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
         }
         if let Some(mlbl) = materialize_lbl {
             e.call_cold(mlbl);
@@ -14223,14 +14444,69 @@ fn try_emit_jlt_sub_fusion(
         e.jcc_hot_to_cold_off(Cond::B, cold_off);
     }
     e.saw_internal_branch = true;
-    e.zf_reg = Some((rd, true));
-    e.const_reg_val[rd as usize] = None;
-    e.stack_reg_off[rd as usize] = STACK_OFF_UNKNOWN;
-    e.vn_kill(rd);
-    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rd) {
+    e.zf_reg = Some((target_rd, true));
+    e.const_reg_val[target_rd as usize] = None;
+    e.stack_reg_off[target_rd as usize] = STACK_OFF_UNKNOWN;
+    e.vn_kill(target_rd);
+    e.svc_kill_reg(target_rd);
+    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == target_rd) {
         e.last_mem_rax = None;
     }
-    true
+
+    // Emit any intervening pure-ALU instructions (`p+1 .. p+1+gap`), preserving `mov+add` LEA fusion!
+    if gap == 2 {
+        let (ga, da, sa, _, _, _) = read_raw_insn(text, p + 1);
+        let (gb, db, sb, _, _, ib) = read_raw_insn(text, p + 2);
+        if ga == 0xbf && gb == 0x0f && da == db && sa < 10 && sb < 10 {
+            e.reserve_hot(12);
+            unsafe {
+                e.fast_lea_sib64(map_reg(da), map_reg(sa), map_reg(sb), 0, 0);
+            }
+            e.const_reg_val[da as usize] = None;
+            e.stack_reg_off[da as usize] = STACK_OFF_UNKNOWN;
+            e.vn_add_rr(da, sa, sb, 0);
+            e.svc_kill_reg(da);
+            if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == da) {
+                e.last_mem_rax = None;
+            }
+            return 4;
+        }
+        if ga == 0xbf && gb == 0x07 && da == db && sa < 10 && ib != 0 {
+            e.reserve_hot(12);
+            unsafe {
+                e.fast_lea_disp64(map_reg(da), map_reg(sa), ib);
+            }
+            e.const_reg_val[da as usize] = e.const_reg_val[sa as usize]
+                .map(|v| v.wrapping_add(sext32_to_64(ib)));
+            e.stack_reg_off[da as usize] = if e.stack_reg_off[sa as usize] != STACK_OFF_UNKNOWN {
+                e.stack_reg_off[sa as usize]
+                    .checked_add(ib)
+                    .unwrap_or(STACK_OFF_UNKNOWN)
+            } else {
+                STACK_OFF_UNKNOWN
+            };
+            e.vn_add_imm(da, sa, ib);
+            e.svc_kill_reg(da);
+            if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == da) {
+                e.last_mem_rax = None;
+            }
+            return 4;
+        }
+    }
+    for g in 0..gap {
+        let _ = emit_sbpf_insn(
+            cfg,
+            text,
+            num_slots,
+            p + 1 + g,
+            None,
+            resolve_syscall,
+            lookup_internal,
+            sym_cache.as_deref_mut(),
+            e,
+        );
+    }
+    2 + gap
 }
 
 ///
@@ -16213,13 +16489,43 @@ fn emit_block_body(
                             }
                         }
                     }
-                    // Pass 40C inside RCE window: fuse Borsh `jlt64 rD, k, exit; add64 rD, -k` -> `sub rD, k; jb undo_stub`!
-                    if op_p == 0xa5
-                        && try_emit_jlt_sub_fusion(cfg, text, start_pc, p, win.end_pc_excl, f_step, e)
+                    // Pass 41A inside RCE window: dead-temp 64-bit in-memory RMW fusion -> single `add/sub [host+disp], imm/reg`!
+                    if (op_p == 0x79 || (cfg.version.move_mem_classes() && op_p == 0x3c))
+                        && try_emit_mem_rmw_fusion(
+                            cfg,
+                            text,
+                            p,
+                            win.end_pc_excl,
+                            limit,
+                            win.needs_write,
+                            win.needs_write2,
+                            e,
+                        )
                     {
-                        p += 2;
-                        f_step += 2;
+                        p += 3;
+                        f_step += 3;
                         continue;
+                    }
+                    // Pass 40C + Pass 41B inside RCE window: fuse `jlt64`/`jgt64` + `add64`/`sub64` (imm/reg, gap 0..=2)!
+                    if op_p == 0xa5 || op_p == 0xad || op_p == 0x2d {
+                        let used = try_emit_jlt_sub_fusion(
+                            cfg,
+                            text,
+                            num_slots,
+                            start_pc,
+                            p,
+                            win.end_pc_excl,
+                            f_step,
+                            resolve_syscall,
+                            lookup_internal,
+                            &mut sym_cache,
+                            e,
+                        );
+                        if used > 0 {
+                            p += used;
+                            f_step += used as u32;
+                            continue;
+                        }
                     }
                     if win.has_bypass && mem_lut[op_p as usize] == 2 {
                         let (opc, dst, src, o16, _, _) = read_raw_insn(text, p);
@@ -17592,14 +17898,40 @@ fn emit_block_body(
             }
         }
 
-        // Pass 40C: Borsh `jlt64 rD, k, exit; add64 rD, -k` (or `sub64 rD, k`) carry-flag fusion!
-        if max_rem >= 2
-            && unsafe { *text_ptr.add(cur * 8) } == 0xa5
-            && try_emit_jlt_sub_fusion(cfg, text, start_pc, cur, limit, step_idx, e)
-        {
-            cur += 2;
-            step_idx += 2;
-            continue;
+        // Pass 41A: dead-temp static-stack 64-bit RMW fusion -> single `add/sub [rcx+disp], imm/reg`!
+        if max_rem >= 3 {
+            let op_cur = unsafe { *text_ptr.add(cur * 8) };
+            if (op_cur == 0x79 || (cfg.version.move_mem_classes() && op_cur == 0x3c))
+                && try_emit_mem_rmw_fusion(cfg, text, cur, limit, limit, false, false, e)
+            {
+                cur += 3;
+                step_idx += 3;
+                continue;
+            }
+        }
+        // Pass 40C + Pass 41B: Borsh/balance `jlt64`/`jgt64` + `add64`/`sub64` (imm/reg, gap 0..=2) carry-flag fusion!
+        if max_rem >= 2 {
+            let op_cur = unsafe { *text_ptr.add(cur * 8) };
+            if op_cur == 0xa5 || op_cur == 0xad || op_cur == 0x2d {
+                let used = try_emit_jlt_sub_fusion(
+                    cfg,
+                    text,
+                    num_slots,
+                    start_pc,
+                    cur,
+                    limit,
+                    step_idx,
+                    resolve_syscall,
+                    lookup_internal,
+                    &mut sym_cache,
+                    e,
+                );
+                if used > 0 {
+                    cur += used;
+                    step_idx += used as u32;
+                    continue;
+                }
+            }
         }
 
         // 4. Standard single-instruction fused emit
@@ -23122,8 +23454,9 @@ pub struct SbpfCompiledProgram {
     cfg: SbpfCompileConfig,
     num_slots: usize,
     owned_text: Option<Box<[u8]>>,
-    /// Pass 26C: Precomputed 1-bit-per-slot `LDDW` second-slot bitmap (empty when `disable_lddw()`).
-    lddw_second_bitmap: Box<[u64]>,
+    /// Pass 26C + Pass 41C: Lazy-on-demand 1-bit-per-slot `LDDW` second-slot bitmap
+    /// (populated only if `is_lddw_second_slot_fast` sees `text[(pc - 1) * 8] == 0x18`).
+    lddw_second_bitmap: std::sync::OnceLock<Box<[u64]>>,
     eager_unit: Option<AssembledUnit>,
     lazy_arena: Mutex<Option<LazySbpfArena>>,
     /// Pass 26E: Lock-free warm-dispatch metadata + 16 cache-line-padded active worker slots.
@@ -23227,13 +23560,12 @@ impl SbpfCompiledProgram {
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
         let num_slots = text.len() / 8;
-        let lddw_second_bitmap = build_lddw_second_bitmap(cfg, text, num_slots);
         if lazy || num_slots == 0 {
             return Ok(Self {
                 cfg,
                 num_slots,
                 owned_text: None,
-                lddw_second_bitmap,
+                lddw_second_bitmap: std::sync::OnceLock::new(),
                 eager_unit: None,
                 lazy_arena: Mutex::new(None),
                 lazy_fast: std::sync::OnceLock::new(),
@@ -24729,7 +25061,7 @@ impl SbpfCompiledProgram {
             cfg,
             num_slots,
             owned_text: None,
-            lddw_second_bitmap,
+            lddw_second_bitmap: std::sync::OnceLock::new(),
             eager_unit: Some(eager_unit),
             lazy_arena: Mutex::new(None),
             lazy_fast: std::sync::OnceLock::new(),
@@ -24808,16 +25140,28 @@ impl SbpfCompiledProgram {
         self.lazy_compile_batches.store(0, Relaxed);
     }
 
-    /// Pass 26C: O(1) 1-bit `LDDW` second-slot lookup via precomputed forward bitmap
-    /// (with zero-cost `false` when `disable_lddw()` or `num_slots == 0`).
+    /// Pass 26C + Pass 41C: O(1) 1-bit `LDDW` second-slot lookup with 1-byte `text[(pc-1)*8] != 0x18`
+    /// fast path and lazy `OnceLock` bitmap fallback (zero upfront `.text` scan AND O(1) against
+    /// adversarial `0x18` chains!).
     #[inline(always)]
     fn is_lddw_second_slot_fast(&self, pc: usize, text: &[u8]) -> bool {
-        if self.cfg.version.disable_lddw() || pc == 0 || pc >= self.num_slots {
+        if self.cfg.version.disable_lddw()
+            || pc == 0
+            || pc >= self.num_slots
+            || text.len() < self.num_slots * 8
+        {
             return false;
         }
+        // If the immediately preceding slot is not opcode `0x18` (LDDW), `pc` can NEVER be an LDDW 2nd slot!
+        if text[(pc - 1) * 8] != 0x18 {
+            return false;
+        }
+        let bits = self
+            .lddw_second_bitmap
+            .get_or_init(|| build_lddw_second_bitmap(self.cfg, text, self.num_slots));
         let w = pc >> 6;
-        if w < self.lddw_second_bitmap.len() {
-            ((self.lddw_second_bitmap[w] >> (pc & 63)) & 1) != 0
+        if w < bits.len() {
+            ((bits[w] >> (pc & 63)) & 1) != 0
         } else {
             is_lddw_second_slot_in_text(self.cfg.version, text, pc)
         }

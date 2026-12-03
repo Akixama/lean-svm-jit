@@ -114,6 +114,7 @@ inductive ProdInsn where
   | addMemImm64   (base : Reg) (disp : Int32) (imm : Int32)
   | subMemImm64   (base : Reg) (disp : Int32) (imm : Int32)
   | subMemImm32   (base : Reg) (disp : Int32) (imm : Int32)
+  | addMemRR64    (base : Reg) (disp : Int32) (src : Reg)
   | subMemRR64    (base : Reg) (disp : Int32) (src : Reg)
   | cmpMemRR64    (base : Reg) (disp : Int32) (src : Reg)
   | cmpMemImm64   (base : Reg) (disp : Int32) (imm : Int32)
@@ -772,10 +773,11 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
     | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 =>
       let m ← getB bs opPos
       if ((m >>> 6) &&& 3) != 3 then
-        if hasRex && rxW == 1 && (opc == 0x29 || opc == 0x39) then
+        if hasRex && rxW == 1 && (opc == 0x01 || opc == 0x29 || opc == 0x39) then
           let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
           let s ← decReg rxR rf
           match opc, mem with
+          | 0x01, .baseDisp base disp => return (.addMemRR64 base disp s, 2 + n)
           | 0x29, .baseDisp base disp => return (.subMemRR64 base disp s, 2 + n)
           | 0x39, .baseDisp base disp => return (.cmpMemRR64 base disp s, 2 + n)
           | 0x39, .sib base idx 0 disp => return (.cmpMemSibRR64 base idx disp s, 2 + n)
@@ -978,6 +980,15 @@ def execProdInsn (st : MachineState) (ilen : UInt64) (i : ProdInsn) : ExecResult
       match st.mem.writeN addr nv.toUInt64 4 with
       | none => .trap .gp
       | some m' => adv { st with mem := m', flags := subFlags32 old.toUInt32 rhs }
+  | .addMemRR64 b disp s =>
+    let addr := st.regs b + sext32 disp
+    match st.mem.readN addr 8 with
+    | none => .trap .gp
+    | some old =>
+      let rhs := st.regs s
+      match st.mem.writeN addr (old + rhs) 8 with
+      | none => .trap .gp
+      | some m' => adv { st with mem := m', flags := addFlags64 old rhs }
   | .subMemRR64 b disp s =>
     let addr := st.regs b + sext32 disp
     match st.mem.readN addr 8 with

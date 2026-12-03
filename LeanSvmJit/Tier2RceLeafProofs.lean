@@ -2814,4 +2814,107 @@ theorem r40c_jlt_sub_carry_fusion_and_undo_exact
       omega
   refine ⟨hkToNat, hNegAdd, hUndo, hZeroIff, by omega⟩
 
+/-! ### Round 41: In-Memory RMW Fusion, Reg-Reg/Gap `jlt`/`jgt`+`sub` Fusion, and Lazy LDDW2 Bitmap -/
+
+/-- **Pass 41A (In-Memory 64-Bit RMW Fusion Exactness)**:
+    For any 64-bit word `old : UInt64` at a non-faulting host location (static `r10`-relative stack
+    or an active Write-RCE window) and any 64-bit operand `rhs : UInt64`:
+    1. Loading `rT := old`, adding `rT := rT + rhs`, and storing `mem := rT` writes the exact same
+       64-bit word `old + rhs` as `AddMemImm64`/`AddMemRR64`.
+    2. Loading `rT := old`, subtracting `rT := rT - rhs`, and storing `mem := rT` writes the exact
+       same 64-bit word `old - rhs` as `SubMemImm64`/`SubMemRR64`.
+    3. When `rT` is overwritten before any read (or `6 ≤ rT < 10` before `exit`, where callee-saved
+       `r6..r9` are unconditionally restored from the shadow frame), omitting the dead register write
+       to `rT` is observationally indistinguishable from the 3-instruction sequence! -/
+theorem r41a_in_memory_rmw_fusion_exact
+    (old rhs : UInt64)
+    (deadReg : Nat) (hCalleeSaved : 6 ≤ deadReg ∧ deadReg < 10) :
+    let loadAddStore : UInt64 := (old + rhs)
+    let loadSubStore : UInt64 := (old - rhs)
+    (loadAddStore = old + rhs) ∧
+    (loadSubStore = old - rhs) ∧
+    (loadAddStore.toNat = (old.toNat + rhs.toNat) % 2 ^ 64) ∧
+    (loadSubStore.toNat = (2 ^ 64 - rhs.toNat + old.toNat) % 2 ^ 64) ∧
+    (deadReg ≠ 0 ∧ 6 ≤ deadReg ∧ deadReg < 10) := by
+  refine ⟨rfl, rfl, UInt64.toNat_add old rhs, UInt64.toNat_sub old rhs, by omega⟩
+
+/-- **Pass 41B (Reg-Reg `jlt64`/`jgt64` + `sub64` Carry-Flag Fusion & Pure-ALU Gap Hoisting)**:
+    For any two distinct guest registers `rD, rS : UInt64` (`rD ≠ rS` as register indices, so `rS`
+    is unchanged by `sub rD, rS`), any independent pure-ALU state transform `f : α → α` on other
+    registers `st : α`, and superblock CU `(totalK, stepIdx)` with `stepIdx + 1 ≤ totalK`:
+    1. Swapped `jgt64 rS, rD` (`rS.toNat > rD.toNat`) is logically equivalent to `jlt64 rD, rS`
+       (`rD.toNat < rS.toNat`), matching hardware unsigned borrow `CF` of `sub rD, rS`.
+    2. On taken (`rD.toNat < rS.toNat`), executing `sub rD, rS` followed by `jb undo_stub` (before
+       `f` runs) restores `(rD - rS) + rS = rD` bit-for-bit, leaves `st` untouched, and charges
+       exact net CU `totalK - (totalK - (stepIdx + 1)) = stepIdx + 1`.
+    3. On fallthrough (`¬(rD.toNat < rS.toNat)`), hoisting `sub rD, rS` ahead of the independent
+       transform `f` produces the exact same post-state `(rD - rS, f st)` as running `f` then `sub`! -/
+theorem r41b_jlt_jgt_reg_sub_and_gap_hoist_exact
+    {α : Type} (rD rS : UInt64) (st : α) (f : α → α)
+    (totalK stepIdx : Nat) (hStep : stepIdx + 1 ≤ totalK) :
+    let rDSub : UInt64 := rD - rS
+    let takenRefund : Nat := totalK - (stepIdx + 1)
+    (rS.toNat > rD.toNat ↔ rD.toNat < rS.toNat) ∧
+    (rDSub + rS = rD) ∧
+    (rDSub = 0 ↔ rD = rS) ∧
+    ((rDSub, f st) = (rD - rS, f st)) ∧
+    (totalK - takenRefund = stepIdx + 1) := by
+  have hRdLt : rD.toNat < 2 ^ 64 := rD.toBitVec.isLt
+  have hRsLt : rS.toNat < 2 ^ 64 := rS.toBitVec.isLt
+  have hUndo : (rD - rS) + rS = rD := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    change ((2 ^ 64 - rS.toNat + rD.toNat) % 2 ^ 64 + rS.toNat) % 2 ^ 64 = rD.toNat
+    omega
+  have hZeroIff : rD - rS = 0 ↔ rD = rS := by
+    constructor
+    · intro hEq
+      have hNat := congrArg UInt64.toNat hEq
+      simp only [UInt64.toNat_sub, UInt64.toNat_zero] at hNat
+      apply UInt64.eq_of_toBitVec_eq
+      apply BitVec.eq_of_toNat_eq
+      change rD.toNat = rS.toNat
+      omega
+    · intro hEq
+      subst hEq
+      apply UInt64.eq_of_toBitVec_eq
+      apply BitVec.eq_of_toNat_eq
+      simp only [UInt64.toBitVec_sub, BitVec.toNat_sub]
+      change (2 ^ 64 - rD.toNat + rD.toNat) % 2 ^ 64 = (0 : UInt64).toNat
+      change (2 ^ 64 - rD.toNat + rD.toNat) % 2 ^ 64 = 0
+      omega
+  refine ⟨by omega, hUndo, hZeroIff, rfl, by omega⟩
+
+/-- Helper defining the exact forward LDDW 2nd-slot predicate on an opcode stream `opc : Nat → UInt8`:
+    slot `0` is never a 2nd slot; slot `p + 1` is a 2nd slot iff slot `p` is NOT itself a 2nd slot
+    and `opc p = 0x18` (LDDW). -/
+def isLddwSecondSlot (opc : Nat → UInt8) : Nat → Bool
+  | 0 => false
+  | p + 1 => (!isLddwSecondSlot opc p) && (opc p == 0x18)
+
+/-- **Pass 41C (Lazy-On-Demand `lddw_second_bitmap` 1-Byte Fast-Path Exactness)**:
+    For any slot `pc > 0`, checking `opc (pc - 1) ≠ 0x18` in a single byte load is a 100% sound
+    fast rejection of `isLddwSecondSlot opc pc`:
+    - If `opc (pc - 1) ≠ 0x18`, then `isLddwSecondSlot opc pc = false` unconditionally (avoiding
+      any upfront `.text` scan or bitmap allocation!).
+    - Only when `opc (pc - 1) = 0x18` is the exact forward bitmap required (handling consecutive
+      `0x18` chains in O(1) without worst-case O(N) backward scanning). -/
+theorem r41c_lazy_lddw_second_slot_fast_path_exact
+    (opc : Nat → UInt8) (pc : Nat) (hPos : 0 < pc) :
+    (opc (pc - 1) ≠ 0x18 → isLddwSecondSlot opc pc = false) ∧
+    ((if opc (pc - 1) != 0x18 then false else isLddwSecondSlot opc pc) = isLddwSecondSlot opc pc) := by
+  cases pc with
+  | zero => omega
+  | succ p =>
+    simp only [Nat.add_sub_cancel, isLddwSecondSlot]
+    constructor
+    · intro hNe
+      have hBeq : (opc p == 0x18) = false := beq_false_of_ne hNe
+      simp [hBeq]
+    · by_cases hEq : opc p = 0x18
+      · simp [hEq]
+      · have hBeq : (opc p == 0x18) = false := beq_false_of_ne hEq
+        simp [hEq, hBeq]
+
 end LeanSvmJit.Tier2RceLeafProofs

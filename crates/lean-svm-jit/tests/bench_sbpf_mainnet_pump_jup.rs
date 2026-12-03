@@ -867,7 +867,9 @@ impl SbpfMainnetEngine {
         let first_block_off = block_entries
             .first()
             .map(|&(off, _, _)| off)
-            .unwrap_or(u32::MAX);
+            .unwrap_or_else(|| {
+                helper_ranges.last().map(|&(_, _, end)| end).unwrap_or(0)
+            });
 
         let code_slice = prog.compiled.machine_code_bytes();
         let mut prev_jcc_fallthrough: Option<u32> = None;
@@ -899,7 +901,9 @@ impl SbpfMainnetEngine {
                         local_prof.unique_pg4k.insert((prog_idx, off >> 12));
                         match insn {
                             X64Insn::JccRel32(_, _) => {
-                                let ilen = lean_svm_jit::x64::decode_insn(&code_slice[rip_off..])
+                                let ilen = code_slice
+                                    .get(rip_off..)
+                                    .and_then(|s| lean_svm_jit::x64::decode_insn(s))
                                     .map_or(6, |(_, n)| n) as u32;
                                 prev_jcc_fallthrough = Some(off + ilen);
                             }
@@ -1206,6 +1210,7 @@ fn verify_and_report(label: &str, name: &str) {
     // Also execute the EXACT same real mainnet transaction via `LazySbpfArena` (`lazy: true`)
     // and assert 0 CU delta + bit-exact accounts vs Agave `litesvm`!
     let mut lazy_engine = SbpfMainnetEngine::new_with_mode(&fix, true);
+    let lazy_init_accounts = lazy_engine.accounts.clone();
     let lazy_cu = lazy_engine.execute_tx(&fix);
     assert_eq!(
         lazy_cu, agave_cu,
@@ -1273,9 +1278,57 @@ fn verify_and_report(label: &str, name: &str) {
         .iter()
         .map(|k| lazy_engine.programs[k].compiled.machine_code_length())
         .sum();
+    // Run a 2nd WARM pass on `lazy_engine` (with helper ranges populated after preamble init)
+    // to measure exact warm Lazy dynamic x86-64 breakdown vs Eager!
+    lazy_engine.accounts = lazy_init_accounts;
+    for prog in lazy_engine.programs.values_mut() {
+        let Some(prog) = std::sync::Arc::get_mut(prog) else { continue };
+        let mut hoffs = prog.compiled.debug_helper_offsets();
+        hoffs.sort_by_key(|&(_, o)| o);
+        let mut ranges = Vec::with_capacity(hoffs.len());
+        let first_blk = prog
+            .compiled
+            .debug_block_entries()
+            .first()
+            .map(|&(off, _, _)| off)
+            .unwrap_or_else(|| {
+                hoffs.last().map(|&(_, o)| o + 160).unwrap_or(0)
+            });
+        for i in 0..hoffs.len() {
+            let (nm, s) = hoffs[i];
+            let en = hoffs.get(i + 1).map(|&(_, o)| o).unwrap_or(first_blk);
+            ranges.push((nm, s, en));
+        }
+        prog.helper_ranges = ranges;
+    }
+    lazy_engine.profile = DynamicProfile::default();
+    let warm_lazy_cu = lazy_engine.execute_tx(&fix);
+    assert_eq!(warm_lazy_cu, agave_cu, "[{label}] Warm Lazy CU mismatch!");
     let lz_p = &lazy_engine.profile;
+    let lz_mem: u64 = ["MEM_R_1", "MEM_R_2", "MEM_R_4", "MEM_R_8", "MEM_W_1", "MEM_W_2", "MEM_W_4", "MEM_W_8"]
+        .iter().map(|n| *lz_p.helper_insns.get(n).unwrap_or(&0)).sum();
+    let lz_mem_c: u64 = ["MEM_R_1", "MEM_R_2", "MEM_R_4", "MEM_R_8", "MEM_W_1", "MEM_W_2", "MEM_W_4", "MEM_W_8"]
+        .iter().map(|n| *lz_p.helper_calls.get(n).unwrap_or(&0)).sum();
+    let lz_rce: u64 = lz_p.helper_insns.iter()
+        .filter(|(k, _)| k.starts_with("RCE_") || **k == "LOOP_RESOLVE")
+        .map(|(_, &v)| v).sum();
+    let lz_rce_c: u64 = lz_p.helper_calls.iter()
+        .filter(|(k, _)| (k.starts_with("RCE_") && **k != "RCE_MISS_RET") || **k == "LOOP_RESOLVE")
+        .map(|(_, &v)| v).sum();
+    let lz_push: u64 = lz_p.helper_insns.iter()
+        .filter(|(k, _)| k.starts_with("PUSH_") || **k == "EXIT_FRAME" || **k == "EXIT_INTERNAL")
+        .map(|(_, &v)| v).sum();
+    let lz_push_c: u64 = lz_p.helper_calls.iter()
+        .filter(|(k, _)| k.starts_with("PUSH_"))
+        .map(|(_, &v)| v).sum();
+    let lz_exit_c: u64 = *lz_p.helper_calls.get("EXIT_FRAME").unwrap_or(&0)
+        + *lz_p.helper_calls.get("EXIT_INTERNAL").unwrap_or(&0);
+    let lz_disp: u64 = *lz_p.helper_insns.get("DISPATCH_PC").unwrap_or(&0)
+        + *lz_p.helper_insns.get("CALL_REG").unwrap_or(&0);
+    let lz_disp_c: u64 = *lz_p.helper_calls.get("DISPATCH_PC").unwrap_or(&0);
+    let lz_sys: u64 = *lz_p.helper_insns.get("SYSCALL").unwrap_or(&0);
     println!(
-        "  [LAZY ARENA VERIFIED] {label}: {lazy_cu} CU (delta 0 vs Agave), {checked} accounts bit-exact, {lazy_batches} lazy batches, {} B code | dyn_x64={} ({:.3}/CU) jcc(t={},nt={}) jmp={} calls={} rets={} lines={} pages={}",
+        "  [LAZY ARENA WARM] {label}: {lazy_cu} CU (delta 0 vs Agave), {checked} accounts bit-exact, {lazy_batches} lazy batches, {} B code | dyn_x64={} ({:.3}/CU) jcc(t={},nt={}) jmp={} calls={} rets={} lines={} pages={}",
         lazy_code_bytes,
         lz_p.total_insns,
         lz_p.total_insns as f64 / lazy_cu.max(1) as f64,
@@ -1286,6 +1339,10 @@ fn verify_and_report(label: &str, name: &str) {
         lz_p.total_rets,
         lz_p.unique_cl64.len(),
         lz_p.unique_pg4k.len(),
+    );
+    println!(
+        "    LAZY BREAKDOWN: MEM={lz_mem} ({lz_mem_c}c) | RCE={lz_rce} ({lz_rce_c}c) | PUSH+EXIT={lz_push} (p={lz_push_c},e={lz_exit_c}) | DISP={lz_disp} ({lz_disp_c}c) | SYS={lz_sys} | BODY={} [jcc/jmp={}, mov={}, mem={}, alu={}, cu_sub={}, cmp={}, call={}]",
+        lz_p.body_insns, lz_p.body_jcc_jmp, lz_p.body_mov, lz_p.body_mem, lz_p.body_alu, lz_p.body_cu_sub, lz_p.body_cmp_test, lz_p.body_call
     );
 
     let p = &engine.profile;

@@ -1557,6 +1557,20 @@ pub unsafe fn exec_x64_lazy_arena(
     exec_x64_raw_inner(code_ptr, code_len, ctx_ptr, body_addr, trampoline, compile_cb, |_, _| {})
 }
 
+/// Profiled variant of [`exec_x64_lazy_arena`] invoking `on_insn(offset, insn)` on every
+/// executed x86-64 instruction inside a `LazySbpfArena`.
+pub unsafe fn exec_x64_lazy_arena_profiled<F: FnMut(usize, Insn)>(
+    code_ptr: *const u8,
+    code_len: usize,
+    ctx_ptr: u64,
+    body_addr: u64,
+    trampoline: unsafe extern "C" fn(u64) -> u32,
+    compile_cb: Option<unsafe extern "C" fn(u64, u64) -> u64>,
+    on_insn: F,
+) -> Result<u64, HardwareTrap> {
+    exec_x64_raw_inner(code_ptr, code_len, ctx_ptr, body_addr, trampoline, compile_cb, on_insn)
+}
+
 unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
     code_ptr: *const u8,
     code_len: usize,
@@ -3195,6 +3209,30 @@ impl DualMappedLazyArena {
         }
     }
 
+    /// Pass 27C: Apply deferred `(caller_rel_off, target_arena_off)` direct `rel32` patches
+    /// once exclusive Dekker `allow_patch` is acquired (so multi-threaded cold compiles never
+    /// permanently orphan cross-batch inline-cache edges!).
+    pub fn patch_abs_rel32(&mut self, patches: &[(u32, u32)]) {
+        if patches.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let LazyArenaBacking::Dual { rw_ptr, used, .. } = &mut self.backing {
+            unsafe {
+                for &(caller_rel_off, target_arena_off) in patches {
+                    let c = caller_rel_off as usize;
+                    let t = target_arena_off as usize;
+                    if c + 4 <= *used && t < *used {
+                        let disp = ((t as i64) - ((c as i64) + 4)) as i32;
+                        std::ptr::write_unaligned(rw_ptr.add(c) as *mut u32, (disp as u32).to_le());
+                    }
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                let _ = core::arch::x86_64::__cpuid(0);
+            }
+        }
+    }
+
     /// Reset cursor back to `prefix_len` on `Dual` backing so a pooled arena can reuse its
     /// already-emitted shared preamble `[0..prefix_len)` across ELFs with identical config!
     pub fn reset_keeping_prefix(&mut self, prefix_len: usize) -> Result<bool, &'static str> {
@@ -3439,6 +3477,24 @@ impl DualMappedLazyArena {
             self.used = off + len;
             self.code_bytes += total_len;
             Ok((dst_rx, false))
+        }
+    }
+
+    /// Pass 27C: Apply deferred `(caller_rel_off, target_arena_off)` direct `rel32` patches.
+    pub fn patch_abs_rel32(&mut self, patches: &[(u32, u32)]) {
+        if patches.is_empty() {
+            return;
+        }
+        unsafe {
+            for &(caller_rel_off, target_arena_off) in patches {
+                let c = caller_rel_off as usize;
+                let t = target_arena_off as usize;
+                if c + 4 <= self.used && t < self.used {
+                    let disp = ((t as i64) - ((c as i64) + 4)) as i32;
+                    std::ptr::write_unaligned(self.ptr.add(c) as *mut u32, (disp as u32).to_le());
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         }
     }
 

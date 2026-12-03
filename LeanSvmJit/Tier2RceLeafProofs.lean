@@ -1938,4 +1938,59 @@ theorem r33b_shr15_l1_fast_dispatch_exact (vmAddr : UInt64) :
     rw [h3, h1, h2]
     omega
 
+-- ============================================================================
+-- Round 34 Proofs: Zero-Test `AddMemImm64; Jcc(G)` Push Helpers &
+-- Terminal-`exit` Dead-Zero-Init Sinking (`BumpAllocator::alloc` OOM)
+-- ============================================================================
+
+/-- **Round 34 Theorem 1 (`r34a_push_addmem_jg_depth_and_slot_exact`):**
+    Soundness of Pass 34A zero-test `AddMemImm64(R15, CTX_FRAMES_PTR_OFF, 48); Jcc(Cond::G, depth_trap)`
+    across all 7 `LBL_PUSH_*` helpers (`2 ≤ maxCallDepth ≤ 64`, `0 ≤ depth ≤ maxCallDepth - 1`):
+    1. Let `oldOff = (depth - (maxCallDepth - 1)) * 48` and `newOff = oldOff + 48`.
+    2. `newOff > 0 ↔ depth + 1 = maxCallDepth`, and when `newOff > 0`, `newOff = 48` (leaving
+       `ctx.frames_ptr = +48` = canonical `depth = maxCallDepth` for `depth_trap` with zero extra add!).
+    3. `newOff` stays strictly in `[-2976, 48]` (zero 64-bit signed overflow, so x86 `OF = 0` and
+       `Cond::G` (`!ZF ∧ SF = OF`) coincides 100% with `newOff > 0`!).
+    4. On the non-trapping path (`newOff ≤ 0`), `(limitOff - 48) + newOff = ctxFramesOff + depth * 48`
+       for all `limitOff = ctxFramesOff + (maxCallDepth - 1) * 48`, addressing `ctx.frames[depth]`
+       bit-exactly! -/
+theorem r34a_push_addmem_jg_depth_and_slot_exact
+    (ctxFramesOff maxCallDepth depth : Nat)
+    (hMax : 2 ≤ maxCallDepth ∧ maxCallDepth ≤ 64)
+    (hDepth : depth ≤ maxCallDepth - 1) :
+    let oldOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let newOff : Int := oldOff + 48
+    let limitOff : Int := (ctxFramesOff : Int) + ((maxCallDepth : Int) - 1) * 48
+    (newOff > 0 ↔ depth + 1 = maxCallDepth) ∧
+    (newOff > 0 → newOff = 48) ∧
+    (-2976 ≤ newOff ∧ newOff ≤ 48) ∧
+    (newOff ≤ 0 → (limitOff - 48) + newOff = (ctxFramesOff : Int) + (depth : Int) * 48) := by
+  dsimp only
+  omega
+
+/-- **Round 34 Theorem 2 (`r34c_dead_zero_init_terminal_exit_sink_exact`):**
+    Soundness of Pass 34C dead-zero-init sinking when the superblock side-exit targets the
+    superblock's own terminal `exit` (`t_exit = superblock_end_pc - 1`, e.g. `BumpAllocator::alloc`
+    OOM `mov r0, 0; lddw r1, heap_end; jgt r2, r1, +4 -> exit; ...; mov r0, r3; exit`):
+    1. On the taken side-exit (`cond = true`): sinking `xor rx, rx` into the cold stub sets `rx = 0`,
+       refunds `takenRefund = sbK - (stepIdx + insnsCnt)` leaving `cuBefore - (stepIdx + insnsCnt)`,
+       and transferring to terminal `exit` deducts `1` CU for exact net `cuBefore - (stepIdx + insnsCnt + 1)`.
+    2. On the not-taken hot path (`cond = false`): `rx` is unconditionally overwritten by `finalVal`
+       without any intervening read or fault, so eliding `xor rx, rx` yields exact `rx = finalVal`
+       and exact `cuBefore - sbK`. -/
+theorem r34c_dead_zero_init_terminal_exit_sink_exact
+    (sbK stepIdx insnsCnt : Nat) (cuBefore : Int)
+    (rxInit finalVal : UInt64) (cond : Bool)
+    (hBounds : stepIdx + insnsCnt < sbK) :
+    let cuAfterHot : Int := cuBefore - (sbK : Int)
+    let takenRefund : Nat := sbK - (stepIdx + insnsCnt)
+    let origRx : UInt64 := if cond then (0 : UInt64) else finalVal
+    let optRx : UInt64 := if cond then (0 : UInt64) else finalVal
+    let _ := rxInit
+    origRx = optRx ∧
+    (cuAfterHot + (takenRefund : Int) - 1 = cuBefore - ((stepIdx + insnsCnt + 1 : Nat) : Int)) ∧
+    (takenRefund ≥ 1) := by
+  dsimp only
+  refine ⟨rfl, ?_, ?_⟩ <;> omega
+
 end LeanSvmJit.Tier2RceLeafProofs

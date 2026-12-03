@@ -5486,10 +5486,11 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
             span_m1 != 0,
         ),
     };
-    // Pass 33B: L1-fast `(va >> 15) >= 0x8_0000` dispatch for L1-dominated account-read spans:
+    // Pass 33B + 34B: L1-fast `(va >> 15) >= 0x8_0000` dispatch for L1-dominated account spans:
     // cuts L1 hits 14 → 12 insns (-2 insns/call!) with 0 Fixed regression vs R32!
-    let l1_fast = !is_store
-        && matches!(span_m1, 2 | 3 | 5 | 7 | 31 | 39 | 47 | 55 | 63 | 71 | 87 | 95);
+    let l1_fast = (!is_store
+        && matches!(span_m1, 2 | 3 | 5 | 7 | 16 | 31 | 39 | 47 | 55 | 63 | 71 | 87 | 95))
+        || (is_store && matches!(span_m1, 63 | 71 | 87));
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
@@ -5924,19 +5925,21 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             let depth_trap = e.fresh_local();
             let limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
             e.frames_limit_off = limit_off;
+            let fixed_r10_bump = !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0;
+            // Pass 34A: Zero-test `AddMemImm64(R15, CTX_FRAMES_PTR_OFF, 48); Jcc(Cond::G, depth_trap)`!
+            // `old_frames_off ∈ [-3024, -48]` -> `new_frames_off ∈ [-2976, 0]` (`<= 0`, not G);
+            // `old_frames_off == 0` (depth == max_call_depth - 1) -> `new_frames_off == +48` (`> 0`, G!),
+            // already leaving `frames_ptr = +48` (`depth = max_call_depth`) for `depth_trap`!
+            // Cuts 1 insn (`TestRR64`) from EVERY push helper (PUSH_FRAME 11→10, LEAF 6→5, etc.)!
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            let fixed_r10_bump = !cfg.version.manual_stack_frame_bump() && cfg.stack_frame_size != 0;
-            e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 16, Reg::R13),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 24, Reg::R14),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 48, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 40, Reg::R12),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 32, Reg::R13),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 24, Reg::R14),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
             ]);
             if fixed_r10_bump {
                 if host_r10 {
@@ -5951,29 +5954,25 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 16, Reg::Rcx),
                 ]);
             }
             e.emit_hot(X64Insn::Ret);
 
             e.define_hot(depth_trap);
             e.emit_hot_all(&[
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
                 X64Insn::MovRR32(Reg::Rax, Reg::Rax), // strip any high-bit shrink-wrap frame tag
                 X64Insn::SubImm64(Reg::Rax, 1),
             ]);
             e.jmp_hot(LBL_TRAP_DEPTH);
 
-            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 6 insns, 0 Rcx clobber!
+            // Pure-leaf push helper (`!writes_r6..r9 && !uses_r10`, no calls/syscalls): 5 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_LEAF_HELPER);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -6018,17 +6017,14 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6Only push helper (`!writes_r7..r9 && !uses_r10`): 7 insns, 0 Rcx clobber!
+            // R6Only push helper (`!writes_r7..r9 && !uses_r10`): 6 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6ONLY_HELPER);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 48, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -6062,13 +6058,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // NoR69 push helper (`!writes_r6..r9`): 7 insns, 0 Rcx clobber!
+            // NoR69 push helper (`!writes_r6..r9`): 6 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_NOR69_HELPER);
-            e.emit_hot_all(&[
-                X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
+            e.emit_hot(X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF));
             if fixed_r10_bump {
                 if host_r10 {
                     e.emit_hot(X64Insn::AddImm64(Reg::Rcx, cfg.stack_frame_size as i32));
@@ -6082,12 +6076,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 16, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -6104,14 +6097,14 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6Stack push helper (`!writes_r7..r9`): 8 insns, 0 Rcx clobber!
+            // R6Stack push helper (`!writes_r7..r9`): 7 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6STACK_HELPER);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 48, Reg::Rbx),
             ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            e.emit_hot(X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx));
             if fixed_r10_bump {
                 if host_r10 {
                     e.emit_hot(X64Insn::AddImm64(Reg::Rcx, cfg.stack_frame_size as i32));
@@ -6125,12 +6118,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 16, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -6146,16 +6138,14 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6R7 push helper (`!writes_r8..r9`): 9 insns, 0 Rcx clobber!
+            // R6R7 push helper (`!writes_r8..r9`): 8 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6R7_HELPER);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 48, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 40, Reg::R12),
             ]);
             if fixed_r10_bump {
                 if host_r10 {
@@ -6170,12 +6160,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 16, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -6190,17 +6179,15 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                 X64Insn::Ret,
             ]);
 
-            // R6R7R8 push helper (`!writes_r9`): 10 insns, 0 Rcx clobber!
+            // R6R7R8 push helper (`!writes_r9`): 9 insns, 0 Rcx clobber!
             e.define_hot(LBL_PUSH_R6R7R8_HELPER);
+            e.emit_hot(X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48));
+            e.jcc_hot(Cond::G, depth_trap);
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
-                X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
-            ]);
-            e.jcc_hot(Cond::Ns, depth_trap);
-            e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off, Reg::Rbx),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 8, Reg::R12),
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 16, Reg::R13),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 48, Reg::Rbx),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 40, Reg::R12),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 32, Reg::R13),
             ]);
             if fixed_r10_bump {
                 if host_r10 {
@@ -6215,12 +6202,11 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             } else {
                 e.emit_hot_all(&[
                     X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
-                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 32, Reg::Rcx),
+                    X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 16, Reg::Rcx),
                 ]);
             }
             e.emit_hot_all(&[
-                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax),
-                X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48),
+                X64Insn::StoreSib64(Reg::R15, Reg::Rdx, limit_off - 8, Reg::Rax),
                 X64Insn::Ret,
             ]);
 
@@ -13585,7 +13571,21 @@ fn emit_block_body(
                     let is_regb = (ob & 0x08) != 0;
                     if is_condb && db < 10 && db != rx && (!is_regb || (sb < 10 && sb != rx)) {
                         let t_exit = (br_pc as isize) + 1 + (offb as isize);
-                        if t_exit < (start_pc as isize) || t_exit >= (e.superblock_end_pc as isize) {
+                        // Pass 34C: Also allow jumping directly to the superblock's own terminal
+                        // `exit` / v3 `return 0x9d` (`t_exit == superblock_end_pc - 1`, `offb != 1`),
+                        // unlocking dead-zero-init sinking on Solana `BumpAllocator::alloc` OOM!
+                        let is_sb_terminal_exit = offb != 1
+                            && t_exit == (e.superblock_end_pc as isize) - 1
+                            && t_exit >= 0
+                            && (t_exit as usize) < num_slots
+                            && {
+                                let eo = text[(t_exit as usize) * 8];
+                                eo == 0x95 || (cfg.version.static_syscalls() && eo == 0x9d)
+                            };
+                        if t_exit < (start_pc as isize)
+                            || t_exit >= (e.superblock_end_pc as isize)
+                            || is_sb_terminal_exit
+                        {
                             // Verify `rx` is unconditionally overwritten on fallthrough before any read
                             // of `rx`, branch, call, exit, or potentially-faulting memory op (allowing
                             // already-verified `const_fixed_checked` stores/loads that don't touch `rx`!).
@@ -13712,7 +13712,7 @@ fn emit_block_body(
                                 let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
                                     && (t_exit < 0
                                         || (t_exit as usize) >= e.num_slots
-                                        || e.is_cold_target(t_exit as usize))
+                                        || e.callee_body_kind_at(t_exit as usize) != e.callee_body_kind)
                                 {
                                     match e.callee_body_kind {
                                         CalleeFrameKind::PureLeaf => Some(LBL_MATERIALIZE_LEAF),

@@ -132,22 +132,26 @@ fn test_r25a_signed_frames_off_depth_boundaries_and_codegen() {
         let prog = SbpfCompiledProgram::compile(cfg, &text, 0, &|_| false, &lookup_int)
             .unwrap();
 
-        // Confirm Pass 25A emitted `TestRR64(Rdx, Rdx)` and `CmpMemImm64(R15, 3376, 0)`!
+        // Confirm Pass 25A/34A emitted signed `frames_off` `AddMemImm64(R15, 3376, 48)` in push
+        // helpers and `CmpMemImm64(R15, 3376, 0)` in inline noop/wrapper depth checks!
         let code = prog.machine_code_bytes();
         let mut off = 0usize;
-        let mut saw_test_rdx = false;
+        let mut saw_add_frames_48 = false;
         let mut saw_cmp_frames_imm = false;
         while off < code.len() {
             let (ins, len) = x64::decode_insn(&code[off..]).expect("valid x86-64");
-            if matches!(ins, X64Insn::TestRR64(Reg::Rdx, Reg::Rdx)) {
-                saw_test_rdx = true;
+            if matches!(ins, X64Insn::AddMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 48)) {
+                saw_add_frames_48 = true;
             }
             if matches!(ins, X64Insn::CmpMemImm64(Reg::R15, CTX_FRAMES_PTR_OFF, 0)) {
                 saw_cmp_frames_imm = true;
             }
             off += len;
         }
-        assert!(saw_test_rdx, "Pass 25A must emit TestRR64(Rdx, Rdx) in push helpers");
+        assert!(
+            saw_add_frames_48,
+            "Pass 25A/34A must emit AddMemImm64(R15, 3376, 48) in push helpers"
+        );
         assert!(
             saw_cmp_frames_imm,
             "Pass 25A must emit CmpMemImm64(R15, 3376, 0) in inline noop/wrapper depth checks"

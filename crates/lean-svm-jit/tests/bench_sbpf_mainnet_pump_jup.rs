@@ -961,8 +961,13 @@ impl SbpfMainnetEngine {
                                         let is_rce = name.starts_with("RCE_");
                                         if disp == lean_svm_jit::sbpf_jit::CTX_FIXED_REGIONS_OFF + 24
                                             || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR_OFF
+                                            || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR4_OFF
                                             || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR8_OFF
                                             || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR16_OFF
+                                            || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR24_OFF
+                                            || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR32_OFF
+                                            || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_HPTR40_OFF
+                                            || disp == lean_svm_jit::sbpf_jit::CTX_FIXED_FAST_BIAS1_OFF
                                         {
                                             if is_rce { local_prof.rce_fixed_hits += 1; } else { local_prof.mem_fixed_hits += 1; }
                                         } else if disp == lean_svm_jit::sbpf_jit::CTX_TLB_OFF + 24 {

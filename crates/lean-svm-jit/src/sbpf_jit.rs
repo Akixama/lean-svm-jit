@@ -76,6 +76,12 @@ pub const CTX_FIXED_FAST_HPTR32_OFF: i32 = 8192;
 pub const CTX_FIXED_FAST_RLEN40_OFF: i32 = 8224;
 pub const CTX_FIXED_FAST_WLEN40_OFF: i32 = 8256;
 pub const CTX_FIXED_FAST_HPTR40_OFF: i32 = 8288;
+/// Pass 33A: Base-biased flat SIB-`*8` fast-path tables for `span_m1 = 0` (`end = (slot<<32)+len`,
+/// `bias = host_ptr - (slot<<32)`), eliminating `MovRR32(Rax, Rax)` on ALL Fixed hits (9 → 8 insns)
+/// and `Shl 32; Or` on `fixed_slow_restore` across every `MEM_*` and `RCE_*` helper!
+pub const CTX_FIXED_FAST_REND1_OFF: i32 = 8320;
+pub const CTX_FIXED_FAST_WEND1_OFF: i32 = 8352;
+pub const CTX_FIXED_FAST_BIAS1_OFF: i32 = 8384;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -220,9 +226,14 @@ pub struct SbpfJitContext {
     pub fixed_fast_rlen32: [u64; 4],      // offset 8128..8160 (read_len.saturating_sub(31))
     pub fixed_fast_wlen32: [u64; 4],      // offset 8160..8192 (write_len.saturating_sub(31))
     pub fixed_fast_hptr32: [u64; 4],      // offset 8192..8224 (host_ptr.wrapping_add(31))
-    pub fixed_fast_rlen40: [u64; 4],      // offset 8224..8256 (read_len.saturating_sub(39))
-    pub fixed_fast_wlen40: [u64; 4],      // offset 8256..8288 (write_len.saturating_sub(39))
-    pub fixed_fast_hptr40: [u64; 4],      // offset 8288..8320 (host_ptr.wrapping_add(39))
+    pub fixed_fast_rlen40: [u64; 4],      // offset 8224..8256 ((slot<<32) + read_len - 39)
+    pub fixed_fast_wlen40: [u64; 4],      // offset 8256..8288 ((slot<<32) + write_len - 39)
+    pub fixed_fast_hptr40: [u64; 4],      // offset 8288..8320 (host_ptr - (slot<<32) + 39)
+    /// Pass 33A: Base-biased flat SIB-`*8` tables for `span_m1 = 0` (`(slot<<32) + len`,
+    /// `host_ptr - (slot<<32)`), keeping `fixed_fast_{rlen,wlen,hptr}` raw for Pass 32B `const_fixed`.
+    pub fixed_fast_rend1: [u64; 4],       // offset 8320..8352 ((slot<<32) + read_len)
+    pub fixed_fast_wend1: [u64; 4],       // offset 8352..8384 ((slot<<32) + write_len)
+    pub fixed_fast_bias1: [u64; 4],       // offset 8384..8416 (host_ptr - (slot<<32))
 }
 
 impl SbpfJitContext {
@@ -239,48 +250,63 @@ impl SbpfJitContext {
         }
     }
 
-    /// Pass 30A: Populate flat SIB-`*8` fast-path tables from `fixed_regions[0..4]` for every
-    /// slot `s ∈ 0..4` whose `vaddr == (s as u64) << 32` (~2 ns; slots with custom nonzero base
-    /// offsets stay `0` and fall through cleanly to exact `fixed_regions[s]`).
+    /// Pass 30A / 32A / 33A: Populate flat SIB-`*8` fast-path tables from `fixed_regions[0..4]`
+    /// for every slot `s ∈ 0..4` whose `vaddr == (s as u64) << 32` (~2 ns; non-canonical or
+    /// oversized `len > 2^32` slots store `0` and fall through cleanly to exact `fixed_regions[s]`).
     #[inline]
     pub fn sync_fixed_fast(&mut self) {
         for s in 0..4 {
             let e = self.fixed_regions[s];
-            if e.vaddr == ((s as u64) << 32) {
+            let base = (s as u64) << 32;
+            if e.vaddr == base {
                 self.fixed_fast_rlen[s] = e.read_len;
                 self.fixed_fast_wlen[s] = e.write_len;
                 self.fixed_fast_hptr[s] = e.host_ptr;
-                self.fixed_fast_rlen8[s] = e.read_len.saturating_sub(7);
-                self.fixed_fast_wlen8[s] = e.write_len.saturating_sub(7);
-                self.fixed_fast_hptr8[s] = e.host_ptr.wrapping_add(7);
-                self.fixed_fast_rlen16[s] = e.read_len.saturating_sub(15);
-                self.fixed_fast_wlen16[s] = e.write_len.saturating_sub(15);
-                self.fixed_fast_hptr16[s] = e.host_ptr.wrapping_add(15);
-                self.fixed_fast_rlen4[s] = e.read_len.saturating_sub(3);
-                self.fixed_fast_wlen4[s] = e.write_len.saturating_sub(3);
-                self.fixed_fast_hptr4[s] = e.host_ptr.wrapping_add(3);
-                self.fixed_fast_rlen24[s] = e.read_len.saturating_sub(23);
-                self.fixed_fast_wlen24[s] = e.write_len.saturating_sub(23);
-                self.fixed_fast_hptr24[s] = e.host_ptr.wrapping_add(23);
-                self.fixed_fast_rlen32[s] = e.read_len.saturating_sub(31);
-                self.fixed_fast_wlen32[s] = e.write_len.saturating_sub(31);
-                self.fixed_fast_hptr32[s] = e.host_ptr.wrapping_add(31);
-                self.fixed_fast_rlen40[s] = e.read_len.saturating_sub(39);
-                self.fixed_fast_wlen40[s] = e.write_len.saturating_sub(39);
-                self.fixed_fast_hptr40[s] = e.host_ptr.wrapping_add(39);
+                let end_for = |len: u64, span_m1: u64| -> u64 {
+                    if len > span_m1 && len <= (1u64 << 32) {
+                        base + (len - span_m1)
+                    } else {
+                        0
+                    }
+                };
+                let bias_base = e.host_ptr.wrapping_sub(base);
+                self.fixed_fast_rend1[s] = end_for(e.read_len, 0);
+                self.fixed_fast_wend1[s] = end_for(e.write_len, 0);
+                self.fixed_fast_bias1[s] = bias_base;
+                self.fixed_fast_rlen4[s] = end_for(e.read_len, 3);
+                self.fixed_fast_wlen4[s] = end_for(e.write_len, 3);
+                self.fixed_fast_hptr4[s] = bias_base.wrapping_add(3);
+                self.fixed_fast_rlen8[s] = end_for(e.read_len, 7);
+                self.fixed_fast_wlen8[s] = end_for(e.write_len, 7);
+                self.fixed_fast_hptr8[s] = bias_base.wrapping_add(7);
+                self.fixed_fast_rlen16[s] = end_for(e.read_len, 15);
+                self.fixed_fast_wlen16[s] = end_for(e.write_len, 15);
+                self.fixed_fast_hptr16[s] = bias_base.wrapping_add(15);
+                self.fixed_fast_rlen24[s] = end_for(e.read_len, 23);
+                self.fixed_fast_wlen24[s] = end_for(e.write_len, 23);
+                self.fixed_fast_hptr24[s] = bias_base.wrapping_add(23);
+                self.fixed_fast_rlen32[s] = end_for(e.read_len, 31);
+                self.fixed_fast_wlen32[s] = end_for(e.write_len, 31);
+                self.fixed_fast_hptr32[s] = bias_base.wrapping_add(31);
+                self.fixed_fast_rlen40[s] = end_for(e.read_len, 39);
+                self.fixed_fast_wlen40[s] = end_for(e.write_len, 39);
+                self.fixed_fast_hptr40[s] = bias_base.wrapping_add(39);
             } else {
                 self.fixed_fast_rlen[s] = 0;
                 self.fixed_fast_wlen[s] = 0;
                 self.fixed_fast_hptr[s] = 0;
+                self.fixed_fast_rend1[s] = 0;
+                self.fixed_fast_wend1[s] = 0;
+                self.fixed_fast_bias1[s] = 0;
+                self.fixed_fast_rlen4[s] = 0;
+                self.fixed_fast_wlen4[s] = 0;
+                self.fixed_fast_hptr4[s] = 0;
                 self.fixed_fast_rlen8[s] = 0;
                 self.fixed_fast_wlen8[s] = 0;
                 self.fixed_fast_hptr8[s] = 0;
                 self.fixed_fast_rlen16[s] = 0;
                 self.fixed_fast_wlen16[s] = 0;
                 self.fixed_fast_hptr16[s] = 0;
-                self.fixed_fast_rlen4[s] = 0;
-                self.fixed_fast_wlen4[s] = 0;
-                self.fixed_fast_hptr4[s] = 0;
                 self.fixed_fast_rlen24[s] = 0;
                 self.fixed_fast_wlen24[s] = 0;
                 self.fixed_fast_hptr24[s] = 0;
@@ -344,6 +370,9 @@ impl Default for SbpfJitContext {
             fixed_fast_rlen40: [0; 4],
             fixed_fast_wlen40: [0; 4],
             fixed_fast_hptr40: [0; 4],
+            fixed_fast_rend1: [0; 4],
+            fixed_fast_wend1: [0; 4],
+            fixed_fast_bias1: [0; 4],
         }
     }
 }
@@ -4974,11 +5003,14 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
             false,
         ),
         _ => (
-            if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF },
-            CTX_FIXED_FAST_HPTR_OFF,
+            if is_store { CTX_FIXED_FAST_WEND1_OFF } else { CTX_FIXED_FAST_REND1_OFF },
+            CTX_FIXED_FAST_BIAS1_OFF,
             width_i32 == 2,
         ),
     };
+    // Pass 33B: L1-fast `(va >> 15) >= 0x8_0000` dispatch for L1-dominated narrow reads (`MEM_R_{1,2,4}`):
+    // saves 2 insns on EVERY L1 account hit (13→11 for W=1, 14→12 for W=2,4) with 0 Fixed regression!
+    let l1_fast = !is_store && matches!(w, MemWidth::B1 | MemWidth::B2 | MemWidth::B4);
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
@@ -4991,15 +5023,25 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     let l2_miss_undo_lbl = e.fresh_local();
     let slow_miss_lbl = e.fresh_local();
 
-    // 1. Pass 30A flat SIB*8 fixed-region fast path (`vm_addr >> 32 < 4`, `vaddr == slot << 32`):
-    //    9 insns for W=1 & W=8 (0 `shl`, 0 `vaddr` load, 0 `jb` underflow branch!), 10 insns for W=2,4!
-    e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 32),
-        X64Insn::CmpImm64(Reg::Rdx, 4),
-    ]);
-    e.jcc_hot(Cond::Ae, acct_tlb_lbl);
-    e.emit_hot(X64Insn::MovRR32(Reg::Rax, Reg::Rax));
+    // 1. Pass 33A base-biased flat SIB*8 fixed-region fast path (`vm_addr >> 32 < 4`, `vaddr == slot << 32`):
+    //    8 insns for Fixed-first W=1,4,8 (0 `mov eax, eax`, 0 `shl`, 0 `vaddr` load, 0 `jb`!)
+    //    and 9 insns Fixed / 11-12 insns L1 for L1-fast narrow reads!
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+            X64Insn::CmpImm64(Reg::Rdx, 0x8_0000),
+        ]);
+        e.jcc_hot(Cond::Ae, acct_tlb_lbl);
+        e.emit_hot(X64Insn::ShrImm64(Reg::Rdx, 17));
+    } else {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 32),
+            X64Insn::CmpImm64(Reg::Rdx, 4),
+        ]);
+        e.jcc_hot(Cond::Ae, acct_tlb_lbl);
+    }
     if need_width_add {
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, width_i32 - 1));
     }
@@ -5010,16 +5052,13 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         X64Insn::Ret,
     ]);
 
-    // Cold restore + exact `fixed_regions[slot]` fallback (handles custom `vaddr != slot << 32`,
-    // direct helper unit tests without `sync_fixed_fast`, and OOB/RO faults cleanly).
+    // Cold restore + exact `fixed_regions[slot]` fallback (`Rax` already holds full `vm_addr`!).
     e.define_hot(fixed_slow_restore);
     if need_width_add {
         e.emit_hot(X64Insn::SubImm64(Reg::Rax, width_i32 - 1));
     }
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 32),
-        X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
+        X64Insn::ShlImm64(Reg::Rdx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     if width_i32 == 1 {
@@ -5044,13 +5083,22 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     }
     e.define_hot(fixed_miss_lbl);
     e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
 
-    // 2. Level-1 64-entry account software TLB (`((va>>15) & 0x7E0) == ((va>>20) & 63) * 32`,
-    //    Pass 24A: 3 insns vs 5, zero `ror`/`rol` serial dependency on `Rax`, 0 `Rcx` clobber!).
+    // 2. Level-1 64-entry account software TLB (`((va>>15) & 0x7E0) == ((va>>20) & 63) * 32`).
     e.define_hot(acct_tlb_lbl);
+    if !l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 15),
         X64Insn::AndImm64(Reg::Rdx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
     ]);
@@ -5134,7 +5182,8 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool, preserve_rcx: 
         e.emit_hot(X64Insn::PushReg(Reg::Rcx));
     }
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
-    let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF };
+    let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WEND1_OFF } else { CTX_FIXED_FAST_REND1_OFF };
+    let l1_fast = !is_store;
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
@@ -5146,20 +5195,29 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool, preserve_rcx: 
     let l1_miss = e.fresh_local();
     let miss_lbl = e.fresh_local();
 
-    // 1. Pass 30A flat SIB*8 fixed-region fast path: 10 insns (down from 12!), 0 `shl`, 0 `jb`!
+    // 1. Pass 33A/33B base-biased flat SIB*8 fixed-region fast path (0 `mov eax, eax`, 0 `shl 32; or`!).
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rcx, 15),
+            X64Insn::CmpImm64(Reg::Rcx, 0x8_0000),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+        e.emit_hot(X64Insn::ShrImm64(Reg::Rcx, 17));
+    } else {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rcx, 32),
+            X64Insn::CmpImm64(Reg::Rcx, 4),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rcx, 32),
-        X64Insn::CmpImm64(Reg::Rcx, 4),
-    ]);
-    e.jcc_hot(Cond::Ae, try_l1);
-    e.emit_hot_all(&[
-        X64Insn::MovRR32(Reg::Rax, Reg::Rax),
         X64Insn::AddRR64(Reg::Rdx, Reg::Rax),
         X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rcx, fixed_fast_len_off, Reg::Rdx),
     ]);
     e.jcc_hot(Cond::Be, fixed_slow_restore);
-    e.emit_hot(X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_FAST_HPTR_OFF));
+    e.emit_hot(X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_FAST_BIAS1_OFF));
     if preserve_rcx {
         e.emit_hot(X64Insn::PopReg(Reg::Rcx));
     }
@@ -5168,9 +5226,7 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool, preserve_rcx: 
     e.define_hot(fixed_slow_restore);
     e.emit_hot_all(&[
         X64Insn::SubRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShlImm64(Reg::Rcx, 32),
-        X64Insn::OrRR64(Reg::Rax, Reg::Rcx),
-        X64Insn::ShrImm64(Reg::Rcx, 27),
+        X64Insn::ShlImm64(Reg::Rcx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -5189,13 +5245,22 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool, preserve_rcx: 
     e.emit_hot(X64Insn::SubRR64(Reg::Rdx, Reg::Rax));
     e.define_hot(fixed_miss);
     e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_FIXED_REGIONS_OFF));
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rcx, 15),
+        ]);
+    }
 
-    // 2. L1 account TLB (Pass 24A: 3-insn `(lo_vm >> 15) & 0x7E0`, zero `ror`/`rol` dependency,
-    //    AND 1-branch wrap-free bounds check proved in `Tier2RceLeafProofs.rce_l1_span_m1_bounds_exact`).
+    // 2. L1 account TLB: 12 insns total on `l1_fast` (Pass 33B), 14 insns otherwise!
     e.define_hot(try_l1);
+    if !l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rcx, 15),
+        ]);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rcx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rcx, 15),
         X64Insn::AndImm64(Reg::Rcx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rcx, CTX_TLB_OFF),
     ]);
@@ -5254,7 +5319,8 @@ fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let lbl = if is_store { LBL_RCE_RESOLVE_CONST_W } else { LBL_RCE_RESOLVE_CONST_R };
     e.define_hot(lbl);
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
-    let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF };
+    let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WEND1_OFF } else { CTX_FIXED_FAST_REND1_OFF };
+    let l1_fast = !is_store;
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
@@ -5265,30 +5331,38 @@ fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let l1_miss_undo = e.fresh_local();
     let l1_miss = e.fresh_local();
 
-    // 1. Flat SIB*8 fixed-region fast path: 10 insns, 0 Rcx clobber, 0 push/pop!
+    // 1. Pass 33A/33B base-biased flat SIB*8 fixed-region fast path:
+    //    9 insns Fixed for `CONST_W`, 10 insns Fixed / 12 insns L1 for `CONST_R`, 0 Rcx clobber!
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+            X64Insn::CmpImm64(Reg::Rdx, 0x8_0000),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+        e.emit_hot(X64Insn::ShrImm64(Reg::Rdx, 17));
+    } else {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 32),
+            X64Insn::CmpImm64(Reg::Rdx, 4),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 32),
-        X64Insn::CmpImm64(Reg::Rdx, 4),
-    ]);
-    e.jcc_hot(Cond::Ae, try_l1);
-    e.emit_hot_all(&[
-        X64Insn::MovRR32(Reg::Rax, Reg::Rax),
         X64Insn::AddRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
         X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rdx, fixed_fast_len_off, Reg::Rax),
     ]);
     e.jcc_hot(Cond::Be, fixed_slow_restore);
     e.emit_hot_all(&[
-        X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_FAST_HPTR_OFF),
+        X64Insn::AddRegMemSib864(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_FAST_BIAS1_OFF),
         X64Insn::Ret,
     ]);
 
     e.define_hot(fixed_slow_restore);
     e.emit_hot_all(&[
         X64Insn::SubRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-        X64Insn::ShlImm64(Reg::Rdx, 32),
-        X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
+        X64Insn::ShlImm64(Reg::Rdx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -5306,12 +5380,22 @@ fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
     e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF));
     e.define_hot(fixed_miss);
     e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
 
-    // 2. L1 account TLB: 14 insns total, 0 Rcx clobber!
+    // 2. L1 account TLB: 12 insns total on `CONST_R` (Pass 33B), 14 insns on `CONST_W`, 0 Rcx clobber!
     e.define_hot(try_l1);
+    if !l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 15),
         X64Insn::AndImm64(Reg::Rdx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
     ]);
@@ -5397,11 +5481,15 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
             false,
         ),
         _ => (
-            if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF },
-            CTX_FIXED_FAST_HPTR_OFF,
+            if is_store { CTX_FIXED_FAST_WEND1_OFF } else { CTX_FIXED_FAST_REND1_OFF },
+            CTX_FIXED_FAST_BIAS1_OFF,
             span_m1 != 0,
         ),
     };
+    // Pass 33B: L1-fast `(va >> 15) >= 0x8_0000` dispatch for L1-dominated account-read spans:
+    // cuts L1 hits 14 → 12 insns (-2 insns/call!) with 0 Fixed regression vs R32!
+    let l1_fast = !is_store
+        && matches!(span_m1, 2 | 3 | 5 | 7 | 31 | 39 | 47 | 55 | 63 | 71 | 87 | 95);
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
@@ -5412,15 +5500,24 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     let l1_miss_undo = e.fresh_local();
     let l1_miss = e.fresh_local();
 
-    // 1. Pass 30A flat SIB*8 fixed-region fast path: 9 insns for span_m1 ∈ {7, 15} (RCE_W_15 = #1
-    //    hottest RCE helper!) and 10 insns for all other spans (down from 12!), 0 Rcx clobber!
-    e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 32),
-        X64Insn::CmpImm64(Reg::Rdx, 4),
-    ]);
-    e.jcc_hot(Cond::Ae, try_l1);
-    e.emit_hot(X64Insn::MovRR32(Reg::Rax, Reg::Rax));
+    // 1. Pass 33A/33B base-biased flat SIB*8 fixed-region fast path:
+    //    8 insns Fixed for Fixed-first spans ∈ {7,15,23,31,39}, 12 insns L1 for L1-fast reads!
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+            X64Insn::CmpImm64(Reg::Rdx, 0x8_0000),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+        e.emit_hot(X64Insn::ShrImm64(Reg::Rdx, 17));
+    } else {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 32),
+            X64Insn::CmpImm64(Reg::Rdx, 4),
+        ]);
+        e.jcc_hot(Cond::Ae, try_l1);
+    }
     if need_span_add {
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, span_m1));
     }
@@ -5436,9 +5533,7 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
         e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
     }
     e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 32),
-        X64Insn::OrRR64(Reg::Rax, Reg::Rdx),
-        X64Insn::ShrImm64(Reg::Rdx, 27),
+        X64Insn::ShlImm64(Reg::Rdx, 5),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
     ]);
     e.jcc_hot(Cond::B, fixed_miss);
@@ -5456,12 +5551,22 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
     e.define_hot(fixed_miss);
     e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
+    if l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
 
-    // 2. L1 account TLB (Pass 24A: 3-insn `(lo_vm >> 15) & 0x7E0`, 14 insns total, 0 Rcx clobber!).
+    // 2. L1 account TLB: 12 insns total on `l1_fast` (Pass 33B), 14 insns otherwise, 0 Rcx clobber!
     e.define_hot(try_l1);
+    if !l1_fast {
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+        ]);
+    }
     e.emit_hot_all(&[
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 15),
         X64Insn::AndImm64(Reg::Rdx, 0x7E0),
         X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
     ]);
@@ -5691,8 +5796,10 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         emit_mem_resolve_fast_hot(e, w, is_store);
     }
     emit_loop_resolve_region_helper_hot(e);
-    emit_rce_resolve_fast_hot(e, false, host_r10);
-    emit_rce_resolve_fast_hot(e, true, host_r10);
+    // Pass 33C: `LBL_RCE_RESOLVE_{R,W}` is only called when `!host_r10` or inside hoisted loops
+    // that already save/restore `Rcx` via `[rbp - 48]` — skip dead `PushReg/PopReg(Rcx)` (-2 insns/call)!
+    emit_rce_resolve_fast_hot(e, false, false);
+    emit_rce_resolve_fast_hot(e, true, false);
     e.define_hot(LBL_RCE_MISS_RET);
     e.emit_hot_all(&[
         X64Insn::XorRR32(Reg::Rax, Reg::Rax),

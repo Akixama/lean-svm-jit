@@ -1776,7 +1776,7 @@ theorem r32b_const_fixed_fast_single_cmp_bounds_exact
        before calling `LBL_PUSH_FRAME_HELPER` and jumping to canonical `pc_offsets[startPc]`. -/
 theorem r32c_lazy_pure_leaf_sb_cu_and_materialize_exact
     (maxCallDepth depth sbK stepIdx : Nat) (cuBefore : Int)
-    (hMax : 2 ≤ maxCallDepth ∧ maxCallDepth ≤ 64)
+    (_hMax : 2 ≤ maxCallDepth ∧ maxCallDepth ≤ 64)
     (hK : 2 ≤ sbK ∧ sbK ≤ 127) (hStep : stepIdx < sbK) :
     let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
     let cuAfterHot : Int := cuBefore - (sbK : Int)
@@ -1787,5 +1787,155 @@ theorem r32c_lazy_pure_leaf_sb_cu_and_materialize_exact
     (remK ≤ 126) := by
   dsimp only
   omega
+
+-- ============================================================================
+-- Round 33 Proofs: Base-Biased `fixed_fast` (Zero `mov eax, eax`),
+-- `shr 15` L1-Fast Dispatch, & Zero-Push `LBL_RCE_RESOLVE_{R,W}`
+-- ============================================================================
+
+private theorem u64_base_bias_cancel (a b c h : UInt64) :
+    (a + b) + (h - a + c) = h + b + c := by
+  have h1 : (a + b) + (h - a + c) = ((h - a) + a) + b + c := by ac_rfl
+  rw [h1, UInt64.sub_add_cancel]
+
+private theorem u64_base_bias_cancel_added (a b c h : UInt64) :
+    ((a + b) + c) + (h - a) = h + b + c := by
+  have h1 : ((a + b) + c) + (h - a) = ((h - a) + a) + b + c := by ac_rfl
+  rw [h1, UInt64.sub_add_cancel]
+
+/-- **Round 33 Theorem 1 (`r33a_fixed_fast_base_biased_bounds_and_ptr_exact`):**
+    Soundness of Pass 33A base-biased flat SIB*8 `fixed_fast` tables (`end = base + (len - spanM1)`,
+    `bias = hostPtr - base + spanM1` mod 2^64, `0` when invalid/RO/`len ≤ spanM1`/`len > 2^32`):
+    For ANY `slot < 4`, `vmAddr` with `vmAddr = slot * 2^32 + off` (`off < 2^32`), and `spanM1`:
+    1. `(fastEnd > vmAddr) ↔ (isCanonical ∧ len > spanM1 ∧ len ≤ 2^32 ∧ off + (spanM1 + 1) ≤ len)`,
+       eliminating `MovRR32(Rax, Rax)` on ALL Fixed hits and `Shl 32; Or` on `fixed_slow_restore`!
+    2. On hit (`fastEnd > vmAddr`), `fastEnd < 2^64` (zero 64-bit wraparound) and
+       `vmAddr + (hostPtr - base + spanM1) = hostPtr + off + spanM1` in 64-bit modular arithmetic.
+    3. When `¬isCanonical` or `len ≤ spanM1` or `len > 2^32`, `fastEnd = 0` so `¬(fastEnd > vmAddr)`
+       ALWAYS forces fallback to exact `fixed_regions[slot]`. -/
+theorem r33a_fixed_fast_base_biased_bounds_and_ptr_exact
+    (slot off len spanM1 : Nat) (isCanonical : Bool)
+    (vmAddr hostPtr : UInt64)
+    (hSlot : slot < 4) (hOff : off < 4294967296)
+    (hVm : vmAddr = UInt64.ofNat (slot * 4294967296 + off)) :
+    let base : Nat := slot * 4294967296
+    let fastEnd : Nat :=
+      if isCanonical && decide (len > spanM1) && decide (len ≤ 4294967296) then
+        base + (len - spanM1)
+      else 0
+    (fastEnd > base + off ↔
+      (isCanonical = true ∧ len > spanM1 ∧ len ≤ 4294967296 ∧ off + (spanM1 + 1) ≤ len)) ∧
+    (fastEnd < 18446744073709551616) ∧
+    (vmAddr + (hostPtr - UInt64.ofNat base + UInt64.ofNat spanM1) =
+      hostPtr + UInt64.ofNat off + UInt64.ofNat spanM1) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_⟩
+  · cases isCanonical
+    · simp
+    · by_cases h : len > spanM1 ∧ len ≤ 4294967296
+      · simp [h.1, h.2]; omega
+      · have hFalse : (decide (len > spanM1) && decide (len ≤ 4294967296)) = false := by
+          cases h1 : decide (len > spanM1) <;> cases h2 : decide (len ≤ 4294967296)
+          · rfl
+          · rfl
+          · rfl
+          · exact absurd ⟨of_decide_eq_true h1, of_decide_eq_true h2⟩ h
+        simp [hFalse]; omega
+  · cases isCanonical
+    · simp
+    · by_cases h : len > spanM1 ∧ len ≤ 4294967296
+      · simp [h.1, h.2]; omega
+      · have hFalse : (decide (len > spanM1) && decide (len ≤ 4294967296)) = false := by
+          cases h1 : decide (len > spanM1) <;> cases h2 : decide (len ≤ 4294967296)
+          · rfl
+          · rfl
+          · rfl
+          · exact absurd ⟨of_decide_eq_true h1, of_decide_eq_true h2⟩ h
+        simp [hFalse]
+  · subst hVm
+    have hBase : UInt64.ofNat (slot * 4294967296 + off) =
+        UInt64.ofNat (slot * 4294967296) + UInt64.ofNat off := by
+      simp [UInt64.ofNat_add]
+    rw [hBase]
+    exact u64_base_bias_cancel _ _ _ _
+
+/-- **Round 33 Theorem 2 (`r33a_fixed_fast_base_biased_added_span_exact`):**
+    Soundness of Pass 33A `fixed_fast_{rend1,wend1,bias1}` (`spanM1_tbl = 0`, `end1 = base + len`,
+    `bias1 = hostPtr - base`) when adding `spanM1 ≤ 0x3FFF_FFFE` directly to full `vmAddr`:
+    1. `vmAddr + spanM1` NEVER overflows `UInt64` (since `base + off + spanM1 < 5 * 2^32 < 2^64`).
+    2. `end1 > base + off + spanM1 ↔ (isCanonical ∧ len > 0 ∧ len ≤ 2^32 ∧ off + (spanM1 + 1) ≤ len)`
+       — even if `off + spanM1 ≥ 2^32` (cross-slot boundary!), `base + len ≤ (slot + 1) * 2^32 ≤
+       base + off + spanM1` rejects it cleanly!
+    3. Both shifted (`(vmAddr + spanM1) + bias1 = hostPtr + off + spanM1`, `RCE_RESOLVE_CONST_{R,W}`
+       & `need_span_add`) and unshifted (`vmAddr + bias1 = hostPtr + off`, `RCE_RESOLVE_{R,W}`)
+       host pointers are bit-exact in 64-bit modular arithmetic! -/
+theorem r33a_fixed_fast_base_biased_added_span_exact
+    (slot off len spanM1 : Nat) (isCanonical : Bool)
+    (vmAddr hostPtr : UInt64)
+    (hSlot : slot < 4) (hOff : off < 4294967296) (hSpan : spanM1 ≤ 0x3FFFFFFE)
+    (hVm : vmAddr = UInt64.ofNat (slot * 4294967296 + off)) :
+    let base : Nat := slot * 4294967296
+    let end1 : Nat :=
+      if isCanonical && decide (len > 0) && decide (len ≤ 4294967296) then
+        base + len
+      else 0
+    (base + off + spanM1 < 18446744073709551616) ∧
+    (end1 > base + off + spanM1 ↔
+      (isCanonical = true ∧ len > 0 ∧ len ≤ 4294967296 ∧ off + (spanM1 + 1) ≤ len)) ∧
+    ((vmAddr + UInt64.ofNat spanM1) + (hostPtr - UInt64.ofNat base) =
+      hostPtr + UInt64.ofNat off + UInt64.ofNat spanM1) ∧
+    (vmAddr + (hostPtr - UInt64.ofNat base) = hostPtr + UInt64.ofNat off) := by
+  dsimp only
+  refine ⟨by omega, ?_, ?_, ?_⟩
+  · cases isCanonical
+    · simp
+    · by_cases h : len > 0 ∧ len ≤ 4294967296
+      · simp [h.1, h.2]; omega
+      · have hFalse : (decide (len > 0) && decide (len ≤ 4294967296)) = false := by
+          cases h1 : decide (len > 0) <;> cases h2 : decide (len ≤ 4294967296)
+          · rfl
+          · rfl
+          · rfl
+          · exact absurd ⟨of_decide_eq_true h1, of_decide_eq_true h2⟩ h
+        simp [hFalse]; omega
+  · subst hVm
+    have hBase : UInt64.ofNat (slot * 4294967296 + off) =
+        UInt64.ofNat (slot * 4294967296) + UInt64.ofNat off := by
+      simp [UInt64.ofNat_add]
+    rw [hBase]
+    exact u64_base_bias_cancel_added _ _ _ _
+  · subst hVm
+    have hBase : UInt64.ofNat (slot * 4294967296 + off) =
+        UInt64.ofNat (slot * 4294967296) + UInt64.ofNat off := by
+      simp [UInt64.ofNat_add]
+    rw [hBase]
+    simpa using u64_base_bias_cancel_added (UInt64.ofNat (slot * 4294967296)) (UInt64.ofNat off) 0 hostPtr
+
+/-- **Round 33 Theorem 3 (`r33b_shr15_l1_fast_dispatch_exact`):**
+    Soundness of Pass 33B L1-fast `(vmAddr >>> 15) ≥ 0x8_0000` dispatch:
+    For EVERY 64-bit `vmAddr`:
+    1. `(vmAddr >>> 15) < 0x8_0000 ↔ (vmAddr >>> 32) < 4` (exact tier split between Fixed and L1!),
+    2. `((vmAddr >>> 15) >>> 17) = vmAddr >>> 32` (exact Fixed slot index `0..3`!),
+    3. `((vmAddr >>> 15) &&& 0x7E0).toNat = 32 * ((vmAddr >>> 20) &&& 63).toNat` (exact L1 TLB byte
+       offset with ZERO redundant `mov rdx, rax; shr rdx, 15` on L1 account hits!). -/
+theorem r33b_shr15_l1_fast_dispatch_exact (vmAddr : UInt64) :
+    ((vmAddr >>> 15) < (0x80000 : UInt64) ↔ (vmAddr >>> 32) < (4 : UInt64)) ∧
+    (((vmAddr >>> 15) >>> 17) = (vmAddr >>> 32)) ∧
+    (((vmAddr >>> 15) &&& (0x7E0 : UInt64)).toNat = 32 * ((vmAddr >>> 20) &&& (63 : UInt64)).toNat) := by
+  have h1 : (vmAddr >>> 15).toNat = vmAddr.toNat / 32768 := by
+    simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  have h2 : (vmAddr >>> 32).toNat = vmAddr.toNat / 4294967296 := by
+    simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  have h3 : ((vmAddr >>> 15) >>> 17).toNat = (vmAddr >>> 15).toNat / 131072 := by
+    simp [UInt64.toNat_shiftRight, Nat.shiftRight_eq_div_pow]
+  refine ⟨?_, ?_, (r24_l1_tlb_hash_shift15_mask_exact vmAddr).1⟩
+  · simp only [UInt64.lt_iff_toNat_lt, h1, h2]
+    change vmAddr.toNat / 32768 < 524288 ↔ vmAddr.toNat / 4294967296 < 4
+    omega
+  · apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    change ((vmAddr >>> 15) >>> 17).toNat = (vmAddr >>> 32).toNat
+    rw [h3, h1, h2]
+    omega
 
 end LeanSvmJit.Tier2RceLeafProofs

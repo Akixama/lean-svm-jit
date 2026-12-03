@@ -252,7 +252,8 @@ theorem rce_slow_fallback_preserves_guest_regs {xi : ProdInsn} {st st' : Machine
     Returns `(baseXReg, minOff, span, bias, isWriteHelper, slowTargetOff, nextIdx)`! -/
 def matchRceCheckPreamble (rceROff rceWOff : Nat)
     (insns : Array (Nat × ProdInsn × Nat)) (startIdx : Nat)
-    (specHelpers : Array (Nat × Nat × Bool) := #[]) :
+    (specHelpers : Array (Nat × Nat × Bool) := #[])
+    (rceConstROff rceConstWOff : Nat := 0) :
     Option (X64.Reg × Int × Nat × Int × Bool × Nat × Nat) :=
   -- returns `(baseXReg, minOff, span, bias, isWrite, slowTargetOff, nextIdx)`
   if startIdx + 2 ≥ insns.size then none
@@ -303,6 +304,22 @@ def matchRceCheckPreamble (rceROff rceWOff : Nat)
             | some isW =>
               if jeTgt ≥ 0 && spanU32.toNat < 0x3FFF_FFFF then
                 some (baseXr, minOff, spanU32.toNat + 1, 0, isW, jeTgt.toNat, idx1 + 3)
+              else none
+            | none => none
+          -- 1b. Pass 31B `Rcx`-preserving `mov qword [rbp-48], span_m1; call LBL_RCE_RESOLVE_CONST_{R,W}; je slow`
+          --     Returns `host_ptr(lo_vm) + span_m1` (`bias = -span_m1`) using ONLY `Rax` & `Rdx`!
+          | .storeMemImm64 .rbp (-48) spanI32, (callOff, .callRel32 callRel, callLen), (jeOff, .jccRel32 .e jeRel, jeLen) =>
+            let callTgt : Int := (callOff + callLen : Int) + callRel.toInt
+            let jeTgt : Int := (jeOff + jeLen : Int) + jeRel.toInt
+            let isW? : Option Bool :=
+              if rceConstWOff > 0 && callTgt == (rceConstWOff : Int) then some true
+              else if rceConstROff > 0 && callTgt == (rceConstROff : Int) then some false
+              else none
+            match isW? with
+            | some isW =>
+              if jeTgt ≥ 0 && spanI32.toInt ≥ 0 && spanI32.toInt < 0x3FFF_FFFF then
+                let spM1 := spanI32.toInt.toNat
+                some (baseXr, minOff, spM1 + 1, -(spM1 : Int), isW, jeTgt.toNat, idx1 + 3)
               else none
             | none => none
           | _, _, _ => none
@@ -1638,6 +1655,63 @@ theorem r30_fixed_fast_pre_sub_span_bounds_exact
 theorem r30_fixed_fast_noncanonical_vaddr_falls_back_sound
     (off fastLen : Nat) (hZero : fastLen = 0) :
     ¬(off < fastLen) := by
+  omega
+
+-- ============================================================================
+-- Round 31 Proofs: Global `Rcx == host_r10` Pinning Across Basic Blocks &
+-- `Rcx`-Preserving `LBL_RCE_RESOLVE_CONST_{R,W}` (`[rbp-48] = span_m1`)
+-- ============================================================================
+
+/-- **Round 31 Theorem 1 (`r31a_global_rcx_host_r10_push_exit_exact`):**
+    Soundness of global `Rcx == host_r10` pinning across `PUSH` / `EXIT` / `stack_bias`
+    materialization (`global_rcx_r10 = true`, `use_host_r10 = true`):
+    1. Starting from `rcx0 = vmR10 + stackBias` (canonical `host_r10`), a `PUSH` adds `frameSize`
+       in-register (`add rcx, frame`) yielding `(vmR10 + frameSize) + stackBias`, and a matching
+       `EXIT` subtracts `frameSize` (`sub rcx, frame`) recovering exact `rcx0`.
+    2. Materializing guest `r10` via `mov tmp, rcx; sub tmp, [r15 + CTX_STACK_BIAS_OFF]` yields
+       exact `vmR10` (after any push depth `d`, `rcx - stackBias = vmR10 + d * frameSize`),
+       matching the former `[rbp - 48]` memory-backed protocol with zero `[rbp - 48]` reload. -/
+theorem r31a_global_rcx_host_r10_push_exit_exact
+    (vmR10 stackBias frameSize depth : Nat) :
+    let rcxAtDepth : Nat := (vmR10 + depth * frameSize) + stackBias
+    let rcxAfterPush : Nat := rcxAtDepth + frameSize
+    let rcxAfterExit : Nat := rcxAfterPush - frameSize
+    (rcxAfterPush = (vmR10 + (depth + 1) * frameSize) + stackBias) ∧
+    (rcxAfterExit = rcxAtDepth) ∧
+    (rcxAtDepth - stackBias = vmR10 + depth * frameSize) ∧
+    (rcxAfterPush - stackBias = vmR10 + (depth + 1) * frameSize) := by
+  dsimp only
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · have hMul : (depth + 1) * frameSize = depth * frameSize + frameSize := Nat.succ_mul depth frameSize
+    omega
+  · omega
+  · omega
+  · have hMul : (depth + 1) * frameSize = depth * frameSize + frameSize := Nat.succ_mul depth frameSize
+    omega
+
+/-- **Round 31 Theorem 2 (`r31b_rce_const_rbp48_shifted_ptr_bounds_exact`):**
+    Soundness of `LBL_RCE_RESOLVE_CONST_{R,W}` (Pass 31B):
+    Passing constant `spanM1` in `[rbp - 48]` and computing `endOff = off + spanM1`,
+    checking `endOff < len` (fixed-region or L1 TLB), and returning `shiftedPtr = hostPtr + endOff`
+    using ONLY `Rax` & `Rdx` (preserving `Rcx == host_r10` with zero push/pop!):
+    1. `off + spanM1 < len ↔ off + (spanM1 + 1) ≤ len` (exact inclusive span bounds).
+    2. For every covered access at offset `delta` with width `w ≥ 1` (`delta + w ≤ spanM1 + 1`),
+       the emitted x86-64 displacement `disp = delta - spanM1` satisfies:
+       `shiftedPtr + disp = hostPtr + off + delta` and `off + delta + w ≤ len` (zero OOB!).
+    3. For fixed-region hits (`va < 4 * 2^32`, `spanM1 < 2^30`), `off + spanM1 < 2^33 < 2^64`
+       is strictly wrap-free! -/
+theorem r31b_rce_const_rbp48_shifted_ptr_bounds_exact
+    (off len spanM1 hostPtr delta w : Nat)
+    (hOff : off < 4294967296) (hSpan : spanM1 ≤ 1073741822)
+    (hDelta : delta + w ≤ spanM1 + 1) (hw : 1 ≤ w) :
+    let endOff : Nat := off + spanM1
+    let shiftedPtr : Int := (hostPtr + endOff : Nat)
+    let disp : Int := (delta : Int) - (spanM1 : Int)
+    (endOff < 8589934592) ∧
+    (endOff < len ↔ off + (spanM1 + 1) ≤ len) ∧
+    (shiftedPtr + disp = ((hostPtr + off + delta : Nat) : Int)) ∧
+    (endOff < len → off + delta + w ≤ len) := by
+  dsimp only
   omega
 
 end LeanSvmJit.Tier2RceLeafProofs

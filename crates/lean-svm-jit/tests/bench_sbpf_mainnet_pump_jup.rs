@@ -1385,6 +1385,8 @@ fn verify_and_report(label: &str, name: &str) {
         "LOOP_RESOLVE",
         "RCE_RESOLVE_R",
         "RCE_RESOLVE_W",
+        "RCE_RESOLVE_CONST_R",
+        "RCE_RESOLVE_CONST_W",
         "RCE_R_7",
         "RCE_R_11",
         "RCE_R_15",

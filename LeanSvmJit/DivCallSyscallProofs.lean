@@ -813,6 +813,9 @@ structure ExtHelperOffsets where
   trapCallOutside : Nat := 0
   /-- Pass 20A specialized `Rcx`-preserving RCE helper offsets: `(helperOff, spanM1, isWrite)`. -/
   rceSpecHelpers  : Array (Nat × Nat × Bool) := #[]
+  /-- Pass 31B `Rcx`-preserving constant-span RCE helper offsets (`[rbp-48] = span_m1`). -/
+  rceConstR       : Nat := 0
+  rceConstW       : Nat := 0
   deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- Parse `ExtHelperOffsets` from `art.helpers : Array (String × Nat)`. -/
@@ -835,6 +838,8 @@ def parseExtHelpers (helpers : Array (String × Nat)) : ExtHelperOffsets := Id.r
     else if name == "push_r6r7r8" then h := { h with pushR6R7R8 := off }
     else if name == "trap_unsupported" then h := { h with trapUnsupported := off }
     else if name == "trap_call_outside" then h := { h with trapCallOutside := off }
+    else if name == "rce_const_r" then h := { h with rceConstR := off }
+    else if name == "rce_const_w" then h := { h with rceConstW := off }
     else if name.startsWith "rce_r_" then
       if let some n := (name.drop 6).toNat? then
         specs := specs.push (off, n, false)
@@ -1021,28 +1026,61 @@ private def matchSdiv32Core (eh : ExtHelperOffsets) (decArr : Array DecItem)
     | _, _, _, _, _, _, _, _, _, _, _, _ => none
   else none
 
-/-- Skip `emit_read_vm_reg` + move into `rcx` for register-divisor / register-shift ops. -/
+/-- Skip optional Pass 31A `store64 [rbp-48], rcx` + `emit_read_vm_reg` + move into `rcx`
+    for register-divisor / register-shift ops. Returns `(nextXi, savedRcx)`. -/
 private def matchLoadSrcIntoRcx (decArr : Array DecItem) (xi endIdx : Nat)
-    (src : Nat) (is32 : Bool) : Option Nat :=
+    (src : Nat) (is32 : Bool) : Option (Nat × Bool) :=
   if src == 10 then
-    if xi + 1 < endIdx && decArr[xi]!.2.1 == .load64 .rcx .rbp (-48) then
-      match decArr[xi + 1]!.2.1 with
-      | .subRegMem64 .rcx .r15 _ =>
-        let k := xi + 2
-        if is32 && k < endIdx && decArr[k]!.2.1 == .movRR32 .rcx .rcx then some (k + 1)
-        else some k
-      | _ => some (xi + 1)
-    else none
+    -- Pass 31A `emit_read_vm_reg(..., Rdx)` + `store64 [rbp-48], rcx` + `mov rcx/ecx, rdx/edx`
+    let tryRdxPath : Option (Nat × Bool) :=
+      if xi + 2 < endIdx && (decArr[xi]!.2.1 == .movRR64 .rdx .rcx || decArr[xi]!.2.1 == .load64 .rdx .rbp (-48)) then
+        let k1 := match decArr[xi + 1]!.2.1 with
+          | .subRegMem64 .rdx .r15 _ => xi + 2
+          | _ => xi + 1
+        let (k2, saved) :=
+          if k1 < endIdx && decArr[k1]!.2.1 == .store64 .rbp .rcx (-48) then (k1 + 1, true)
+          else (k1, false)
+        if k2 < endIdx && ((is32 && decArr[k2]!.2.1 == .movRR32 .rcx .rdx) || (!is32 && decArr[k2]!.2.1 == .movRR64 .rcx .rdx)) then
+          some (k2 + 1, saved)
+        else none
+      else none
+    match tryRdxPath with
+    | some r => some r
+    | none =>
+      -- Pass 31A variable-shift `src == 10`: `store64 [rbp-48], rcx; subRegMem64 rcx, [r15+bias]`
+      if xi + 1 < endIdx && decArr[xi]!.2.1 == .store64 .rbp .rcx (-48) then
+        match decArr[xi + 1]!.2.1 with
+        | .subRegMem64 .rcx .r15 _ => some (xi + 2, true)
+        | _ => none
+      else if xi < endIdx && decArr[xi]!.2.1 == .load64 .rcx .rbp (-48) then
+        if xi + 1 < endIdx then
+          match decArr[xi + 1]!.2.1 with
+          | .subRegMem64 .rcx .r15 _ =>
+            let k := xi + 2
+            if is32 && k < endIdx && decArr[k]!.2.1 == .movRR32 .rcx .rcx then some (k + 1, false)
+            else some (k, false)
+          | _ => some (xi + 1, false)
+        else some (xi + 1, false)
+      else none
   else
     match sbpfGuestReg? src with
     | none => none
     | some xs =>
-      if xi < endIdx then
-        let insn := decArr[xi]!.2.1
-        if is32 && insn == .movRR32 .rcx xs then some (xi + 1)
-        else if !is32 && insn == .movRR64 .rcx xs then some (xi + 1)
+      let (k, saved) :=
+        if xi < endIdx && decArr[xi]!.2.1 == .store64 .rbp .rcx (-48) then (xi + 1, true)
+        else (xi, false)
+      if k < endIdx then
+        let insn := decArr[k]!.2.1
+        if is32 && insn == .movRR32 .rcx xs then some (k + 1, saved)
+        else if !is32 && insn == .movRR64 .rcx xs then some (k + 1, saved)
         else none
       else none
+
+/-- Require matching trailing `load64 rcx, [rbp-48]` iff `savedRcx == true`. -/
+private def finishRcxRestore (decArr : Array DecItem) (nx endIdx : Nat) (savedRcx : Bool) : Option Nat :=
+  if !savedRcx then some nx
+  else if nx < endIdx && decArr[nx]!.2.1 == .load64 .rcx .rbp (-48) then some (nx + 1)
+  else none
 
 /-- Validate a single sBPF Div/Mod instruction against decoded x86-64 starting at `xi`.
     Returns `Except.ok (some nextXi)` on exact verified match, `Except.ok none` if `sb` is
@@ -1055,7 +1093,7 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
   match sb with
   | .alu64Reg op dst src =>
     let some xd := sbpfGuestReg? dst.toNat | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} invalid dst r{dst.toNat}"
-    let some k := matchLoadSrcIntoRcx decArr xi endIdx src.toNat false
+    let some (k, savedRcx) := matchLoadSrcIntoRcx decArr xi endIdx src.toNat false
       | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} missing divisor load into rcx for {repr sb}"
     let res :=
       match op with
@@ -1064,12 +1102,12 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
       | .sdiv => matchSdiv64Core eh decArr k endIdx xd false
       | .smod => matchSdiv64Core eh decArr k endIdx xd true
       | _     => none
-    match res with
+    match res >>= (fun nx => finishRcxRestore decArr nx endIdx savedRcx) with
     | some nx => return some nx
     | none => throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid or unguarded 64-bit div/mod sequence for {repr sb}"
   | .alu32Reg op dst src =>
     let some xd := sbpfGuestReg? dst.toNat | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} invalid dst r{dst.toNat}"
-    let some k := matchLoadSrcIntoRcx decArr xi endIdx src.toNat true
+    let some (k, savedRcx) := matchLoadSrcIntoRcx decArr xi endIdx src.toNat true
       | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} missing 32-bit divisor load into ecx for {repr sb}"
     let res :=
       match op with
@@ -1078,18 +1116,22 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
       | .sdiv => matchSdiv32Core eh decArr k endIdx xd false
       | .smod => matchSdiv32Core eh decArr k endIdx xd true
       | _     => none
-    match res with
+    match res >>= (fun nx => finishRcxRestore decArr nx endIdx savedRcx) with
     | some nx => return some nx
     | none => throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid or unguarded 32-bit div/mod sequence for {repr sb}"
   | .alu64Imm op dst imm =>
     let some xd := sbpfGuestReg? dst.toNat | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} invalid dst r{dst.toNat}"
+    let (xi0, savedRcx) :=
+      if xi < endIdx && decArr[xi]!.2.1 == .store64 .rbp .rcx (-48) then (xi + 1, true)
+      else (xi, false)
     match op with
     | .div | .mod =>
       let isMod := op == .mod
       let d : UInt64 := if ver.enablePqr then imm.toUInt32.toUInt64 else sext32To64 imm
       if d == 0 then
-        if xi < endIdx && (decArr[xi]!.2.1 == .movImm32 .rcx 0 || decArr[xi]!.2.1 == .xorRR32 .rcx .rcx) then
-          if let some nx := matchUdiv64Core eh decArr (xi + 1) endIdx xd isMod then return some nx
+        if xi0 < endIdx && (decArr[xi0]!.2.1 == .movImm32 .rcx 0 || decArr[xi0]!.2.1 == .xorRR32 .rcx .rcx) then
+          if let some nx := matchUdiv64Core eh decArr (xi0 + 1) endIdx xd isMod >>= (fun n => finishRcxRestore decArr n endIdx savedRcx) then
+            return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} div/mod by 0 immediate missing trap guard"
       else if d == 1 then
         if isMod then
@@ -1104,12 +1146,12 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
           if isMod && d.toNat - 1 ≤ 2147483647 && xi < endIdx &&
              decArr[xi]!.2.1 == .andImm64 xd (Int32.ofInt ((d.toNat - 1 : Nat) : Int)) then
             return some (xi + 1)
-        if xi + 5 ≤ endIdx then
-          let i0 := decArr[xi]!.2.1
-          let i1 := decArr[xi + 1]!.2.1
-          let i2 := decArr[xi + 2]!.2.1
-          let i3 := decArr[xi + 3]!.2.1
-          let i4 := decArr[xi + 4]!.2.1
+        if xi0 + 5 ≤ endIdx then
+          let i0 := decArr[xi0]!.2.1
+          let i1 := decArr[xi0 + 1]!.2.1
+          let i2 := decArr[xi0 + 2]!.2.1
+          let i3 := decArr[xi0 + 3]!.2.1
+          let i4 := decArr[xi0 + 4]!.2.1
           let resReg := if isMod then X64.Reg.rdx else X64.Reg.rax
           let loadOk := match i0 with
             | .movImm64 .rcx v => v == d
@@ -1117,13 +1159,15 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
             | _ => false
           if loadOk && i1 == .movRR64 .rax xd && i2 == .xorRR32 .rdx .rdx &&
              i3 == .div64 .rcx && i4 == .movRR64 xd resReg then
-            return some (xi + 5)
+            if let some nx := finishRcxRestore decArr (xi0 + 5) endIdx savedRcx then
+              return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid udiv64/umod64 imm={d.toNat}"
     | .sdiv | .smod =>
       let isMod := op == .smod
       if imm == 0 || imm == -1 then
-        if xi < endIdx && decArr[xi]!.2.1 == .movImm64 .rcx (sext32To64 imm) then
-          if let some nx := matchSdiv64Core eh decArr (xi + 1) endIdx xd isMod then return some nx
+        if xi0 < endIdx && decArr[xi0]!.2.1 == .movImm64 .rcx (sext32To64 imm) then
+          if let some nx := matchSdiv64Core eh decArr (xi0 + 1) endIdx xd isMod >>= (fun n => finishRcxRestore decArr n endIdx savedRcx) then
+            return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} sdiv64/smod64 imm={imm.toInt} missing trap guard"
       else if imm == 1 then
         if isMod then
@@ -1132,12 +1176,12 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
         else
           return some xi
       else
-        if xi + 5 ≤ endIdx then
-          let i0 := decArr[xi]!.2.1
-          let i1 := decArr[xi + 1]!.2.1
-          let i2 := decArr[xi + 2]!.2.1
-          let i3 := decArr[xi + 3]!.2.1
-          let i4 := decArr[xi + 4]!.2.1
+        if xi0 + 5 ≤ endIdx then
+          let i0 := decArr[xi0]!.2.1
+          let i1 := decArr[xi0 + 1]!.2.1
+          let i2 := decArr[xi0 + 2]!.2.1
+          let i3 := decArr[xi0 + 3]!.2.1
+          let i4 := decArr[xi0 + 4]!.2.1
           let resReg := if isMod then X64.Reg.rdx else X64.Reg.rax
           let loadOk := match i0 with
             | .movImm64 .rcx v => v == sext32To64 imm
@@ -1145,18 +1189,23 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
             | _ => false
           if loadOk && i1 == .movRR64 .rax xd && i2 == .cqo &&
              i3 == .idiv64 .rcx && i4 == .movRR64 xd resReg then
-            return some (xi + 5)
+            if let some nx := finishRcxRestore decArr (xi0 + 5) endIdx savedRcx then
+              return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid sdiv64/smod64 imm={imm.toInt}"
     | _ => return none
   | .alu32Imm op dst imm =>
     let some xd := sbpfGuestReg? dst.toNat | throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} invalid dst r{dst.toNat}"
+    let (xi0, savedRcx) :=
+      if xi < endIdx && decArr[xi]!.2.1 == .store64 .rbp .rcx (-48) then (xi + 1, true)
+      else (xi, false)
     match op with
     | .div | .mod =>
       let isMod := op == .mod
       let d32 : UInt32 := imm.toUInt32
       if d32 == 0 then
-        if xi < endIdx && (decArr[xi]!.2.1 == .movImm32 .rcx 0 || decArr[xi]!.2.1 == .xorRR32 .rcx .rcx) then
-          if let some nx := matchUdiv32Core eh decArr (xi + 1) endIdx xd isMod then return some nx
+        if xi0 < endIdx && (decArr[xi0]!.2.1 == .movImm32 .rcx 0 || decArr[xi0]!.2.1 == .xorRR32 .rcx .rcx) then
+          if let some nx := matchUdiv32Core eh decArr (xi0 + 1) endIdx xd isMod >>= (fun n => finishRcxRestore decArr n endIdx savedRcx) then
+            return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} udiv32/umod32 by 0 missing trap guard"
       else if d32 == 1 then
         if isMod then
@@ -1172,22 +1221,24 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
           if isMod && xi < endIdx &&
              decArr[xi]!.2.1 == .andImm32 xd (Int32.ofUInt32 (d32 - 1)) then
             return some (xi + 1)
-        if xi + 5 ≤ endIdx then
-          let i0 := decArr[xi]!.2.1
-          let i1 := decArr[xi + 1]!.2.1
-          let i2 := decArr[xi + 2]!.2.1
-          let i3 := decArr[xi + 3]!.2.1
-          let i4 := decArr[xi + 4]!.2.1
+        if xi0 + 5 ≤ endIdx then
+          let i0 := decArr[xi0]!.2.1
+          let i1 := decArr[xi0 + 1]!.2.1
+          let i2 := decArr[xi0 + 2]!.2.1
+          let i3 := decArr[xi0 + 3]!.2.1
+          let i4 := decArr[xi0 + 4]!.2.1
           let resReg := if isMod then X64.Reg.rdx else X64.Reg.rax
           if i0 == .movImm32 .rcx d32 && i1 == .movRR32 .rax xd && i2 == .xorRR32 .rdx .rdx &&
              i3 == .div32 .rcx && i4 == .movRR32 xd resReg then
-            return some (xi + 5)
+            if let some nx := finishRcxRestore decArr (xi0 + 5) endIdx savedRcx then
+              return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid udiv32/umod32 imm={d32.toNat}"
     | .sdiv | .smod =>
       let isMod := op == .smod
       if imm == 0 || imm == -1 then
-        if xi < endIdx && decArr[xi]!.2.1 == .movImm32 .rcx imm.toUInt32 then
-          if let some nx := matchSdiv32Core eh decArr (xi + 1) endIdx xd isMod then return some nx
+        if xi0 < endIdx && decArr[xi0]!.2.1 == .movImm32 .rcx imm.toUInt32 then
+          if let some nx := matchSdiv32Core eh decArr (xi0 + 1) endIdx xd isMod >>= (fun n => finishRcxRestore decArr n endIdx savedRcx) then
+            return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} sdiv32/smod32 imm={imm.toInt} missing trap guard"
       else if imm == 1 then
         if isMod then
@@ -1197,16 +1248,17 @@ def validateDivModInsn (blkIdx bo sp : Nat) (ver : Sbpf.Version) (eh : ExtHelper
           if xi < endIdx && decArr[xi]!.2.1 == .movRR32 xd xd then return some (xi + 1)
           throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} sdiv32 by 1 expected mov32"
       else
-        if xi + 5 ≤ endIdx then
-          let i0 := decArr[xi]!.2.1
-          let i1 := decArr[xi + 1]!.2.1
-          let i2 := decArr[xi + 2]!.2.1
-          let i3 := decArr[xi + 3]!.2.1
-          let i4 := decArr[xi + 4]!.2.1
+        if xi0 + 5 ≤ endIdx then
+          let i0 := decArr[xi0]!.2.1
+          let i1 := decArr[xi0 + 1]!.2.1
+          let i2 := decArr[xi0 + 2]!.2.1
+          let i3 := decArr[xi0 + 3]!.2.1
+          let i4 := decArr[xi0 + 4]!.2.1
           let resReg := if isMod then X64.Reg.rdx else X64.Reg.rax
           if i0 == .movImm32 .rcx imm.toUInt32 && i1 == .movRR32 .rax xd && i2 == .cdq &&
              i3 == .idiv32 .rcx && i4 == .movRR32 xd resReg then
-            return some (xi + 5)
+            if let some nx := finishRcxRestore decArr (xi0 + 5) endIdx savedRcx then
+              return some nx
         throw s!"ERR_DIVMOD: block[{blkIdx}] bo={bo} sp={sp} off={errPos} invalid sdiv32/smod32 imm={imm.toInt}"
     | _ => return none
   | _ => return none
@@ -1243,14 +1295,14 @@ def matchExtAluInsn (sb : Sbpf.Insn) (decArr : Array DecItem) (xi endIdx : Nat) 
       | .lsh | .rsh | .arsh =>
         match matchLoadSrcIntoRcx decArr xi endIdx src.toNat false with
         | none => none
-        | some k =>
+        | some (k, savedRcx) =>
           if k < endIdx then
             let ok := match op, decArr[k]!.2.1 with
               | .lsh, .shlCl64 d => d == xd
               | .rsh, .shrCl64 d => d == xd
               | .arsh, .sarCl64 d => d == xd
               | _, _ => false
-            if ok then some (k + 1) else none
+            if ok then finishRcxRestore decArr (k + 1) endIdx savedRcx else none
           else none
       | .uhmul | .shmul =>
         if src.toNat == 10 then none
@@ -1275,32 +1327,35 @@ def matchExtAluInsn (sb : Sbpf.Insn) (decArr : Array DecItem) (xi endIdx : Nat) 
       | .lsh | .rsh | .arsh =>
         match matchLoadSrcIntoRcx decArr xi endIdx src.toNat false with
         | none => none
-        | some k =>
+        | some (k, savedRcx) =>
           if k < endIdx then
             let ok := match op, decArr[k]!.2.1 with
               | .lsh, .shlCl32 d => d == xd
               | .rsh, .shrCl32 d => d == xd
               | .arsh, .sarCl32 d => d == xd
               | _, _ => false
-            if ok then some (k + 1) else none
+            if ok then finishRcxRestore decArr (k + 1) endIdx savedRcx else none
           else none
       | _ => none
   | .alu64Imm op dst imm =>
     match sbpfGuestReg? dst.toNat with
     | none => none
     | some xd =>
+      let (xi0, savedRcx) :=
+        if xi < endIdx && decArr[xi]!.2.1 == .store64 .rbp .rcx (-48) then (xi + 1, true)
+        else (xi, false)
       match op with
       | .uhmul =>
-        if xi + 3 < endIdx && decArr[xi]!.2.1 == .movRR64 .rax xd &&
-           decArr[xi + 1]!.2.1 == .movImm32 .rcx imm.toUInt32 &&
-           decArr[xi + 2]!.2.1 == .mul64 .rcx && decArr[xi + 3]!.2.1 == .movRR64 xd .rdx then
-          some (xi + 4)
+        if xi0 + 3 < endIdx && decArr[xi0]!.2.1 == .movRR64 .rax xd &&
+           decArr[xi0 + 1]!.2.1 == .movImm32 .rcx imm.toUInt32 &&
+           decArr[xi0 + 2]!.2.1 == .mul64 .rcx && decArr[xi0 + 3]!.2.1 == .movRR64 xd .rdx then
+          finishRcxRestore decArr (xi0 + 4) endIdx savedRcx
         else none
       | .shmul =>
-        if xi + 3 < endIdx && decArr[xi]!.2.1 == .movRR64 .rax xd &&
-           decArr[xi + 1]!.2.1 == .movImm64 .rcx (sext32To64 imm) &&
-           decArr[xi + 2]!.2.1 == .imul64 .rcx && decArr[xi + 3]!.2.1 == .movRR64 xd .rdx then
-          some (xi + 4)
+        if xi0 + 3 < endIdx && decArr[xi0]!.2.1 == .movRR64 .rax xd &&
+           decArr[xi0 + 1]!.2.1 == .movImm64 .rcx (sext32To64 imm) &&
+           decArr[xi0 + 2]!.2.1 == .imul64 .rcx && decArr[xi0 + 3]!.2.1 == .movRR64 xd .rdx then
+          finishRcxRestore decArr (xi0 + 4) endIdx savedRcx
         else none
       | _ => none
   | _ => none
@@ -1340,7 +1395,8 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
     | .movImm64 .rax _ | .movImm32 .rax _ | .xorRR32 .rax .rax => true
     | _ => false
   match pi, ci with
-  | .movImm32 .rcx passedPc, .callRel32 rel =>
+  | .movImm32 .rcx passedPc, .callRel32 rel
+  | .movImm32 .rdx passedPc, .callRel32 rel =>
     if !isRaxPayload mi then
       if eh.syscall != 0 && callTargetsHelper cOff cLen rel eh.syscall then
         throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call to LBL_SYSCALL_HELPER missing rax payload setup"
@@ -1350,7 +1406,8 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
     if passedPc.toNat != lastPc then
       throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={pOff} syscall passed pc={passedPc.toNat} != expected pc={lastPc}"
     return some (tEnd - 3)
-  | .xorRR32 .rcx .rcx, .callRel32 rel =>
+  | .xorRR32 .rcx .rcx, .callRel32 rel
+  | .xorRR32 .rdx .rdx, .callRel32 rel =>
     if !isRaxPayload mi then
       if eh.syscall != 0 && callTargetsHelper cOff cLen rel eh.syscall then
         throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call to LBL_SYSCALL_HELPER missing rax payload setup"
@@ -1362,7 +1419,7 @@ private def matchSyscallTerm (blkIdx bo sp lastPc : Nat) (eh : ExtHelperOffsets)
     return some (tEnd - 3)
   | _, .callRel32 rel =>
     if eh.syscall != 0 && callTargetsHelper cOff cLen rel eh.syscall then
-      throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call to LBL_SYSCALL_HELPER missing mov ecx, {lastPc} setup"
+      throw s!"ERR_SYSCALL_ABI: block[{blkIdx}] bo={bo} sp={sp} off={cOff} call to LBL_SYSCALL_HELPER missing mov edx/ecx, {lastPc} setup"
     return none
   | _, _ => return none
 
@@ -1499,15 +1556,16 @@ private def matchCallRegTerm (blkIdx bo sp lastPc : Nat) (reg : Sbpf.Reg)
   match si with
   | .store64 .r15 xr 3352 =>
     if reg.toNat == 10 then
-      if xr != .rcx then
-        throw s!"ERR_CALL_REG: block[{blkIdx}] bo={bo} sp={sp} off={sOff} callx r10 expected store of rcx, got {repr xr}"
+      if xr != .rcx && xr != .rdx then
+        throw s!"ERR_CALL_REG: block[{blkIdx}] bo={bo} sp={sp} off={sOff} callx r10 expected store of rdx/rcx, got {repr xr}"
       let mut startIdx := tEnd - 3
       if startIdx > 0 && decArr[startIdx - 1]!.1 ≥ bodyStart then
         match decArr[startIdx - 1]!.2.1 with
-        | .subRegMem64 .rcx .r15 _ => startIdx := startIdx - 1
+        | .subRegMem64 r .r15 _ => if r == xr then startIdx := startIdx - 1
         | _ => pure ()
       if startIdx > 0 && decArr[startIdx - 1]!.1 ≥ bodyStart &&
-         decArr[startIdx - 1]!.2.1 == .load64 .rcx .rbp (-48) then
+         (decArr[startIdx - 1]!.2.1 == .load64 xr .rbp (-48) ||
+          (xr == .rdx && decArr[startIdx - 1]!.2.1 == .movRR64 .rdx .rcx)) then
         startIdx := startIdx - 1
       return some startIdx
     else
@@ -1541,25 +1599,26 @@ def validateExitEpilogue (blkIdx bo sp lastPc stackFrameSize : Nat) (ver : Sbpf.
     let mut hasFpLoad := false
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart then
       match decArr[k - 1]!.2.1 with
-      | .subMemImm64 .rbp (-48) fs =>
+      | .subMemImm64 .rbp (-48) fs | .subImm64 .rcx fs =>
         if !ver.manualStackFrameBump && fs.toInt == (stackFrameSize : Int) then
           hasR10Sub := true; k := k - 1
       | _ => pure ()
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
         (decArr[k - 1]!.2.1 == .load64 .r13 .rcx (-32) ||
-         match decArr[k - 1]!.2.1 with | .loadSib64 .r13 .r15 .rcx _ => true | _ => false) then
+         match decArr[k - 1]!.2.1 with | .loadSib64 .r13 .r15 .rcx _ | .loadSib64 .r13 .r15 .rdx _ => true | _ => false) then
       hasR13Load := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
         (decArr[k - 1]!.2.1 == .load64 .r12 .rcx (-40) ||
-         match decArr[k - 1]!.2.1 with | .loadSib64 .r12 .r15 .rcx _ => true | _ => false) then
+         match decArr[k - 1]!.2.1 with | .loadSib64 .r12 .r15 .rcx _ | .loadSib64 .r12 .r15 .rdx _ => true | _ => false) then
       hasR12Load := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
         (decArr[k - 1]!.2.1 == .load64 .rbx .rcx (-48) ||
-         match decArr[k - 1]!.2.1 with | .loadSib64 .rbx .r15 .rcx _ => true | _ => false) then
+         match decArr[k - 1]!.2.1 with | .loadSib64 .rbx .r15 .rcx _ | .loadSib64 .rbx .r15 .rdx _ => true | _ => false) then
       hasRbxLoad := true; k := k - 1
     if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .subMemImm64 .r15 3376 48 then
       hasFpSub := true; k := k - 1
-    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart && decArr[k - 1]!.2.1 == .load64 .rcx .r15 3376 then
+    if k > 0 && decArr[k - 1]!.1 ≥ bodyStart &&
+        (decArr[k - 1]!.2.1 == .load64 .rcx .r15 3376 || decArr[k - 1]!.2.1 == .load64 .rdx .r15 3376) then
       hasFpLoad := true; k := k - 1
     let proto : FrameProtocol :=
       if hasR13Load then .r6r7r8

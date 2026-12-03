@@ -906,7 +906,7 @@ fn negative_mutation_8_tier2_rce_oob_span_and_missing_write_check() {
     assert!(!ok_sc && err_sc.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for spec RCE missing write check, got ok={ok_sc} err='{err_sc}'");
     println!("[Mutation 8b-spec / Tier 2 Spec RCE Missing Write/CoW Check CAUGHT] {err_sc}");
 
-    // Part B: Generic `LBL_RCE_RESOLVE_W` (`[r1+0]` load + `[r1+12]` store, span = 20, span-1 = 19):
+    // Part B: Pass 31B `LBL_RCE_RESOLVE_CONST_W` on v0 (`global_rcx_r10 = true`, `[r1+0]` load + `[r1+12]` store, span = 20, span-1 = 19):
     let text = assemble(&[
         insn(0x79, 0, 1, 0, 0),     // pc 0: ldxdw r0, [r1+0]
         insn(0x7b, 1, 2, 12, 0),    // pc 1: stxdw [r1+12], r2
@@ -914,57 +914,97 @@ fn negative_mutation_8_tier2_rce_oob_span_and_missing_write_check() {
         insn(0x95, 0, 0, 0, 0),     // pc 3: exit
     ]);
     let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
-        .expect("compile tier2 generic rce");
+        .expect("compile tier2 const rce");
     let art = prog.export_validation_artifact(&text).expect("export");
     let (ok1, stdout1, err1) = run_lean_validator(&art);
-    assert!(ok1, "baseline generic RCE must pass: {err1}");
-    assert!(stdout1.contains("t2_rce=1/1"), "expected generic RCE window verified, got: {stdout1}");
+    assert!(ok1, "baseline const RCE must pass: {err1}");
+    assert!(stdout1.contains("t2_rce=1/1"), "expected const RCE window verified, got: {stdout1}");
 
     let blocks = parse_artifact_blocks(&art);
     let &(b0_off, _, _) = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0");
     let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
 
-    // 8a-gen: Off-by-one RCE span mutation: `mov edx, 19` -> `mov edx, 18`!
+    // 8a-const: Off-by-one RCE span mutation: `mov qword [rbp-48], 19` (disp8 or disp32) -> `18`!
     let mut x64_span = orig_x64.clone();
     let mut patched_span = false;
-    for pos in (b0_off + 10)..x64_span.len().saturating_sub(5) {
-        if x64_span[pos] == 0xBA && &x64_span[pos + 1..pos + 5] == &19u32.to_le_bytes() {
-            x64_span[pos + 1..pos + 5].copy_from_slice(&18u32.to_le_bytes());
+    for pos in (b0_off + 10)..x64_span.len().saturating_sub(8) {
+        if x64_span[pos..pos + 4] == [0x48, 0xC7, 0x45, 0xD0]
+            && &x64_span[pos + 4..pos + 8] == &19u32.to_le_bytes()
+        {
+            x64_span[pos + 4..pos + 8].copy_from_slice(&18u32.to_le_bytes());
+            patched_span = true;
+            break;
+        }
+        if pos + 11 <= x64_span.len()
+            && x64_span[pos..pos + 7] == [0x48, 0xC7, 0x85, 0xD0, 0xFF, 0xFF, 0xFF]
+            && &x64_span[pos + 7..pos + 11] == &19u32.to_le_bytes()
+        {
+            x64_span[pos + 7..pos + 11].copy_from_slice(&18u32.to_le_bytes());
             patched_span = true;
             break;
         }
     }
-    assert!(patched_span, "failed to locate `mov edx, 19` (span-1) RCE immediate");
+    assert!(patched_span, "failed to locate `mov qword [rbp-48], 19` (span-1) RCE immediate");
     let mut_span = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_span)), 1);
     let (ok_s, _, err_s) = run_lean_validator(&mut_span);
-    assert!(!ok_s && err_s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for off-by-one span, got ok={ok_s} err='{err_s}'");
-    println!("[Mutation 8a / Tier 2 RCE Off-By-One Span CAUGHT] {err_s}");
+    assert!(!ok_s && err_s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for off-by-one const span, got ok={ok_s} err='{err_s}'");
+    println!("[Mutation 8a / Tier 2 Const RCE Off-By-One Span CAUGHT] {err_s}");
 
-    // 8b-gen: Missing CoW write check mutation: redirect `call LBL_RCE_RESOLVE_W` -> `call LBL_RCE_RESOLVE_R`!
-    let helpers_str = parse_artifact_field(&art, "helpers");
-    let h_nums: Vec<i64> = helpers_str.split(',').map(|s| s.parse().unwrap()).collect();
-    let rce_r = h_nums[8];
-    let rce_w = h_nums[9];
-    assert!(rce_r > 0 && rce_w > 0 && rce_r != rce_w);
+    // 8b-const: Missing CoW write check mutation: redirect `call LBL_RCE_RESOLVE_CONST_W` -> `call LBL_RCE_RESOLVE_CONST_R`!
+    let rce_const_r = parse_named_helper(&art, "rce_const_r");
+    let rce_const_w = parse_named_helper(&art, "rce_const_w");
+    assert!(rce_const_r > 0 && rce_const_w > 0 && rce_const_r != rce_const_w);
     let mut x64_cow = orig_x64;
     let mut patched_cow = false;
     for pos in (b0_off + 10)..x64_cow.len().saturating_sub(5) {
         if x64_cow[pos] == 0xE8 {
             let rel = i32::from_le_bytes(x64_cow[pos + 1..pos + 5].try_into().unwrap()) as i64;
-            if (pos as i64) + 5 + rel == rce_w {
-                let bad_rel = (rce_r - ((pos as i64) + 5)) as i32;
+            if (pos as i64) + 5 + rel == rce_const_w {
+                let bad_rel = (rce_const_r - ((pos as i64) + 5)) as i32;
                 x64_cow[pos + 1..pos + 5].copy_from_slice(&bad_rel.to_le_bytes());
                 patched_cow = true;
                 break;
             }
         }
     }
-    assert!(patched_cow, "failed to locate `call LBL_RCE_RESOLVE_W`");
+    assert!(patched_cow, "failed to locate `call LBL_RCE_RESOLVE_CONST_W`");
     let mut_cow = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_cow)), 1);
     let (ok_c, _, err_c) = run_lean_validator(&mut_cow);
-    assert!(!ok_c && err_c.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for missing CoW write check, got ok={ok_c} err='{err_c}'");
-    println!("[Mutation 8b / Tier 2 RCE Missing Write/CoW Check CAUGHT] {err_c}");
+    assert!(!ok_c && err_c.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for const RCE missing write check, got ok={ok_c} err='{err_c}'");
+    println!("[Mutation 8b / Tier 2 Const RCE Missing Write/CoW Check CAUGHT] {err_c}");
+
+    // Part C: Generic `LBL_RCE_RESOLVE_W` on v2 (`!host_r10`, `[r1+0]` load + `[r1+12]` store, span = 20, span-1 = 19):
+    let text_v2 = assemble(&[
+        insn(0x3c, 0, 1, 0, 0),     // pc 0: ldxdw r0, [r1+0] (v2 move_mem_classes)
+        insn(0x9f, 1, 2, 12, 0),    // pc 1: stxdw [r1+12], r2 (v2 move_mem_classes)
+        insn(0x0f, 0, 2, 0, 0),     // pc 2: add64 r0, r2
+        insn(0x95, 0, 0, 0, 0),     // pc 3: exit
+    ]);
+    let prog_v2 = SbpfCompiledProgram::compile_with_mode(cfg_for(Version::V2), &text_v2, 0, false, &|_| false, &|_| None)
+        .expect("compile tier2 generic v2 rce");
+    let art_v2 = prog_v2.export_validation_artifact(&text_v2).expect("export v2");
+    let (ok_v2, stdout_v2, err_v2) = run_lean_validator(&art_v2);
+    assert!(ok_v2, "baseline v2 generic RCE must pass: {err_v2}");
+    assert!(stdout_v2.contains("t2_rce=1/1"), "expected v2 generic RCE window verified, got: {stdout_v2}");
+    let blocks_v2 = parse_artifact_blocks(&art_v2);
+    let &(b0_off_v2, _, _) = blocks_v2.iter().find(|&&(_, sp, _)| sp == 0).expect("v2 block sp=0");
+    let orig_v2 = hex_to_bytes(parse_artifact_field(&art_v2, "x64_hex"));
+    let old_hex_v2 = format!("x64_hex={}", parse_artifact_field(&art_v2, "x64_hex"));
+    let mut x64_v2_span = orig_v2.clone();
+    let mut patched_v2_span = false;
+    for pos in (b0_off_v2 + 10)..x64_v2_span.len().saturating_sub(5) {
+        if x64_v2_span[pos] == 0xBA && &x64_v2_span[pos + 1..pos + 5] == &19u32.to_le_bytes() {
+            x64_v2_span[pos + 1..pos + 5].copy_from_slice(&18u32.to_le_bytes());
+            patched_v2_span = true;
+            break;
+        }
+    }
+    assert!(patched_v2_span, "failed to locate `mov edx, 19` (span-1) in v2 generic RCE");
+    let mut_v2_span = art_v2.replacen(&old_hex_v2, &format!("x64_hex={}", bytes_to_hex(&x64_v2_span)), 1);
+    let (ok_v2s, _, err_v2s) = run_lean_validator(&mut_v2_span);
+    assert!(!ok_v2s && err_v2s.contains("ERR_TIER2_RCE"), "expected ERR_TIER2_RCE for v2 off-by-one span, got ok={ok_v2s} err='{err_v2s}'");
+    println!("[Mutation 8a-v2 / Tier 2 Generic RCE Off-By-One Span CAUGHT] {err_v2s}");
 }
 
 #[test]
@@ -1372,17 +1412,20 @@ fn negative_mutation_14_syscall_wrong_pc_and_wrong_helper_target() {
     let bo0 = blocks.iter().find(|&&(_, sp, _)| sp == 0).expect("block sp=0").0;
     let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
 
-    // 14a: Corrupt `mov ecx, 1` (`B9 01 00 00 00`) -> `mov ecx, 9` (wrong CU-flush / faulting PC!)
+    // 14a: Corrupt `mov edx, 1` (`BA 01 00 00 00`, Pass 31A) or `mov ecx, 1` (`B9 01 00 00 00`) -> `9` (wrong CU-flush / faulting PC!)
     let mut x64_a = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let mut patched_a = false;
     for p in bo0..bo0 + 48 {
-        if p + 5 <= x64_a.len() && x64_a[p..p + 5] == [0xB9, 0x01, 0x00, 0x00, 0x00] {
+        if p + 5 <= x64_a.len()
+            && (x64_a[p..p + 5] == [0xBA, 0x01, 0x00, 0x00, 0x00]
+                || x64_a[p..p + 5] == [0xB9, 0x01, 0x00, 0x00, 0x00])
+        {
             x64_a[p + 1] = 0x09;
             patched_a = true;
             break;
         }
     }
-    assert!(patched_a, "failed to locate `mov ecx, 1` in syscall block");
+    assert!(patched_a, "failed to locate `mov edx/ecx, 1` in syscall block");
     let mutated_a = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_a)), 1);
     let (ok_a, _, err_a) = run_lean_validator(&mutated_a);
     assert!(

@@ -2772,7 +2772,7 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
         eligible := false
   if !eligible || !hasMemOrExt then return (false, false, false)
   for k in [:decArr.size] do
-    if (matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers).isSome then
+    if (matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers eh.rceConstR eh.rceConstW).isSome then
       return (false, false, false)
 
   let mut endIdx := decArr.size
@@ -2796,11 +2796,13 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
           while endIdx > 0 do
             let (mOff, mi, _) := decArr[endIdx - 1]!
             let isEp := match mi with
-              | .subMemImm64 .rbp (-48) _ | .load64 .r13 .rcx (-32)
+              | .subMemImm64 .rbp (-48) _ | .subImm64 .rcx _ | .load64 .r13 .rcx (-32)
               | .load64 .r12 .rcx (-40) | .load64 .rbx .rcx (-48)
               | .loadSib64 .r13 .r15 .rcx _ | .loadSib64 .r12 .r15 .rcx _
-              | .loadSib64 .rbx .r15 .rcx _ | .subMemImm64 .r15 3376 48
-              | .load64 .rcx .r15 3376 => true
+              | .loadSib64 .rbx .r15 .rcx _ | .loadSib64 .r13 .r15 .rdx _
+              | .loadSib64 .r12 .r15 .rdx _ | .loadSib64 .rbx .r15 .rdx _
+              | .subMemImm64 .r15 3376 48
+              | .load64 .rcx .r15 3376 | .load64 .rdx .r15 3376 => true
               | _ => false
             if mOff ≥ bodyStart && isEp then endIdx := endIdx - 1
             else break
@@ -2965,13 +2967,18 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
             let tgt : Int := (cOff + cLen : Int) + rel.toInt
             if h.memHelper true w == 0 || tgt == (h.memHelper true w : Int) then
               let mut sk := k + 1
+              let mut xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
               if src.toNat == 10 then
-                if sk < endIdx && decArr[sk]!.2.1 == .load64 .rcx .rbp (-48) then sk := sk + 1
+                if sk < endIdx && (decArr[sk]!.2.1 == .movRR64 .rdx .rcx || decArr[sk]!.2.1 == .load64 .rdx .rbp (-48)) then
+                  xs? := some X64.Reg.rdx
+                  sk := sk + 1
+                else if sk < endIdx && decArr[sk]!.2.1 == .load64 .rcx .rbp (-48) then
+                  sk := sk + 1
                 if sk < endIdx then
                   match decArr[sk]!.2.1 with
-                  | .subRegMem64 .rcx .r15 _ | .addRegMem64 .rcx .r15 _ => sk := sk + 1
+                  | .subRegMem64 .rcx .r15 _ | .addRegMem64 .rcx .r15 _
+                  | .subRegMem64 .rdx .r15 _ | .addRegMem64 .rdx .r15 _ => sk := sk + 1
                   | _ => pure ()
-              let xs? := if src.toNat == 10 then some X64.Reg.rcx else sbpfRegToX64 src.toNat
               match xs? with
               | some xs =>
                 if sk < endIdx && isExactStoreReg w .rax xs expDisp decArr[sk]!.2.1 then
@@ -3329,10 +3336,10 @@ private def validateTier1MemBlock (ver : Sbpf.Version) (stackFrameSize : Nat)
     inside a read-only `LBL_RCE_RESOLVE_R` window (missing CoW write check!). -/
 private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffsets)
     (eh : ExtHelperOffsets) (decArr : Array DecItem) : Except String Bool := do
-  if h.rceR == 0 && h.rceW == 0 && eh.rceSpecHelpers.isEmpty then return false
+  if h.rceR == 0 && h.rceW == 0 && eh.rceSpecHelpers.isEmpty && eh.rceConstR == 0 && eh.rceConstW == 0 then return false
   let mut foundRce := false
   let mut k : Nat := 0
-  -- `(span, bias, isWrite)`: `bias = 0` for generic `LBL_RCE_RESOLVE_{R,W}`, `bias = -K` for `LBL_RCE_{R,W}_K`!
+  -- `(span, bias, isWrite)`: `bias = 0` for generic `LBL_RCE_RESOLVE_{R,W}`, `bias = -K` for `LBL_RCE_{R,W}_K` & `LBL_RCE_RESOLVE_CONST_{R,W}`!
   let mut activeRax : Option (Nat × Int × Bool) := none
   let mut activeRdx : Option (Nat × Int × Bool) := none
   let mut pushedRax : Option (Nat × Int × Bool) := none
@@ -3341,7 +3348,7 @@ private def checkBlockRceWindows (blkIdx bo sp usedBytes : Nat) (h : HelperOffse
   while k < decArr.size do
     let (ioff, xi, _) := decArr[k]!
     if let some (_, _, span, bias, isW, slowTgt, nextK) :=
-        matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers then
+        matchRceCheckPreamble h.rceR h.rceW decArr k eh.rceSpecHelpers eh.rceConstR eh.rceConstW then
       if span == 0 then
         throw s!"ERR_TIER2_RCE: block[{blkIdx}] bo={bo} sp={sp} off={ioff} RCE check has span=0"
       if slowTgt ≥ usedBytes then
@@ -3644,12 +3651,12 @@ def validateArtifact (art : CompiledArtifact) : Except String ValidationReport :
                           let (mOff, mi, _) := decArr[endIdx - 1]!
                           let isEpilogue : Bool :=
                             match mi with
-                            | .subMemImm64 .rbp (-48) _ => true
-                            | .load64 .r13 .rcx (-32) | .loadSib64 .r13 .r15 .rcx _ => true
-                            | .load64 .r12 .rcx (-40) | .loadSib64 .r12 .r15 .rcx _ => true
-                            | .load64 .rbx .rcx (-48) | .loadSib64 .rbx .r15 .rcx _ => true
+                            | .subMemImm64 .rbp (-48) _ | .subImm64 .rcx _ => true
+                            | .load64 .r13 .rcx (-32) | .loadSib64 .r13 .r15 .rcx _ | .loadSib64 .r13 .r15 .rdx _ => true
+                            | .load64 .r12 .rcx (-40) | .loadSib64 .r12 .r15 .rcx _ | .loadSib64 .r12 .r15 .rdx _ => true
+                            | .load64 .rbx .rcx (-48) | .loadSib64 .rbx .r15 .rcx _ | .loadSib64 .rbx .r15 .rdx _ => true
                             | .subMemImm64 .r15 3376 48 => true
-                            | .load64 .rcx .r15 3376 => true
+                            | .load64 .rcx .r15 3376 | .load64 .rdx .r15 3376 => true
                             | _ => false
                           if mOff ≥ bodyStart && isEpilogue then
                             bodyEnd := mOff; endIdx := endIdx - 1

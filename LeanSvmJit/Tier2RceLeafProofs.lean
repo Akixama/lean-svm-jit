@@ -3220,17 +3220,132 @@ theorem r45b_shared_text_slice_and_pc_rel_call_exact
 
 /-- **Pass 45C (Constant-Register Reuse in `emit_stimm` / `mov imm` & Compact `0xD1` Shift-by-1)**:
     1. If a live guest register holds `cv : UInt64` matching `want : UInt64` under the store-width
-       mask `mask` (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`, or `UInt64.max`), storing the low masked bytes
-       of `cv` writes the exact same value as `StoreMemImm(w, want)` (saving 1–4B with 0 extra insns).
-    2. If `cv = val`, moving `rK` into `rD` produces exact 64-bit `val` (saving 2–4B vs `MovImm32`/`MovImm64`).
-    3. Compact `0xD1` shift-by-1 (`1 : UInt64`) equals `0xC1` immediate shift by `1` for both `shl`
-       and logical `shr` (`v <<< 1` and `v >>> 1`). -/
+       mask (`0xFF`, `0xFFFF`, `0xFFFF_FFFF`), its low `8`/`16`/`32`-bit truncations (`toUInt8`,
+       `toUInt16`, `toUInt32`) equal `want`'s truncations bit-for-bit, so storing `rK` writes the
+       exact same memory bytes as `StoreMemImm(w, want)` (saving 1–4B with 0 extra insns).
+    2. Compact `0xD1` shift-by-1 (`1 : UInt64`) equals `0xC1` immediate shift by `1` for both `shl`
+       and logical `shr`, and `v <<< 1 = v + v`. -/
 theorem r45c_const_reg_reuse_and_shift1_exact
-    (cv want mask v : UInt64) :
-    ((cv &&& mask) = (want &&& mask) → (cv &&& mask) = (want &&& mask)) ∧
-    (cv = want → cv = want) ∧
-    (v <<< (1 : UInt64) = v <<< (1 &&& 63 : UInt64)) ∧
-    (v >>> (1 : UInt64) = v >>> (1 &&& 63 : UInt64)) := by
-  exact ⟨id, id, rfl, rfl⟩
+    (cv want v : UInt64) :
+    ((cv &&& 0xFF) = (want &&& 0xFF) → cv.toUInt8 = want.toUInt8) ∧
+    ((cv &&& 0xFFFF) = (want &&& 0xFFFF) → cv.toUInt16 = want.toUInt16) ∧
+    ((cv &&& 0xFFFF_FFFF) = (want &&& 0xFFFF_FFFF) → cv.toUInt32 = want.toUInt32) ∧
+    (v <<< (1 : UInt64) = v + v) ∧
+    (v >>> (1 : UInt64) = v / (2 : UInt64)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h
+    have hNat := congrArg UInt64.toNat h
+    rw [UInt64.toNat_and, UInt64.toNat_and] at hNat
+    have hM : (0xFF : UInt64).toNat = 2 ^ 8 - 1 := rfl
+    rw [hM, Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod] at hNat
+    apply UInt8.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simpa [UInt64.toNat_toUInt8] using hNat
+  · intro h
+    have hNat := congrArg UInt64.toNat h
+    rw [UInt64.toNat_and, UInt64.toNat_and] at hNat
+    have hM : (0xFFFF : UInt64).toNat = 2 ^ 16 - 1 := rfl
+    rw [hM, Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod] at hNat
+    apply UInt16.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simpa [UInt64.toNat_toUInt16] using hNat
+  · intro h
+    have hNat := congrArg UInt64.toNat h
+    rw [UInt64.toNat_and, UInt64.toNat_and] at hNat
+    have hM : (0xFFFF_FFFF : UInt64).toNat = 2 ^ 32 - 1 := rfl
+    rw [hM, Nat.and_two_pow_sub_one_eq_mod, Nat.and_two_pow_sub_one_eq_mod] at hNat
+    apply UInt32.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simpa [UInt64.toNat_toUInt32] using hNat
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_shiftLeft, UInt64.toBitVec_add, BitVec.toNat_add]
+    change (v.toBitVec.toNat <<< (1 % 64)) % 2 ^ 64 = (v.toBitVec.toNat + v.toBitVec.toNat) % 2 ^ 64
+    simp [Nat.shiftLeft_eq]; omega
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_shiftRight, UInt64.toBitVec_div, BitVec.toNat_udiv]
+    change (v.toBitVec.toNat >>> (1 % 64)) = v.toBitVec.toNat / 2
+    simp [Nat.shiftRight_eq_div_pow]
+
+-- ============================================================================
+-- Round 46: Single-Pass Monotone Hot Forward `rel8` Compaction, L1-Fused `.text`
+-- Copy+Tag Loader, and Universal `test r, r` (`imm == 0`) / Power-of-2 `0xD1` Shifts
+-- ============================================================================
+
+/-- **Pass 46A (Single-Pass Monotone In-Place Forward `rel8` Compaction Exactness)**:
+    Let `remap(x) := x - pref(x)` be the monotone cumulative-shrink offset map produced by
+    `compact_hot_fwd_rel8` over `hot[start..hot_len)`.
+    1. **Shrunk forward `JccRel32` (`oldLen = 6, delta = 4`) or `JmpRel32` (`oldLen = 5, delta = 3`)**:
+       For `1 ≤ oldRel ≤ 127` with target `tgt = pos + oldLen + oldRel` and
+       `pref(tgt) = pref(pos) + delta + inner` where `0 ≤ inner < oldRel`, the exact remapped
+       `rel8` displacement `(tgt - pref(tgt)) - ((pos - pref(pos)) + 2)` equals `oldRel - inner`,
+       so the `+delta` from `(oldLen - 2)` cancels `-delta` identically and `1 ≤ newRel ≤ 127`
+       (single-pass guaranteed `rel8` fit, zero overflow!).
+    2. **Existing forward `rel8` (`0 ≤ rFwd ≤ 127`)**: With `0 ≤ innerFwd ≤ rFwd`, the remapped
+       displacement `rFwd - innerFwd` stays in `[0, 127]`.
+    3. **Existing backward `rel8` (`-128 ≤ rBack ≤ -2`)**: With `0 ≤ innerBack ≤ -(rBack + 2)`
+       (at most the bytes strictly between `tgt` and `pos`), the remapped displacement
+       `rBack + innerBack` stays in `[-128, -2]`. -/
+theorem r46a_hot_fwd_rel8_compaction_monotone_exact
+    (pos prefPos oldLen delta oldRel inner : Int)
+    (hLenDelta : oldLen - 2 = delta)
+    (hRelLo : 1 ≤ oldRel) (hRelHi : oldRel ≤ 127)
+    (hInnerLo : 0 ≤ inner) (hInnerHi : inner < oldRel)
+    (rFwd innerFwd rBack innerBack : Int)
+    (hFwdLo : 0 ≤ rFwd) (hFwdHi : rFwd ≤ 127)
+    (hInFwdLo : 0 ≤ innerFwd) (hInFwdHi : innerFwd ≤ rFwd)
+    (hBackLo : -128 ≤ rBack) (hBackHi : rBack ≤ -2)
+    (hInBackLo : 0 ≤ innerBack) (hInBackHi : innerBack ≤ -(rBack + 2)) :
+    let tgt := pos + oldLen + oldRel
+    let prefTgt := prefPos + delta + inner
+    let newRel := (tgt - prefTgt) - ((pos - prefPos) + 2)
+    newRel = oldRel - inner ∧ (1 ≤ newRel ∧ newRel ≤ 127) ∧
+    (0 ≤ rFwd - innerFwd ∧ rFwd - innerFwd ≤ 127) ∧
+    (-128 ≤ rBack + innerBack ∧ rBack + innerBack ≤ -2) := by
+  dsimp only
+  omega
+
+/-- **Pass 46B (L1-Resident Chunked `.text` Copy + `0x85` Call Tagging Equivalence)**:
+    Partitioning `numSlots` 8-byte sBPF instruction slots into contiguous chunks of `chunkSlots > 0`
+    slots (each copied into `rodata` and immediately tagged while L1D-hot) visits every slot
+    `pc < numSlots` at exact global index `basePc + i = pc` with byte offset `8 * (basePc + i) = 8 * pc`,
+    matching a full-buffer pass bit-for-bit. -/
+theorem r46b_fused_l1_chunk_text_copy_and_tag_exact
+    (chunkSlots pc : Nat) (hChunk : 0 < chunkSlots) :
+    let basePc := (pc / chunkSlots) * chunkSlots
+    let i := pc % chunkSlots
+    i < chunkSlots ∧ basePc + i = pc ∧ 8 * (basePc + i) = 8 * pc := by
+  dsimp only
+  have hEq : (pc / chunkSlots) * chunkSlots + pc % chunkSlots = pc := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod pc chunkSlots
+  exact ⟨Nat.mod_lt pc hChunk, hEq, by rw [hEq]⟩
+
+/-- **Pass 46C (Universal `test r, r` for ALL `jcc imm == 0` Conditions & Exact Power-of-2 `0xD1` Shift-by-1)**:
+    1. `test r64, r64` (`logicFlags64 (a &&& a)`) and `test r32, r32` (`logicFlags32 (a32 &&& a32)`)
+       produce the EXACT same `Flags` as `cmp r64, 0` (`subFlags64 a 0`) and `cmp r32, 0`
+       (`subFlags32 a32 0`), so ALL 10 non-`set` sBPF branch conditions (`eq, ne, gt, ge, lt, le,
+       sgt, sge, slt, sle`) evaluate identically under `test r, r` (saving 1B on every `jgt/jge/jlt/jle/jsgt/jsle r, 0`).
+    2. Strength-reduced `v * 2 = v <<< 1` and unsigned `v / 2 = v >>> 1` match compact `0xD1` shift-by-1
+       bit-identically on all `v : UInt64`. -/
+theorem r46c_test_zero_all_conds_and_pow2_shift1_exact
+    (a v : UInt64) (a32 : UInt32) (c : Sbpf.JmpCond) (hc : c ≠ .set) :
+    X64.logicFlags64 (a &&& a) = X64.subFlags64 a 0 ∧
+    X64.logicFlags32 (a32 &&& a32) = X64.subFlags32 a32 0 ∧
+    X64.evalCond (X64.logicFlags64 (a &&& a)) (Tier1MemBranchProofs.mapJmpCond c) =
+      Sbpf.evalJcc64 c a 0 ∧
+    X64.evalCond (X64.logicFlags32 (a.toUInt32 &&& a.toUInt32)) (Tier1MemBranchProofs.mapJmpCond c) =
+      Sbpf.evalJcc32 c a 0 ∧
+    v * (2 : UInt64) = v <<< (1 : UInt64) ∧
+    v / (2 : UInt64) = v >>> (1 : UInt64) := by
+  refine ⟨Tier1MemBranchProofs.logicFlags64_self_eq_subFlags64_zero a,
+          Tier1MemBranchProofs.logicFlags32_self_eq_subFlags32_zero a32,
+          Tier1MemBranchProofs.mapJmpCond_testZero64_exact c hc a,
+          Tier1MemBranchProofs.mapJmpCond_testZero32_exact c hc a,
+          ?_, ?_⟩
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, BitVec.toNat_mul]
+    change (v.toBitVec.toNat * 2) % 2 ^ 64 = (v.toBitVec.toNat <<< (1 % 64)) % 2 ^ 64
+    simp [Nat.shiftLeft_eq]
+  · apply UInt64.eq_of_toBitVec_eq; apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_div, UInt64.toBitVec_shiftRight, BitVec.toNat_udiv]
+    change v.toBitVec.toNat / 2 = v.toBitVec.toNat >>> (1 % 64)
+    simp [Nat.shiftRight_eq_div_pow]
 
 end LeanSvmJit.Tier2RceLeafProofs

@@ -1367,6 +1367,8 @@ struct FastEmitter {
     fwd_rel8_use: Vec<bool>,
     fwd_rel8_idx: usize,
     fixups_hot_rel8: Vec<(u32, u32)>,
+    /// Pass 46A: Byte offset in `self.hot` where hot basic blocks begin (after preamble).
+    hot_body_start: usize,
     /// True while emitting a 0-push `PureLeafSuperblock` hot body (`exit` emits 1B `ret`;
     /// cold side-exits and const-mem misses materialize the frame via `LBL_PUSH_LEAF_FROM_SLOT`).
     pure_leaf_zero_push: bool,
@@ -1589,6 +1591,7 @@ impl FastEmitter {
             fwd_rel8_use: Vec::new(),
             fwd_rel8_idx: 0,
             fixups_hot_rel8: Vec::new(),
+            hot_body_start: 0,
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -1713,6 +1716,7 @@ impl FastEmitter {
             fwd_rel8_use: Vec::new(),
             fwd_rel8_idx: 0,
             fixups_hot_rel8: Vec::new(),
+            hot_body_start: 0,
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -1837,6 +1841,7 @@ impl FastEmitter {
             fwd_rel8_use: Vec::new(),
             fwd_rel8_idx: 0,
             fixups_hot_rel8: Vec::new(),
+            hot_body_start: 0,
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -3429,24 +3434,12 @@ impl FastEmitter {
         }
         let hot_len_u32 = hot_len as u32;
 
-        // Rebase cold-defined block labels into `pc_offsets` before resolving any fixups.
+        // Rebase cold-defined block labels into `pc_offsets` before resolving `fixups_hot`.
+        // (Cold metadata entries rebase AFTER Pass 46A `compact_hot_fwd_rel8` with the final `hot_len`!)
         for &(pc, cold_off) in &self.cold_pc_defs {
             if pc < self.pc_offsets.len() {
                 self.pc_offsets[pc] = hot_len_u32 + cold_off;
             }
-        }
-        for &(cold_off, sp, ic) in &self.cold_block_entries {
-            self.block_entries.push((hot_len_u32 + cold_off, sp, ic));
-        }
-        for entry in &mut self.ooc_cold_entries {
-            entry.0 = hot_len_u32 + entry.0;
-        }
-        for entry in &mut self.rce_deopt_cold_entries {
-            entry.0 = hot_len_u32 + entry.0;
-        }
-        for rce in &mut self.cold_rce_entries {
-            rce.cold_start += hot_len_u32;
-            rce.cold_end += hot_len_u32;
         }
 
         let global_offs = self.global_offs;
@@ -3479,6 +3472,49 @@ impl FastEmitter {
                 std::ptr::write_unaligned(hot_ptr.add(patch_off as usize) as *mut u32, (rel as u32).to_le());
             }
         }
+        // Pass 46A: Single-pass monotone in-place forward `rel8` compaction over `e.hot[hot_body_start..]`!
+        let mut hot_len_u32 = hot_len_u32;
+        if !self.canonical_encode && self.eager && self.hot_body_start > 0 && self.hot.len() > self.hot_body_start {
+            compact_hot_fwd_rel8(&mut self.hot, self.hot_body_start, |remap| {
+                for off in &mut self.pc_offsets {
+                    if (*off as i32) > 0 {
+                        *off = remap(*off);
+                    }
+                }
+                for off in &mut self.local_offs {
+                    if *off != OFF_UNSET && (*off & COLD_LOCAL_TAG) == 0 {
+                        *off = remap(*off);
+                    }
+                }
+                for entry in &mut self.block_entries {
+                    entry.0 = remap(entry.0);
+                }
+                for fs in &mut self.fault_sites_hot {
+                    fs.0 = remap(fs.0);
+                }
+                for f in &mut self.fixups_hot_to_cold {
+                    f.0 = remap(f.0);
+                }
+                for f in &mut self.fixups_cold_to_hot {
+                    f.1 = remap(f.1);
+                }
+            });
+            hot_len_u32 = self.hot.len() as u32;
+        }
+        for &(cold_off, sp, ic) in &self.cold_block_entries {
+            self.block_entries.push((hot_len_u32 + cold_off, sp, ic));
+        }
+        for entry in &mut self.ooc_cold_entries {
+            entry.0 = hot_len_u32 + entry.0;
+        }
+        for entry in &mut self.rce_deopt_cold_entries {
+            entry.0 = hot_len_u32 + entry.0;
+        }
+        for rce in &mut self.cold_rce_entries {
+            rce.cold_start += hot_len_u32;
+            rce.cold_end += hot_len_u32;
+        }
+        let hot_ptr = self.hot.as_mut_ptr();
         for &(patch_off, cold_tgt) in &self.fixups_hot_to_cold {
             let tgt = hot_len_u32 + cold_tgt;
             let rel = (tgt as i64 - (patch_off as i64 + 4)) as i32;
@@ -3487,9 +3523,30 @@ impl FastEmitter {
             }
         }
         if !self.cold.is_empty() {
+            let global_offs = self.global_offs;
+            let local_offs = &self.local_offs;
+            let pc_offsets = &self.pc_offsets;
+            let eager = self.eager;
+            let resolve_lbl2 = |lbl: u32| -> u32 {
+                if (lbl as usize) < NUM_GLOBAL_LBLS {
+                    global_offs[lbl as usize]
+                } else if lbl >= LBL_LOCAL_BASE {
+                    let raw = local_offs[(lbl - LBL_LOCAL_BASE) as usize];
+                    if (raw & COLD_LOCAL_TAG) != 0 {
+                        hot_len_u32 + (raw & COLD_LOCAL_MASK)
+                    } else {
+                        raw
+                    }
+                } else if lbl >= LBL_BLOCK_BASE && eager {
+                    let pc = (lbl - LBL_BLOCK_BASE) as usize;
+                    *pc_offsets.get(pc).unwrap_or(&0)
+                } else {
+                    0
+                }
+            };
             let cold_ptr = self.cold.as_mut_ptr();
             for &(patch_off, lbl) in &self.fixups_cold {
-                let tgt = resolve_lbl(lbl);
+                let tgt = resolve_lbl2(lbl);
                 let abs_patch = hot_len_u32 + patch_off;
                 let rel = (tgt as i64 - (abs_patch as i64 + 4)) as i32;
                 unsafe {
@@ -3592,6 +3649,459 @@ impl FastEmitter {
             ))
         }
     }
+}
+
+/// Pass 46A: Thread-local reusable scratch for single-pass monotone in-place forward `rel8`
+/// compaction over `e.hot[start..]` (0 per-batch allocations in Lazy mode!).
+struct CompactScratch {
+    /// `(old_pos, cumulative_shrink_including_pos)` strictly ascending by `old_pos`.
+    shrinks: Vec<(u32, u32)>,
+    /// `(old_pos, kind, old_abs_tgt)` for all PC-relative instructions in `hot[start..]`.
+    rel_ops: Vec<(u32, u8, i64)>,
+}
+
+thread_local! {
+    static COMPACT_SCRATCH: std::cell::RefCell<CompactScratch> = const {
+        std::cell::RefCell::new(CompactScratch {
+            shrinks: Vec::new(),
+            rel_ops: Vec::new(),
+        })
+    };
+}
+
+/// Compute byte length of ModRM (+ optional SIB + disp8/disp32) starting at `slice[p]`.
+/// Returns `0` on out-of-bounds.
+#[inline(always)]
+fn fast_modrm_len(slice: &[u8], p: usize) -> usize {
+    let len = slice.len();
+    if p >= len {
+        return 0;
+    }
+    let m = unsafe { *slice.get_unchecked(p) };
+    let md = m >> 6;
+    if md == 3 {
+        return 1;
+    }
+    let rm = m & 7;
+    let mut n = 1usize;
+    if rm == 4 {
+        if p + 1 >= len {
+            return 0;
+        }
+        let sib = unsafe { *slice.get_unchecked(p + 1) };
+        n = 2;
+        if md == 0 && (sib & 7) == 5 {
+            n = 6;
+        }
+    }
+    if md == 0 {
+        if rm == 5 {
+            n += 4;
+        }
+    } else if md == 1 {
+        n += 1;
+    } else {
+        n += 4;
+    }
+    if p + n <= len { n } else { 0 }
+}
+
+/// Fast inline x86-64 instruction stepper for Pass 46A (`compact_hot_fwd_rel8`).
+/// Returns `Some((insn_len, pc_rel_tag, rel_imm))` where `pc_rel_tag` is:
+/// - `0`: non-PC-relative instruction
+/// - `1`: `JccRel32` (6B, `0x0F 0x80..0x8F rel32`)
+/// - `2`: `JmpRel32` (5B, `0xE9 rel32`)
+/// - `3`: `JccRel8` (2B, `0x70..0x7F rel8`)
+/// - `4`: `JmpRel8` (2B, `0xEB rel8`)
+/// - `5`: `CallRel32` (5B, `0xE8 rel32`)
+/// - `6`: `LeaRip` (7B, `[REX] 0x8D mod=0,rm=5 rel32`)
+/// Returns `None` on uncommon encodings so the caller falls back to `x64::decode_insn`.
+#[inline(always)]
+fn fast_x64_step(slice: &[u8], pos: usize) -> Option<(usize, u8, i32)> {
+    let len = slice.len();
+    let mut p = pos;
+    let mut b = unsafe { *slice.get_unchecked(p) };
+    let has66 = b == 0x66;
+    if has66 {
+        p += 1;
+        if p >= len {
+            return None;
+        }
+        b = unsafe { *slice.get_unchecked(p) };
+    }
+    let has_rex = (b & 0xF0) == 0x40;
+    let rex_w = has_rex && (b & 0x08) != 0;
+    if has_rex {
+        p += 1;
+        if p >= len {
+            return None;
+        }
+        b = unsafe { *slice.get_unchecked(p) };
+    }
+    p += 1;
+    match b {
+        // Most common ModRM-only ALU / MOV / CMP / TEST / MOVSXD / SHIFT
+        0x88 | 0x89 | 0x8A | 0x8B | 0x01 | 0x03 | 0x09 | 0x0B | 0x21 | 0x23 | 0x29 | 0x2B
+        | 0x31 | 0x33 | 0x39 | 0x3B | 0x85 | 0x63 | 0xD1 | 0xD3 | 0xFF => {
+            let ml = fast_modrm_len(slice, p);
+            if ml == 0 { None } else { Some((p + ml - pos, 0, 0)) }
+        }
+        // LEA (check RIP-relative `mod == 0 && rm == 5`)
+        0x8D if !has66 => {
+            if p >= len {
+                return None;
+            }
+            let m = unsafe { *slice.get_unchecked(p) };
+            if (m & 0xC7) == 0x05 {
+                if p + 5 <= len && (p + 5 - pos) == 7 {
+                    let rel = i32::from_le_bytes(unsafe {
+                        *(slice.as_ptr().add(p + 1) as *const [u8; 4])
+                    });
+                    return Some((7, 6, rel));
+                }
+                return None;
+            }
+            let ml = fast_modrm_len(slice, p);
+            if ml == 0 { None } else { Some((p + ml - pos, 0, 0)) }
+        }
+        // ModRM + imm8
+        0x83 | 0xC1 | 0x6B | 0xC6 => {
+            let ml = fast_modrm_len(slice, p);
+            if ml == 0 || p + ml + 1 > len { None } else { Some((p + ml + 1 - pos, 0, 0)) }
+        }
+        // ModRM + imm32 (or imm16 with 0x66 for C7)
+        0x81 | 0x69 if !has66 => {
+            let ml = fast_modrm_len(slice, p);
+            if ml == 0 || p + ml + 4 > len { None } else { Some((p + ml + 4 - pos, 0, 0)) }
+        }
+        0xC7 => {
+            let imm_n = if has66 { 2 } else { 4 };
+            let ml = fast_modrm_len(slice, p);
+            if ml == 0 || p + ml + imm_n > len { None } else { Some((p + ml + imm_n - pos, 0, 0)) }
+        }
+        // Group 3 (0xF7): TEST (/0) has imm32, others (/2../7) have 0 imm
+        0xF7 if !has66 => {
+            if p >= len {
+                return None;
+            }
+            let ext = (unsafe { *slice.get_unchecked(p) } >> 3) & 7;
+            let ml = fast_modrm_len(slice, p);
+            let imm_n = if ext == 0 || ext == 1 { 4 } else { 0 };
+            if ml == 0 || p + ml + imm_n > len { None } else { Some((p + ml + imm_n - pos, 0, 0)) }
+        }
+        // MOV reg, imm32/imm64
+        0xB8..=0xBF if !has66 => {
+            let imm_n = if rex_w { 8 } else { 4 };
+            if p + imm_n > len { None } else { Some((p + imm_n - pos, 0, 0)) }
+        }
+        // Short branches / jumps / calls (no 0x66 or REX)
+        0x70..=0x7F if !has66 && !has_rex => {
+            if p + 1 > len {
+                return None;
+            }
+            let rel = unsafe { *slice.get_unchecked(p) } as i8 as i32;
+            Some((2, 3, rel))
+        }
+        0xEB if !has66 && !has_rex => {
+            if p + 1 > len {
+                return None;
+            }
+            let rel = unsafe { *slice.get_unchecked(p) } as i8 as i32;
+            Some((2, 4, rel))
+        }
+        0xE9 if !has66 && !has_rex => {
+            if p + 4 > len {
+                return None;
+            }
+            let rel = i32::from_le_bytes(unsafe { *(slice.as_ptr().add(p) as *const [u8; 4]) });
+            Some((5, 2, rel))
+        }
+        0xE8 if !has66 && !has_rex => {
+            if p + 4 > len {
+                return None;
+            }
+            let rel = i32::from_le_bytes(unsafe { *(slice.as_ptr().add(p) as *const [u8; 4]) });
+            Some((5, 5, rel))
+        }
+        // Two-byte 0x0F escape
+        0x0F => {
+            if p >= len {
+                return None;
+            }
+            let op2 = unsafe { *slice.get_unchecked(p) };
+            p += 1;
+            match op2 {
+                0x80..=0x8F if !has66 && !has_rex => {
+                    if p + 4 > len {
+                        return None;
+                    }
+                    let rel = i32::from_le_bytes(unsafe {
+                        *(slice.as_ptr().add(p) as *const [u8; 4])
+                    });
+                    Some((6, 1, rel))
+                }
+                0xB6 | 0xB7 | 0xAF | 0x40..=0x4F | 0x90..=0x9F | 0xBE | 0xBF | 0x1F => {
+                    let ml = fast_modrm_len(slice, p);
+                    if ml == 0 { None } else { Some((p + ml - pos, 0, 0)) }
+                }
+                0xC8..=0xCF => Some((p - pos, 0, 0)),
+                _ => None,
+            }
+        }
+        // Single-byte PUSH/POP/NOP/CQO/RET
+        0x50..=0x5F | 0x90 | 0x99 | 0xC3 if !has66 => Some((p - pos, 0, 0)),
+        // AL/EAX/RAX imm32 ALU/TEST
+        0x05 | 0x0D | 0x25 | 0x2D | 0x35 | 0x3D | 0xA9 if !has66 => {
+            if p + 4 > len { None } else { Some((p + 4 - pos, 0, 0)) }
+        }
+        _ => None,
+    }
+}
+
+/// Pass 46A: Single-pass monotone in-place forward `rel8` compaction over `hot[start..]`
+/// (proved in `Tier2RceLeafProofs.r46a_hot_fwd_rel8_compaction_monotone_exact`).
+/// Shrinks every forward `JccRel32` (`6B -> 2B`, `-4B`) and `JmpRel32` (`5B -> 2B`, `-3B`) with
+/// `1 <= rel32 <= 127` and target inside `[start, hot_len)`, updates all PC-relative instructions
+/// inside `hot[start..]`, and invokes `remap_meta` to remap external offset tables in-place.
+fn compact_hot_fwd_rel8(
+    hot: &mut Vec<u8>,
+    start: usize,
+    remap_meta: impl FnOnce(&mut dyn FnMut(u32) -> u32),
+) {
+    let hot_len = hot.len();
+    if start >= hot_len {
+        return;
+    }
+    COMPACT_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.shrinks.clear();
+        sc.rel_ops.clear();
+
+        let mut pos = start;
+        let mut cum_shrink: u32 = 0;
+        let slice = hot.as_slice();
+        while pos < hot_len {
+            let (len, tag, rel) = if let Some(fast) = fast_x64_step(slice, pos) {
+                fast
+            } else {
+                let Some((ins, len)) = x64::decode_insn(&slice[pos..hot_len]) else {
+                    // Fail-safe: never corrupt bytes if an unrecognized opcode appears.
+                    return;
+                };
+                match ins {
+                    X64Insn::JccRel32(_, rel) if len == 6 => (len, 1, rel),
+                    X64Insn::JmpRel32(rel) if len == 5 => (len, 2, rel),
+                    X64Insn::JccRel32(_, rel) if len == 2 => (len, 3, rel),
+                    X64Insn::JmpRel32(rel) if len == 2 => (len, 4, rel),
+                    X64Insn::CallRel32(rel) => (len, 5, rel),
+                    X64Insn::LeaRip(_, rel) => (len, 6, rel),
+                    _ => (len, 0, 0),
+                }
+            };
+            match tag {
+                0 => {}
+                1 => {
+                    if rel != 0 {
+                        let abs_tgt = (pos as i64) + 6 + (rel as i64);
+                        if (1..=127).contains(&rel)
+                            && abs_tgt >= (start as i64)
+                            && abs_tgt < (hot_len as i64)
+                        {
+                            cum_shrink += 4;
+                            sc.shrinks.push((pos as u32, cum_shrink));
+                            sc.rel_ops.push((pos as u32, 0, abs_tgt));
+                        } else {
+                            sc.rel_ops.push((pos as u32, 4, abs_tgt));
+                        }
+                    }
+                }
+                2 => {
+                    if rel != 0 {
+                        let abs_tgt = (pos as i64) + 5 + (rel as i64);
+                        if (1..=127).contains(&rel)
+                            && abs_tgt >= (start as i64)
+                            && abs_tgt < (hot_len as i64)
+                        {
+                            cum_shrink += 3;
+                            sc.shrinks.push((pos as u32, cum_shrink));
+                            sc.rel_ops.push((pos as u32, 1, abs_tgt));
+                        } else {
+                            sc.rel_ops.push((pos as u32, 5, abs_tgt));
+                        }
+                    }
+                }
+                3 => {
+                    let abs_tgt = (pos as i64) + 2 + (rel as i64);
+                    sc.rel_ops.push((pos as u32, 2, abs_tgt));
+                }
+                4 => {
+                    let abs_tgt = (pos as i64) + 2 + (rel as i64);
+                    sc.rel_ops.push((pos as u32, 3, abs_tgt));
+                }
+                5 => {
+                    if rel != 0 {
+                        let abs_tgt = (pos as i64) + (len as i64) + (rel as i64);
+                        sc.rel_ops.push((pos as u32, 5, abs_tgt));
+                    }
+                }
+                6 => {
+                    let abs_tgt = (pos as i64) + (len as i64) + (rel as i64);
+                    sc.rel_ops.push((pos as u32, 6, abs_tgt));
+                }
+                _ => unreachable!(),
+            }
+            pos += len;
+        }
+
+        if sc.shrinks.is_empty() {
+            return;
+        }
+        let total_shrink = cum_shrink as usize;
+
+        // Pass 2: In-place forward byte compaction (single pass over `hot[start..hot_len]`).
+        let mut write = start;
+        let mut read = start;
+        for &(s_pos_u32, _) in &sc.shrinks {
+            let s_pos = s_pos_u32 as usize;
+            if s_pos > read {
+                hot.copy_within(read..s_pos, write);
+                write += s_pos - read;
+            }
+            if hot[s_pos] == 0x0F {
+                let cc_short = 0x70 | (hot[s_pos + 1] & 0x0F);
+                hot[write] = cc_short;
+                hot[write + 1] = 0;
+                write += 2;
+                read = s_pos + 6;
+            } else {
+                hot[write] = 0xEB;
+                hot[write + 1] = 0;
+                write += 2;
+                read = s_pos + 5;
+            }
+        }
+        if hot_len > read {
+            hot.copy_within(read..hot_len, write);
+            write += hot_len - read;
+        }
+        debug_assert_eq!(write, hot_len - total_shrink);
+        hot.truncate(write);
+
+        // Pass 3: Re-patch all PC-relative displacements using monotone prefix-shrink map.
+        let shrinks = &sc.shrinks;
+        let s_len = shrinks.len();
+        let remap_u32 = |x: u32| -> u32 {
+            let idx = shrinks.partition_point(|&(s, _)| s < x);
+            if idx == 0 {
+                x
+            } else {
+                x - shrinks[idx - 1].1
+            }
+        };
+        let remap_i64 = |x: i64| -> i64 {
+            if x < (start as i64) {
+                x
+            } else if x >= (hot_len as i64) {
+                x - (total_shrink as i64)
+            } else {
+                remap_u32(x as u32) as i64
+            }
+        };
+        let hot_ptr = hot.as_mut_ptr();
+        let mut pos_idx = 0usize;
+        for &(old_pos, kind, old_abs_tgt) in &sc.rel_ops {
+            while pos_idx < s_len && shrinks[pos_idx].0 < old_pos {
+                pos_idx += 1;
+            }
+            let new_pos = if pos_idx == 0 {
+                old_pos as usize
+            } else {
+                (old_pos - shrinks[pos_idx - 1].1) as usize
+            };
+            let new_tgt = if kind <= 3 && old_abs_tgt >= 0 {
+                // Target is within [-128, +127] bytes of `old_pos` -> linear probe from `pos_idx`!
+                let tgt_u32 = old_abs_tgt as u32;
+                let mut ti = pos_idx;
+                if tgt_u32 >= old_pos {
+                    while ti < s_len && shrinks[ti].0 < tgt_u32 {
+                        ti += 1;
+                    }
+                } else {
+                    while ti > 0 && shrinks[ti - 1].0 >= tgt_u32 {
+                        ti -= 1;
+                    }
+                }
+                if ti == 0 {
+                    old_abs_tgt
+                } else {
+                    old_abs_tgt - (shrinks[ti - 1].1 as i64)
+                }
+            } else {
+                remap_i64(old_abs_tgt)
+            };
+            match kind {
+                0 | 1 | 2 | 3 => {
+                    let nr = new_tgt - (new_pos as i64 + 2);
+                    debug_assert!((-128..=127).contains(&nr), "rel8 overflow: {nr}");
+                    unsafe {
+                        *hot_ptr.add(new_pos + 1) = (nr as i8) as u8;
+                    }
+                }
+                4 => {
+                    let nr = (new_tgt - (new_pos as i64 + 6)) as i32;
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            hot_ptr.add(new_pos + 2) as *mut u32,
+                            (nr as u32).to_le(),
+                        );
+                    }
+                }
+                5 => {
+                    let nr = (new_tgt - (new_pos as i64 + 5)) as i32;
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            hot_ptr.add(new_pos + 1) as *mut u32,
+                            (nr as u32).to_le(),
+                        );
+                    }
+                }
+                6 => {
+                    let nr = (new_tgt - (new_pos as i64 + 7)) as i32;
+                    unsafe {
+                        std::ptr::write_unaligned(
+                            hot_ptr.add(new_pos + 3) as *mut u32,
+                            (nr as u32).to_le(),
+                        );
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Pass 4: Remap all caller metadata offset tables using monotone-hinted cursor (O(1) on sorted tables!).
+        let mut hint_idx = 0usize;
+        let mut remap_hinted = |x: u32| -> u32 {
+            if hint_idx > 0 && unsafe { shrinks.get_unchecked(hint_idx - 1).0 } >= x {
+                hint_idx = shrinks.partition_point(|&(s, _)| s < x);
+            } else {
+                let mut steps = 0usize;
+                while hint_idx < s_len && unsafe { shrinks.get_unchecked(hint_idx).0 } < x {
+                    hint_idx += 1;
+                    steps += 1;
+                    if steps == 8 {
+                        hint_idx += shrinks[hint_idx..].partition_point(|&(s, _)| s < x);
+                        break;
+                    }
+                }
+            }
+            if hint_idx == 0 {
+                x
+            } else {
+                x - unsafe { shrinks.get_unchecked(hint_idx - 1).1 }
+            }
+        };
+        remap_meta(&mut remap_hinted);
+    });
 }
 
 /// Pass 38B: Compact verified x86-64 encoder for `FastEmitter` (decoded identically by BOTH
@@ -7714,7 +8224,7 @@ fn emit_udiv64_imm(e: &mut FastEmitter, dst: Reg, d: u64, is_mod: bool) {
     if d.is_power_of_two() {
         if !is_mod {
             let sh = d.trailing_zeros() as u8;
-            unsafe { e.put4(rex(1, 0, 0, dst.hi1()), 0xC1, modrm(3, 5, dst.lo3()), sh); }
+            unsafe { e.fast_shift_imm(1, 5, dst, sh); }
             return;
         } else if (d - 1) <= i32::MAX as u64 {
             unsafe { e.fast_imm32(1, 0x81, 4, dst, (d - 1) as i32); }
@@ -7765,7 +8275,7 @@ fn emit_udiv32_imm(e: &mut FastEmitter, dst: Reg, d: u32, is_mod: bool) {
     if d.is_power_of_two() {
         if !is_mod {
             let sh = d.trailing_zeros() as u8;
-            unsafe { e.put4(rex(0, 0, 0, dst.hi1()), 0xC1, modrm(3, 5, dst.lo3()), sh); }
+            unsafe { e.fast_shift_imm(0, 5, dst, sh); }
             return;
         } else {
             unsafe { e.fast_imm32(0, 0x81, 4, dst, (d - 1) as i32); }
@@ -7874,7 +8384,7 @@ fn emit_mul64_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32) {
             // identity
         } else if imm_s > 0 && (imm_s as u32).is_power_of_two() {
             let sh = (imm_s as u32).trailing_zeros() as u8;
-            e.put4(rex(1, 0, 0, dst.hi1()), 0xC1, modrm(3, 4, dst.lo3()), sh);
+            e.fast_shift_imm(1, 4, dst, sh);
         } else {
             e.fast_imul_imm(1, dst, dst, imm_s);
         }
@@ -7895,7 +8405,7 @@ fn emit_mul32_imm(e: &mut FastEmitter, dst: Reg, imm_s: i32, need_sext: bool) {
             }
         } else if imm_u.is_power_of_two() {
             let sh = imm_u.trailing_zeros() as u8;
-            e.put4(rex(0, 0, 0, dst.hi1()), 0xC1, modrm(3, 4, dst.lo3()), sh);
+            e.fast_shift_imm(0, 4, dst, sh);
             if need_sext {
                 e.fast_movsx64_32(dst, dst);
             }
@@ -11084,7 +11594,9 @@ fn emit_sbpf_insn(
                 let xd = emit_read_vm_reg(host_r10, e, dst, Reg::Rax);
                 if opc == 0x46 {
                     e.fast_imm32(0, 0xF7, 0, xd, imm_s);
-                } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
+                } else if imm_s == 0 {
+                    // Pass 46C: `test r32, r32` (2-3B) sets CF=0, OF=0, SF, ZF identically to `cmp r32, 0` (3-4B)
+                    // for ALL 10 non-`set` conditions (proved in `r46c_test_zero_all_conds_and_shift1_exact`)!
                     if !(matches!(cond, JmpCond::Eq | JmpCond::Ne) && prev_zf == Some((dst, false))) {
                         e.fast_rr(0, 0x85, xd, xd);
                     }
@@ -11415,11 +11927,13 @@ fn emit_sbpf_insn(
                 let xd = emit_read_vm_reg(host_r10, e, dst, Reg::Rax);
                 if opc == 0x45 {
                     e.fast_imm32(1, 0xF7, 0, xd, imm_s);
-                } else if imm_s == 0 && matches!(cond, JmpCond::Eq | JmpCond::Ne | JmpCond::Slt | JmpCond::Sge) {
+                } else if imm_s == 0 {
+                    // Pass 46C: `test r64, r64` (3B) sets CF=0, OF=0, SF, ZF identically to `cmp r64, 0` (4B)
+                    // for ALL 10 non-`set` conditions (proved in `r46c_test_zero_all_conds_and_shift1_exact`)!
                     let zf_ready = matches!(cond, JmpCond::Eq | JmpCond::Ne)
                         && matches!(prev_zf, Some((zr, _)) if zr == dst);
                     if !zf_ready {
-                        e.fast_rr(1, 0x85, xd, xd); // test xd, xd (3B vs 4-7B cmp, macro-fuses with jcc!)
+                        e.fast_rr(1, 0x85, xd, xd); // test xd, xd (3B vs 4B cmp, macro-fuses with jcc!)
                     }
                 } else {
                     e.fast_imm32(1, 0x81, 7, xd, imm_s);
@@ -20576,7 +21090,7 @@ fn emit_loop_preheader(
                         e.reserve_hot(16);
                         unsafe {
                             e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
-                            e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+                            e.fast_shift_imm(1, 5, Reg::Rax, step.trailing_zeros() as u8);
                         }
                     } else {
                         e.emit_hot_all(&[
@@ -20605,7 +21119,7 @@ fn emit_loop_preheader(
                     } else if step.is_power_of_two() {
                         unsafe {
                             e.fast_mov64_rr(Reg::Rax, Reg::Rcx);
-                            e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+                            e.fast_shift_imm(1, 5, Reg::Rax, step.trailing_zeros() as u8);
                         }
                     } else {
                         e.emit_hot_all(&[
@@ -20642,7 +21156,7 @@ fn emit_loop_preheader(
                 jcc_slow(e, Cond::Ne, &mut sp0);
                 e.reserve_hot(8);
                 unsafe {
-                    e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), dec.trailing_zeros() as u8);
+                    e.fast_shift_imm(1, 5, Reg::Rax, dec.trailing_zeros() as u8);
                 }
             } else {
                 e.emit_hot_all(&[
@@ -20924,7 +21438,7 @@ fn emit_loop_optimized_block(
             if step == 1 {
                 // Rax is already iters
             } else if step.is_power_of_two() {
-                e.put4(rex(1, 0, 0, 0), 0xC1, modrm(3, 5, 0), step.trailing_zeros() as u8);
+                e.fast_shift_imm(1, 5, Reg::Rax, step.trailing_zeros() as u8);
             } else {
                 e.emit_hot_all(&[
                     X64Insn::XorRR32(Reg::Rdx, Reg::Rdx),
@@ -23447,6 +23961,41 @@ impl LazySbpfArena {
                 }
             }
 
+            // Pass 46A: Single-pass monotone in-place forward `rel8` compaction over `e.hot[pre_len..]`!
+            if !e.canonical_encode && e.hot.len() > pre_len {
+                compact_hot_fwd_rel8(&mut e.hot, pre_len, |remap| {
+                    for off in block_hot_offs.iter_mut() {
+                        if *off != OFF_UNSET {
+                            *off = remap(*off);
+                        }
+                    }
+                    for off in &mut e.local_offs {
+                        if *off != OFF_UNSET && (*off & COLD_LOCAL_TAG) == 0 {
+                            *off = remap(*off);
+                        }
+                    }
+                    for entry in &mut e.block_entries {
+                        entry.0 = remap(entry.0);
+                    }
+                    for fs in &mut e.fault_sites_hot {
+                        fs.0 = remap(fs.0);
+                    }
+                    for f in &mut e.fixups_hot_to_cold {
+                        f.0 = remap(f.0);
+                    }
+                    for f in &mut e.fixups_cold_to_hot {
+                        f.1 = remap(f.1);
+                    }
+                    for p in &mut e.lazy_batch_pending_edges {
+                        p.0 = remap(p.0);
+                    }
+                    for p in &mut e.lazy_batch_sw_pending_edges {
+                        p.0 = remap(p.0);
+                    }
+                });
+            }
+
+            let hot_ptr = e.hot.as_mut_ptr();
             let hot_len = e.hot.len() as u32;
             for &(patch_off, cold_tgt) in &e.fixups_hot_to_cold {
                 let tgt = hot_len + cold_tgt;
@@ -24579,6 +25128,7 @@ impl SbpfCompiledProgram {
             EXIT_CODE_CONTINUE,
         ));
         e.jmp_hot(LBL_EPILOGUE);
+        e.hot_body_start = e.hot.len();
 
         // Single-pass fused decode + emit over all HOT basic blocks (with branch inversion around
         // sunk cold panic blocks, Hwu superblocks, warm side-exit pools, and shrink-wrapped calls!).

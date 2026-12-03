@@ -809,55 +809,79 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
         }
         #[derive(Clone, Copy)]
         struct Shdr {
-            name_off: usize,
-            sh_type: u32,
             sh_addr: u64,
             sh_offset: usize,
             sh_size: usize,
         }
-        let mut shdrs = Vec::with_capacity(e_shnum);
-        for i in 0..e_shnum {
-            let off = e_shoff + i * e_shentsize;
-            let sh_offset = read_u64_le(elf, off + 24) as usize;
-            let sh_size = read_u64_le(elf, off + 32) as usize;
-            let sh_type = read_u32_le(elf, off + 4);
-            if sh_type != 8 && sh_offset.saturating_add(sh_size) > elf.len() {
-                return Err(VerifyError::InvalidElf("section out of file bounds".into()));
-            }
-            shdrs.push(Shdr {
-                name_off: read_u32_le(elf, off) as usize,
-                sh_type,
-                sh_addr: read_u64_le(elf, off + 16),
-                sh_offset,
-                sh_size,
-            });
+        // Pass 46B: Zero-heap-alloc section header scan — read `.shstrtab` directly first,
+        // then scan `e_shnum` headers in a single pass with inline `ro_sections` buffer.
+        let shstr_hdr_off = e_shoff + e_shstrndx * e_shentsize;
+        let shstr_type = read_u32_le(elf, shstr_hdr_off + 4);
+        let shstr_off = read_u64_le(elf, shstr_hdr_off + 24) as usize;
+        let shstr_size = read_u64_le(elf, shstr_hdr_off + 32) as usize;
+        if shstr_type != 8 && shstr_off.saturating_add(shstr_size) > elf.len() {
+            return Err(VerifyError::InvalidElf("section out of file bounds".into()));
         }
-        let shstr = shdrs[e_shstrndx];
-        let shstr_bytes = &elf[shstr.sh_offset..shstr.sh_offset + shstr.sh_size];
+        let shstr_bytes = if shstr_type != 8 {
+            &elf[shstr_off..shstr_off + shstr_size]
+        } else {
+            &[]
+        };
 
         let mut text_sh: Option<Shdr> = None;
         let mut dynsym_sh: Option<Shdr> = None;
         let mut dynstr_sh: Option<Shdr> = None;
         let mut reldyn_sh: Option<Shdr> = None;
-        let mut ro_sections: Vec<Shdr> = Vec::new();
+        let mut ro_buf = [Shdr { sh_addr: 0, sh_offset: 0, sh_size: 0 }; 8];
+        let mut ro_count = 0usize;
+        let mut ro_overflow: Vec<Shdr> = Vec::new();
 
-        for &sh in &shdrs {
-            let name = read_cstr(shstr_bytes, sh.name_off).unwrap_or(b"");
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_type = read_u32_le(elf, off + 4);
+            let sh_offset = read_u64_le(elf, off + 24) as usize;
+            let sh_size = read_u64_le(elf, off + 32) as usize;
+            if sh_type != 8 && sh_offset.saturating_add(sh_size) > elf.len() {
+                return Err(VerifyError::InvalidElf("section out of file bounds".into()));
+            }
+            let sh = Shdr {
+                sh_addr: read_u64_le(elf, off + 16),
+                sh_offset,
+                sh_size,
+            };
+            let name_off = read_u32_le(elf, off) as usize;
+            let name = read_cstr(shstr_bytes, name_off).unwrap_or(b"");
             match name {
                 b".text" => {
                     text_sh = Some(sh);
-                    ro_sections.push(sh);
+                    if ro_count < ro_buf.len() {
+                        ro_buf[ro_count] = sh;
+                        ro_count += 1;
+                    } else {
+                        if ro_overflow.is_empty() {
+                            ro_overflow.extend_from_slice(&ro_buf);
+                        }
+                        ro_overflow.push(sh);
+                    }
                 }
                 b".rodata" | b".data.rel.ro" | b".eh_frame" => {
-                    ro_sections.push(sh);
+                    if ro_count < ro_buf.len() {
+                        ro_buf[ro_count] = sh;
+                        ro_count += 1;
+                    } else {
+                        if ro_overflow.is_empty() {
+                            ro_overflow.extend_from_slice(&ro_buf);
+                        }
+                        ro_overflow.push(sh);
+                    }
                 }
                 b".dynsym" => dynsym_sh = Some(sh),
                 b".dynstr" => dynstr_sh = Some(sh),
                 b".rel.dyn" => reldyn_sh = Some(sh),
                 _ => {
-                    if sh.sh_type == 11 && dynsym_sh.is_none() {
+                    if sh_type == 11 && dynsym_sh.is_none() {
                         dynsym_sh = Some(sh);
-                    } else if sh.sh_type == 9 && reldyn_sh.is_none() {
+                    } else if sh_type == 9 && reldyn_sh.is_none() {
                         reldyn_sh = Some(sh);
                     }
                 }
@@ -868,20 +892,84 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
             return Err(VerifyError::InvalidElf("invalid .text section size".into()));
         }
 
-        // Pass 43A: Build contiguous `rodata` directly from `elf` (eliminates the full-ELF
-        // `elf.to_vec()` clone AND full-buffer `vec![0u8; ro_len]` pre-zeroing!), apply all
-        // `.rel.dyn` relocations directly in-place on `rodata`, and slice `.text` out once.
-        ro_sections.sort_by_key(|sh| sh.sh_addr);
+        let ro_sections: &mut [Shdr] = if ro_overflow.is_empty() {
+            &mut ro_buf[..ro_count]
+        } else {
+            &mut ro_overflow[..]
+        };
+        ro_sections.sort_unstable_by_key(|sh| sh.sh_addr);
         let mut lowest_addr = usize::MAX;
         let mut highest_addr = 0usize;
-        for sh in &ro_sections {
+        for sh in ro_sections.iter() {
             let a = sh.sh_addr as usize;
             lowest_addr = lowest_addr.min(a);
             highest_addr = highest_addr.max(a.saturating_add(sh.sh_size));
         }
         let ro_len = highest_addr.saturating_sub(lowest_addr);
+        let text_off = text_sh.sh_offset;
+        let text_end = text_off + text_sh.sh_size;
+        let text_ro_off = (text_sh.sh_addr as usize) - lowest_addr;
+        let num_slots = text_sh.sh_size / 8;
+
+        // Collect `.text` offsets patched by R_BPF_64_32 BEFORE copying `.text` so Pass 46B can
+        // fuse v0..v2 `0x85` PC-relative call tagging directly into the L1-hot `.text` copy!
+        let mut rel32_offsets: Vec<usize> = Vec::new();
+        if !ver.static_syscalls() {
+            if let Some(rel) = reldyn_sh {
+                let n_rel = rel.sh_size / 16;
+                for i in 0..n_rel {
+                    let p = rel.sh_offset + i * 16;
+                    let r_info = read_u64_le(elf, p + 8);
+                    if (r_info as u32) == 10 {
+                        let r_offset = read_u64_le(elf, p) as usize;
+                        if r_offset >= text_off && r_offset < text_end {
+                            rel32_offsets.push(r_offset - text_off);
+                        }
+                    }
+                }
+            }
+            if !rel32_offsets.is_sorted() {
+                rel32_offsets.sort_unstable();
+            }
+        }
+
+        // Helper: tag v0..v2 PC-relative internal calls (`opc == 0x85, src == 0, imm != -1`,
+        // not an R_BPF_64_32 syscall reloc) in a `.text` slice starting at `base_pc`.
+        let tag_text_chunk = |chunk_mut: &mut [u8], base_pc: usize, rel_idx: &mut usize| -> Result<(), VerifyError> {
+            let rel_len = rel32_offsets.len();
+            for (i, slot) in chunk_mut.chunks_exact_mut(8).enumerate() {
+                let w = u64::from_le_bytes([
+                    slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+                ]);
+                if (w & 0xF0FF) != 0x0085 {
+                    continue;
+                }
+                let imm = (w >> 32) as i32;
+                if imm == -1 {
+                    continue;
+                }
+                let pc = base_pc + i;
+                let rel_off = pc * 8;
+                while *rel_idx < rel_len && rel32_offsets[*rel_idx] < rel_off {
+                    *rel_idx += 1;
+                }
+                if *rel_idx < rel_len && rel32_offsets[*rel_idx] == rel_off {
+                    continue;
+                }
+                let tgt = (pc as isize) + 1 + (imm as isize);
+                if tgt < 0 || (tgt as usize) >= num_slots {
+                    return Err(VerifyError::CallOutOfBounds(pc, tgt));
+                }
+                slot[1] |= 0x10; // tag as resolved internal PC-relative CallImm (`src = 1`)
+            }
+            Ok(())
+        };
+
+        // Pass 43A + 46B: Build contiguous `rodata` directly from `elf`, fusing v0..v2 `0x85`
+        // call tagging into L1-resident 8 KiB chunks of `.text` (0 full-`.text` RAM re-read!).
         let mut rodata = Vec::with_capacity(ro_len);
-        for sh in &ro_sections {
+        let mut tagged_text = ver.static_syscalls();
+        for sh in ro_sections.iter() {
             if sh.sh_size == 0 {
                 continue;
             }
@@ -889,7 +977,17 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
             if dst > rodata.len() {
                 rodata.resize(dst, 0);
             }
-            if dst == rodata.len() {
+            let is_text = !tagged_text
+                && sh.sh_offset == text_off
+                && sh.sh_size == text_sh.sh_size
+                && dst == text_ro_off;
+            if is_text && dst == rodata.len() {
+                let c_start = rodata.len();
+                rodata.extend_from_slice(&elf[text_off..text_end]);
+                let mut rel_idx = 0usize;
+                tag_text_chunk(&mut rodata[c_start..c_start + text_sh.sh_size], 0, &mut rel_idx)?;
+                tagged_text = true;
+            } else if dst == rodata.len() {
                 rodata.extend_from_slice(&elf[sh.sh_offset..sh.sh_offset + sh.sh_size]);
             } else {
                 let end = dst + sh.sh_size;
@@ -903,17 +1001,16 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
         if rodata.len() < ro_len {
             rodata.resize(ro_len, 0);
         }
-
-        let text_off = text_sh.sh_offset;
-        let text_end = text_off + text_sh.sh_size;
-        let text_ro_off = (text_sh.sh_addr as usize) - lowest_addr;
-        let num_slots = text_sh.sh_size / 8;
+        if !tagged_text {
+            let mut rel_idx = 0usize;
+            tag_text_chunk(&mut rodata[text_ro_off..text_ro_off + text_sh.sh_size], 0, &mut rel_idx)?;
+        }
 
         let map_file_off_to_ro = |r_offset: usize, len: usize| -> Option<usize> {
             if r_offset >= text_off && r_offset.saturating_add(len) <= text_end {
                 return Some(text_ro_off + (r_offset - text_off));
             }
-            for sh in &ro_sections {
+            for sh in ro_sections.iter() {
                 if r_offset >= sh.sh_offset
                     && r_offset.saturating_add(len) <= sh.sh_offset.saturating_add(sh.sh_size)
                 {
@@ -922,59 +1019,6 @@ pub fn parse_elf_shared_text(elf: &[u8]) -> Result<LoadedElfShared, VerifyError>
             }
             None
         };
-
-        // Collect `.text` offsets patched by R_BPF_64_32 so we don't treat relocated syscall slots as PC-relative calls.
-        let mut rel32_offsets: Vec<usize> = Vec::new();
-        if let Some(rel) = reldyn_sh {
-            let n_rel = rel.sh_size / 16;
-            for i in 0..n_rel {
-                let p = rel.sh_offset + i * 16;
-                let r_info = read_u64_le(elf, p + 8);
-                if (r_info as u32) == 10 {
-                    let r_offset = read_u64_le(elf, p) as usize;
-                    if r_offset >= text_off && r_offset < text_end {
-                        rel32_offsets.push(r_offset - text_off);
-                    }
-                }
-            }
-        }
-        if !rel32_offsets.is_sorted() {
-            rel32_offsets.sort_unstable();
-        }
-
-        // 1. Pre-pass: resolve v0..v2 PC-relative internal calls (`opc == 0x85, src == 0, imm != -1`,
-        //    not an R_BPF_64_32 syscall reloc) by tagging `src = 1` so our decoder produces `CallImm`!
-        //    Pass 45B: Single 64-bit word load + `(w & 0xF0FF) == 0x0085` fast filter (checks BOTH
-        //    `opc == 0x85` and `src == 0` in one ALU op!) + O(1) amortized monotone `rel32` cursor.
-        if !ver.static_syscalls() {
-            let text_mut = &mut rodata[text_ro_off..text_ro_off + text_sh.sh_size];
-            let mut rel_idx = 0usize;
-            let rel_len = rel32_offsets.len();
-            for (pc, chunk) in text_mut.chunks_exact_mut(8).enumerate() {
-                let w = u64::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-                ]);
-                if (w & 0xF0FF) != 0x0085 {
-                    continue;
-                }
-                let imm = (w >> 32) as i32;
-                if imm == -1 {
-                    continue;
-                }
-                let rel_off = pc * 8;
-                while rel_idx < rel_len && rel32_offsets[rel_idx] < rel_off {
-                    rel_idx += 1;
-                }
-                if rel_idx < rel_len && rel32_offsets[rel_idx] == rel_off {
-                    continue;
-                }
-                let tgt = (pc as isize) + 1 + (imm as isize);
-                if tgt < 0 || (tgt as usize) >= num_slots {
-                    return Err(VerifyError::CallOutOfBounds(pc, tgt));
-                }
-                chunk[1] |= 0x10; // tag as resolved internal PC-relative CallImm (`src = 1`)
-            }
-        }
 
         // 2. Apply all `.rel.dyn` dynamic relocations directly in-place on `rodata`
         //    (exact `solana-sbpf 0.26.0` semantics + 64-entry direct-mapped `r_sym` cache!).

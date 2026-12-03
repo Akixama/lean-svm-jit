@@ -527,41 +527,39 @@ theorem mapJmpCond_test32_set_exact (a b : UInt64) :
     evalCond (logicFlags32 (a.toUInt32 &&& b.toUInt32)) (mapJmpCond .set) = evalJcc32 .set a b := by
   simp [mapJmpCond, evalCond, logicFlags32, evalJcc32, bne]
 
-/-- **Tier 1 Theorem 1d:** Exact `test r, r` optimization for `imm == 0` (`eq`/`ne`/`slt`/`sge`)
-    AND `zf_reg` zero-flag reuse (whenever prior ALU set `f.zf = (a == 0)` for `eq`/`ne`)! -/
-theorem mapJmpCond_testZero64_exact (c : JmpCond)
-    (hc : c = .eq ∨ c = .ne ∨ c = .slt ∨ c = .sge) (a : UInt64) :
-    evalCond (logicFlags64 (a &&& a)) (mapJmpCond c) = evalJcc64 c a 0 := by
+/-- **Pass 46C (`test r, r` vs `cmp r, 0` Exact Flags Identity):**
+    `logicFlags64 (a &&& a) = subFlags64 a 0` and `logicFlags32 (a &&& a) = subFlags32 a 0`
+    for ALL `a` (both clear `CF = 0, OF = 0` and compute identical `ZF = (a == 0), SF = sign(a)`). -/
+theorem logicFlags64_self_eq_subFlags64_zero (a : UInt64) :
+    logicFlags64 (a &&& a) = subFlags64 a 0 := by
   have hAndSelf : a &&& a = a := by
     apply UInt64.eq_of_toBitVec_eq; exact BitVec.and_self
-  have hZeroI : (Int64.ofUInt64 (0 : UInt64)).toInt = 0 := by decide
-  rw [hAndSelf]
-  rcases hc with rfl | rfl | rfl | rfl
-  · simp [mapJmpCond, evalCond, logicFlags64, evalJcc64]
-  · simp [mapJmpCond, evalCond, logicFlags64, evalJcc64, bne]
-  · simp only [mapJmpCond, evalCond, logicFlags64, evalJcc64, u64_signbit_iff, hZeroI]
-    cases decide ((Int64.ofUInt64 a).toInt < 0) <;> rfl
-  · simp only [mapJmpCond, evalCond, logicFlags64, evalJcc64, u64_signbit_iff, hZeroI]
-    apply Bool.eq_iff_iff.mpr
-    simp only [beq_false, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq]
-    omega
+  have hSubZero : a - 0 = a := by
+    apply UInt64.eq_of_toBitVec_eq; exact BitVec.sub_zero a.toBitVec
+  simp [logicFlags64, subFlags64, hAndSelf, hSubZero]
+
+theorem logicFlags32_self_eq_subFlags32_zero (a : UInt32) :
+    logicFlags32 (a &&& a) = subFlags32 a 0 := by
+  have hAndSelf : a &&& a = a := by
+    apply UInt32.eq_of_toBitVec_eq; exact BitVec.and_self
+  have hSubZero : a - 0 = a := by
+    apply UInt32.eq_of_toBitVec_eq; exact BitVec.sub_zero a.toBitVec
+  simp [logicFlags32, subFlags32, hAndSelf, hSubZero]
+
+/-- **Tier 1 Theorem 1d (generalized in Pass 46C to ALL 10 non-`set` conditions!):**
+    Exact `test r, r` optimization for `imm == 0` across every `c ≠ .set`
+    (`eq`/`ne`/`gt`/`ge`/`lt`/`le`/`sgt`/`sge`/`slt`/`sle`). -/
+theorem mapJmpCond_testZero64_exact (c : JmpCond)
+    (hc : c ≠ .set) (a : UInt64) :
+    evalCond (logicFlags64 (a &&& a)) (mapJmpCond c) = evalJcc64 c a 0 := by
+  rw [logicFlags64_self_eq_subFlags64_zero]
+  exact mapJmpCond_sub64_exact c hc a 0
 
 theorem mapJmpCond_testZero32_exact (c : JmpCond)
-    (hc : c = .eq ∨ c = .ne ∨ c = .slt ∨ c = .sge) (a : UInt64) :
+    (hc : c ≠ .set) (a : UInt64) :
     evalCond (logicFlags32 (a.toUInt32 &&& a.toUInt32)) (mapJmpCond c) = evalJcc32 c a 0 := by
-  have hAndSelf : a.toUInt32 &&& a.toUInt32 = a.toUInt32 := by
-    apply UInt32.eq_of_toBitVec_eq; exact BitVec.and_self
-  have hZeroI : (Int32.ofUInt32 (0 : UInt64).toUInt32).toInt = 0 := by decide
-  rw [hAndSelf]
-  rcases hc with rfl | rfl | rfl | rfl
-  · simp [mapJmpCond, evalCond, logicFlags32, evalJcc32]
-  · simp [mapJmpCond, evalCond, logicFlags32, evalJcc32, bne]
-  · simp only [mapJmpCond, evalCond, logicFlags32, evalJcc32, u32_signbit_iff, hZeroI]
-    cases decide ((Int32.ofUInt32 a.toUInt32).toInt < 0) <;> rfl
-  · simp only [mapJmpCond, evalCond, logicFlags32, evalJcc32, u32_signbit_iff, hZeroI]
-    apply Bool.eq_iff_iff.mpr
-    simp only [beq_false, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq]
-    omega
+  rw [logicFlags32_self_eq_subFlags32_zero]
+  exact mapJmpCond_sub32_exact c hc a 0
 
 /-- **Tier 1 Theorem 1e (`zf_reg` Zero-Flag Reuse Soundness):**
     If the live x86-64 `Flags` satisfy `f.zf = (val == 0)` (as established by `add/sub/and/or/xor`
@@ -809,11 +807,9 @@ def validateJccSequence (is32 : Bool) (cond : JmpCond) (dst : Sbpf.Reg)
           -- `zf_reg` reuse: ONLY legal when `imm == 0`, `cond ∈ {eq, ne}`, AND `zfReady == true`!
           zfReady && imm == 0 && (cond == .eq || cond == .ne)
         | [.testRR64 a b] =>
-          !is32 && imm == 0 && a == xd && b == xd &&
-            (cond == .eq || cond == .ne || cond == .slt || cond == .sge)
+          !is32 && imm == 0 && a == xd && b == xd && cond != .set
         | [.testRR32 a b] =>
-          is32 && imm == 0 && a == xd && b == xd &&
-            (cond == .eq || cond == .ne || cond == .slt || cond == .sge)
+          is32 && imm == 0 && a == xd && b == xd && cond != .set
         | [.testImm64 a i] => !is32 && cond == .set && a == xd && i == imm
         | [.testImm32 a i] => is32 && cond == .set && a == xd && i == imm
         | [.cmpImm64 a i]  => !is32 && cond != .set && a == xd && i == imm
@@ -935,27 +931,15 @@ theorem validateJccSequence_sound {is32 : Bool} {cond : JmpCond} {dst : Sbpf.Reg
         | nil =>
           cases xi with
           | testRR64 a b =>
-            simp only [Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true, beq_iff_eq] at hVal
-            rcases hVal with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hc⟩
+            simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, beq_iff_eq] at hVal
+            rcases hVal with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hNeSet⟩
             simp only [hInv, Bool.false_eq_true, ↓reduceIte, hZeroSext]
-            have hc' : cond = .eq ∨ cond = .ne ∨ cond = .slt ∨ cond = .sge := by
-              rcases hc with ((h | h) | h) | h
-              · exact Or.inl h
-              · exact Or.inr (Or.inl h)
-              · exact Or.inr (Or.inr (Or.inl h))
-              · exact Or.inr (Or.inr (Or.inr h))
-            rw [mapJmpCond_testZero64_exact cond hc']
+            rw [mapJmpCond_testZero64_exact cond hNeSet]
           | testRR32 a b =>
-            simp only [Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] at hVal
-            rcases hVal with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hc⟩
+            simp only [Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at hVal
+            rcases hVal with ⟨⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩, hNeSet⟩
             simp only [hInv, ↓reduceIte, hZeroSext]
-            have hc' : cond = .eq ∨ cond = .ne ∨ cond = .slt ∨ cond = .sge := by
-              rcases hc with ((h | h) | h) | h
-              · exact Or.inl h
-              · exact Or.inr (Or.inl h)
-              · exact Or.inr (Or.inr (Or.inl h))
-              · exact Or.inr (Or.inr (Or.inr h))
-            rw [mapJmpCond_testZero32_exact cond hc']
+            rw [mapJmpCond_testZero32_exact cond hNeSet]
           | testImm64 a i =>
             simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hVal
             rcases hVal with ⟨⟨⟨rfl, rfl⟩, rfl⟩, rfl⟩

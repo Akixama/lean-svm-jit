@@ -559,11 +559,13 @@ fn negative_mutation_2_catches_p0_bug3_header_oob_and_cu_mismatch() {
 
 #[test]
 fn negative_mutation_3_catches_p0_bug4_unresolved_rel32_zero_fixup() {
-    let text = assemble(&[
-        insn(0x15, 1, 0, 1, 0),    // pc 0: jeq r1, 0, +1 (pc 2)
-        insn(0xb7, 0, 0, 0, 11),   // pc 1: mov r0, 11
-        insn(0x95, 0, 0, 0, 0),    // pc 2: exit
-    ]);
+    // Pad block 1 past 127 bytes so Pass 46A keeps `jeq r1, 0, +32` as a 6-byte `0F 84 rel32`!
+    let mut prog_insns = vec![insn(0x15, 1, 0, 32, 0)]; // pc 0: jeq r1, 0, +32 (pc 33)
+    for k in 1..=32 {
+        prog_insns.push(insn(0x07, 0, 0, 0, k * 1000)); // add64 r0, imm32 (7 bytes each -> >220B)
+    }
+    prog_insns.push(insn(0x95, 0, 0, 0, 0)); // pc 33: exit
+    let text = assemble(&prog_insns);
     let cfg = cfg_for(Version::V0);
     let prog = SbpfCompiledProgram::compile_with_mode(cfg, &text, 0, false, &|_| false, &|_| None)
         .expect("compile eager");
@@ -808,29 +810,33 @@ fn negative_mutation_7_tier1_branch_weakened_and_signed_cond() {
     let orig_x64 = hex_to_bytes(parse_artifact_field(&art, "x64_hex"));
     let old_hex = format!("x64_hex={}", parse_artifact_field(&art, "x64_hex"));
 
-    // Locate `0F 87` (`ja rel32`) strictly inside block `sp == 0` (note: trailing 6-byte `ja rel32`
-    // starts at `b0_end - 6`, so the upper bound must be inclusive!):
-    let mut jcc_pos = None;
-    let scan_end = b0_end.min(orig_x64.len()).saturating_sub(6);
-    for pos in (b0_off + 10)..=scan_end {
-        if orig_x64[pos] == 0x0F && orig_x64[pos + 1] == 0x87 {
-            jcc_pos = Some(pos);
-            break;
+    // Locate `ja` strictly inside block `sp == 0` — either 6-byte `0F 87 rel32` or Pass 46A
+    // compacted 2-byte `77 rel8` at the tail of block 0!
+    let block_end = b0_end.min(orig_x64.len());
+    let mut jcc_loc: Option<(usize, bool)> = None; // (cc_byte_offset, is_rel8)
+    if block_end >= b0_off + 12 && orig_x64[block_end - 2] == 0x77 {
+        jcc_loc = Some((block_end - 2, true));
+    } else if block_end >= b0_off + 16 {
+        for pos in (b0_off + 10)..=(block_end - 6) {
+            if orig_x64[pos] == 0x0F && orig_x64[pos + 1] == 0x87 {
+                jcc_loc = Some((pos + 1, false));
+                break;
+            }
         }
     }
-    let jcc_pos = jcc_pos.expect("failed to locate `0F 87` (ja) in block sp=0");
+    let (cc_pos, is_rel8) = jcc_loc.expect("failed to locate `0F 87` or `77` (ja) in block sp=0");
 
-    // 7a. Weaken `ja` (`0F 87`) -> `jae` (`0F 83`, strict -> non-strict!)
+    // 7a. Weaken `ja` (`0F 87`/`77`) -> `jae` (`0F 83`/`73`, strict -> non-strict!)
     let mut x64_ae = orig_x64.clone();
-    x64_ae[jcc_pos + 1] = 0x83;
+    x64_ae[cc_pos] = if is_rel8 { 0x73 } else { 0x83 };
     let mut_ae = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_ae)), 1);
     let (ok_ae, _, err_ae) = run_lean_validator(&mut_ae);
     assert!(!ok_ae && err_ae.contains("ERR_TIER1_BRANCH"), "expected ERR_TIER1_BRANCH for ja->jae, got ok={ok_ae} err='{err_ae}'");
     println!("[Mutation 7a / Tier 1 Weakened ja->jae CAUGHT] {err_ae}");
 
-    // 7b. Signedness bug: `ja` (`0F 87`, unsigned) -> `jg` (`0F 8F`, signed!)
+    // 7b. Signedness bug: `ja` (`0F 87`/`77`, unsigned) -> `jg` (`0F 8F`/`7F`, signed!)
     let mut x64_g = orig_x64;
-    x64_g[jcc_pos + 1] = 0x8F;
+    x64_g[cc_pos] = if is_rel8 { 0x7F } else { 0x8F };
     let mut_g = art.replacen(&old_hex, &format!("x64_hex={}", bytes_to_hex(&x64_g)), 1);
     let (ok_g, _, err_g) = run_lean_validator(&mut_g);
     assert!(!ok_g && err_g.contains("ERR_TIER1_BRANCH"), "expected ERR_TIER1_BRANCH for ja->jg, got ok={ok_g} err='{err_g}'");

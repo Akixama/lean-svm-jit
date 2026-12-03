@@ -2146,4 +2146,149 @@ theorem r35d_pure_leaf_compact_prologue_exact
   dsimp only
   omega
 
+-- ============================================================================
+-- Round 36 Proofs: Hardware `Bsr64` Software `clz64` Peephole, Generalized
+-- 2-Base Write-RCE Cold CoW Retry, Shared Cold `LBL_MEM_*` Fixed-Slow & L2
+-- Tails, and Direct/Backpatched Lazy Cold Transfers
+-- ============================================================================
+
+private theorem fin64_xor63_eq_sub :
+    ∀ k : Fin 64, (UInt64.ofNat k.val ^^^ (63 : UInt64)) = UInt64.ofNat (63 - k.val) := by
+  decide
+
+/-- **Round 36 Theorem 1 (`r36a_bsr64_clz64_exact`):**
+    Soundness of Pass 36A 4-instruction baseline x86-64 `clz64` lowering
+    (`mov edx, 127 | xor edx, edx; bsr dst, src; cmove dst, rdx; xor dst, 63`):
+    1. When `src = 0` (`ZF = 1`), `cmove` selects `127` (standard `clz64`) or `0` (`clz64(src | 1)`),
+       yielding `127 ^^^ 63 = 64` (`clz64 0`) and `0 ^^^ 63 = 63` (`clz64 1`).
+    2. When `src ≠ 0` (`ZF = 0`) with highest set bit index `k < 64` (`bsr64 src = k`),
+       `cmove` is a no-op and `k ^^^ 63 = 63 - k = clz64 src = clz64 (src | 1)`. -/
+theorem r36a_bsr64_clz64_exact
+    (isZero orOne : Bool) (k : Nat) (hk : k < 64) :
+    let fallback : UInt64 := if orOne then 0 else 127
+    let afterCmove : UInt64 := if isZero then fallback else UInt64.ofNat k
+    let res : UInt64 := afterCmove ^^^ (63 : UInt64)
+    let expected : UInt64 :=
+      if isZero then (if orOne then 63 else 64) else UInt64.ofNat (63 - k)
+    res = expected := by
+  dsimp only
+  cases isZero
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    exact fin64_xor63_eq_sub ⟨k, hk⟩
+  · cases orOne <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> decide
+
+/-- **Round 36 Theorem 2 (`r36b_two_base_cow_retry_exact`):**
+    Soundness of Pass 36B generalized 2-base Write-RCE cold CoW retry (`base_r2` write, `base_r` write,
+    or both) and exact host stack-depth discipline across `PushReg(Rax)` / `use_rcx_save`:
+    1. `base_r2` CoW retry runs BEFORE `PushReg(Rax)` (depth `0`), resumes at `cow_base2_resume_off`
+       at depth `0`, and on failure falls into `deopt_cold_off` at depth `0` (0 pops!).
+    2. `base_r` CoW retry runs at depth `if pushedR2 then 1 else 0`, resumes at `cow_base1_resume_off`
+       preserving that exact depth, and on failure pops `if pushedR2 then 1 else 0` before entering
+       `deopt_cold_off` at exact depth `0`! -/
+theorem r36b_two_base_cow_retry_exact
+    (pushedR2 : Bool)
+    (span2M1 hostPtr2 : UInt64)
+    (hSpan2 : span2M1.toNat ≤ 254)
+    (hHost2Pos : 0 < hostPtr2.toNat)
+    (hHost2NoWrap : hostPtr2.toNat + span2M1.toNat < 2 ^ 64) :
+    let depthAtB2 : Nat := 0
+    let depthAtB1 : Nat := if pushedR2 then 1 else 0
+    let popsOnB1Fail : Nat := if pushedR2 then 1 else 0
+    let op2 : UInt64 := span2M1 + 257
+    let shiftedPtr2 : UInt64 := hostPtr2 + (op2 - 257)
+    (depthAtB2 = 0) ∧
+    (depthAtB1 - popsOnB1Fail = 0) ∧
+    (shiftedPtr2 = hostPtr2 + span2M1) ∧
+    (shiftedPtr2 ≠ 0) ∧
+    (shiftedPtr2 - span2M1 = hostPtr2) := by
+  have h35 := r35a_rce_cow_resolve_w_op_and_ptr_exact span2M1 hostPtr2 hSpan2 hHost2Pos hHost2NoWrap
+  refine ⟨rfl, ?_, h35.2.2.2.1, h35.2.2.2.2.1, h35.2.2.2.2.2⟩
+  cases pushedR2 <;> rfl
+
+/-- **Round 36 Theorem 3 (`r36c_mem_shared_cold_tails_exact`):**
+    Soundness of Pass 36C shared cold `LBL_MEM_FIXED_SLOW_TAIL_{R,W}` and `LBL_MEM_L2_TAIL_{R,W}`
+    across all 8 `LBL_MEM_{R,W}_{1,2,4,8}` helpers (`wM1 ∈ {0, 1, 3, 7}`):
+    1. Bounds check `(vmAddr - regVaddr) + wM1 < regLen` and shifted host pointer
+       `((vmAddr - regVaddr) + wM1) + regHostPtr = (regHostPtr + (vmAddr - regVaddr)) + wM1`
+       are bit-exact with the inlined helper.
+    2. On L2 miss, `op = wM1 + (if isStore then 257 else 1)` packs exact `width = wM1 + 1` in
+       bits `[0..8)` and exact `isStore` in bit `8` for `LBL_MEM_MISS_HELPER` (`CB_KIND_RESOLVE_ADDR`). -/
+theorem r36c_mem_shared_cold_tails_exact
+    (vmAddr regVaddr regLen regHostPtr wM1 : UInt64) (isStore : Bool)
+    (hGe : regVaddr.toNat ≤ vmAddr.toNat)
+    (hWm1 : wM1.toNat ≤ 7)
+    (hNoWrapOff : (vmAddr.toNat - regVaddr.toNat) + wM1.toNat < 2 ^ 64)
+    (hInBounds : (vmAddr.toNat - regVaddr.toNat) + wM1.toNat < regLen.toNat) :
+    let off : UInt64 := vmAddr - regVaddr
+    let endOff : UInt64 := off + wM1
+    let op : UInt64 := wM1 + (if isStore then 257 else 1)
+    (endOff < regLen) ∧
+    (endOff + regHostPtr = (regHostPtr + off) + wM1) ∧
+    ((op &&& (0xFF : UInt64)).toNat = wM1.toNat + 1) ∧
+    (((op >>> 8) &&& (1 : UInt64)).toNat = if isStore then 1 else 0) := by
+  have hCore := r35c_rce_shared_cold_tails_exact vmAddr regVaddr regLen regHostPtr wM1
+    hGe (by omega) hNoWrapOff hInBounds
+  refine ⟨hCore.1, hCore.2, ?_, ?_⟩
+  · cases isStore <;> simp only [Bool.false_eq_true, ↓reduceIte]
+    · have hOpNat : (wM1 + (1 : UInt64)).toNat = wM1.toNat + 1 := by
+        rw [UInt64.toNat_add]; change (wM1.toNat + 1) % 2 ^ 64 = wM1.toNat + 1; omega
+      rw [UInt64.toNat_and, hOpNat]
+      change (wM1.toNat + 1) &&& 255 = wM1.toNat + 1
+      have hMod : (wM1.toNat + 1) &&& 255 = (wM1.toNat + 1) % 256 := by
+        simpa using (Nat.and_two_pow_sub_one_eq_mod (wM1.toNat + 1) 8)
+      rw [hMod]; omega
+    · have hOpNat : (wM1 + (257 : UInt64)).toNat = wM1.toNat + 257 := by
+        rw [UInt64.toNat_add]; change (wM1.toNat + 257) % 2 ^ 64 = wM1.toNat + 257; omega
+      rw [UInt64.toNat_and, hOpNat]
+      change (wM1.toNat + 257) &&& 255 = wM1.toNat + 1
+      have hMod : (wM1.toNat + 257) &&& 255 = (wM1.toNat + 257) % 256 := by
+        simpa using (Nat.and_two_pow_sub_one_eq_mod (wM1.toNat + 257) 8)
+      rw [hMod]; omega
+  · cases isStore <;> simp only [Bool.false_eq_true, ↓reduceIte]
+    · have hOpNat : (wM1 + (1 : UInt64)).toNat = wM1.toNat + 1 := by
+        rw [UInt64.toNat_add]; change (wM1.toNat + 1) % 2 ^ 64 = wM1.toNat + 1; omega
+      rw [UInt64.toNat_and, UInt64.toNat_shiftRight, hOpNat]
+      change ((wM1.toNat + 1) >>> (8 % 64)) &&& 1 = 0
+      have hShr : (wM1.toNat + 1) >>> (8 % 64) = (wM1.toNat + 1) / 256 := by
+        simp [Nat.shiftRight_eq_div_pow]
+      rw [hShr]
+      have hDiv : (wM1.toNat + 1) / 256 = 0 := by omega
+      rw [hDiv]; rfl
+    · have hOpNat : (wM1 + (257 : UInt64)).toNat = wM1.toNat + 257 := by
+        rw [UInt64.toNat_add]; change (wM1.toNat + 257) % 2 ^ 64 = wM1.toNat + 257; omega
+      rw [UInt64.toNat_and, UInt64.toNat_shiftRight, hOpNat]
+      change ((wM1.toNat + 257) >>> (8 % 64)) &&& 1 = 1
+      have hShr : (wM1.toNat + 257) >>> (8 % 64) = (wM1.toNat + 257) / 256 := by
+        simp [Nat.shiftRight_eq_div_pow]
+      rw [hShr]
+      have hDiv : (wM1.toNat + 257) / 256 = 1 := by omega
+      rw [hDiv]; rfl
+
+/-- **Round 36 Theorem 4 (`r36d_lazy_cold_edge_backpatch_exact`):**
+    Soundness of Pass 36D direct & live-backpatched Lazy cold-buffer `jmp rel32` edges:
+    For a batch placed at `dstRx = arenaBase + batchBaseOff` with `hotLen` hot bytes followed
+    immediately by `e.cold`:
+    1. A cold `jmp rel32` displacement at `coldPatchOff` lives at arena-relative offset
+       `arenaRelOff = batchBaseOff + hotLen + coldPatchOff` (`nextIp = dstRx + hotLen + coldPatchOff + 4`).
+    2. Intra-batch resolution (`rel = hotTgt - (hotLen + coldPatchOff + 4)`) lands at exact
+       `dstRx + hotTgt`.
+    3. Cross-batch resolution (`rel = (arenaBase + curOff) - nextIp`) lands at exact
+       `arenaBase + curOff`.
+    4. Pending atomic backpatch at `arenaRelOff` to future `futureTgtOff` computes
+       `rel = futureTgtOff - (arenaRelOff + 4)` landing at exact `arenaBase + futureTgtOff`! -/
+theorem r36d_lazy_cold_edge_backpatch_exact
+    (arenaBase batchBaseOff hotLen coldPatchOff hotTgt curOff futureTgtOff : Int) :
+    let dstRx : Int := arenaBase + batchBaseOff
+    let absPatch : Int := hotLen + coldPatchOff
+    let nextIp : Int := dstRx + absPatch + 4
+    let arenaRelOff : Int := batchBaseOff + absPatch
+    let relIntra : Int := hotTgt - (absPatch + 4)
+    let relCross : Int := (arenaBase + curOff) - nextIp
+    let relBackpatch : Int := futureTgtOff - (arenaRelOff + 4)
+    (nextIp + relIntra = dstRx + hotTgt) ∧
+    (nextIp + relCross = arenaBase + curOff) ∧
+    (arenaBase + (arenaRelOff + 4) + relBackpatch = arenaBase + futureTgtOff) := by
+  dsimp only
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

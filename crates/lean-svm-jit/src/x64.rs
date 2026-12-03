@@ -168,6 +168,8 @@ pub enum Insn {
     Neg32(Reg),
     ImulRR64(Reg, Reg),
     ImulRR32(Reg, Reg),
+    Bsr64(Reg, Reg),
+    Cmove64(Reg, Reg),
     ImulImm64(Reg, Reg, i32),
     ImulImm32(Reg, Reg, i32),
     Mul64(Reg),
@@ -335,6 +337,8 @@ pub const fn encoded_len(i: Insn) -> usize {
         | Insn::CallReg(_) => 3,
         Insn::ImulRR64(..)
         | Insn::ImulRR32(..)
+        | Insn::Bsr64(..)
+        | Insn::Cmove64(..)
         | Insn::ShlImm64(..)
         | Insn::ShrImm64(..)
         | Insn::SarImm64(..)
@@ -477,6 +481,8 @@ pub fn encode_insn(i: Insn, out: &mut Vec<u8>) {
         Insn::Neg32(d) => out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0xF7, modrm(3, 3, d.lo3())]),
         Insn::ImulRR64(d, s) => out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x0F, 0xAF, modrm(3, d.lo3(), s.lo3())]),
         Insn::ImulRR32(d, s) => out.extend_from_slice(&[rex(0, d.hi1(), 0, s.hi1()), 0x0F, 0xAF, modrm(3, d.lo3(), s.lo3())]),
+        Insn::Bsr64(d, s) => out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x0F, 0xBD, modrm(3, d.lo3(), s.lo3())]),
+        Insn::Cmove64(d, s) => out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x0F, 0x44, modrm(3, d.lo3(), s.lo3())]),
         Insn::ImulImm64(d, s, imm) => {
             out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x69, modrm(3, d.lo3(), s.lo3())]);
             out.extend_from_slice(&imm.to_le_bytes());
@@ -1013,6 +1019,15 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         0x0F => {
             let b2 = *bs.get(2)?;
             match b2 {
+                0x44 if rx_w == 1 && rx_x == 0 => {
+                    let m = *bs.get(3)?;
+                    if ((m >> 6) & 3) != 3 {
+                        return None;
+                    }
+                    let d = dec_reg(rx_r, (m >> 3) & 7)?;
+                    let s = dec_reg(rx_b, m & 7)?;
+                    Some((Insn::Cmove64(d, s), 4))
+                }
                 0xAF if rx_x == 0 => {
                     let m = *bs.get(3)?;
                     if ((m >> 6) & 3) != 3 {
@@ -1021,6 +1036,15 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     let d = dec_reg(rx_r, (m >> 3) & 7)?;
                     let s = dec_reg(rx_b, m & 7)?;
                     Some((if rx_w == 1 { Insn::ImulRR64(d, s) } else { Insn::ImulRR32(d, s) }, 4))
+                }
+                0xBD if rx_w == 1 && rx_x == 0 => {
+                    let m = *bs.get(3)?;
+                    if ((m >> 6) & 3) != 3 {
+                        return None;
+                    }
+                    let d = dec_reg(rx_r, (m >> 3) & 7)?;
+                    let s = dec_reg(rx_b, m & 7)?;
+                    Some((Insn::Bsr64(d, s), 4))
                 }
                 0xB6 if rx_w == 0 => {
                     let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[3..])?;
@@ -1795,6 +1819,20 @@ unsafe fn exec_x64_raw_inner<F: FnMut(usize, Insn)>(
             }
             Insn::ImulRR64(d, s) => regs[d as usize] = regs[d as usize].wrapping_mul(regs[s as usize]),
             Insn::ImulRR32(d, s) => regs[d as usize] = (regs[d as usize] as u32).wrapping_mul(regs[s as usize] as u32) as u64,
+            Insn::Bsr64(d, s) => {
+                let v = regs[s as usize];
+                if v == 0 {
+                    flags.zf = true;
+                } else {
+                    flags.zf = false;
+                    regs[d as usize] = (63 - v.leading_zeros()) as u64;
+                }
+            }
+            Insn::Cmove64(d, s) => {
+                if flags.zf {
+                    regs[d as usize] = regs[s as usize];
+                }
+            }
             Insn::ImulImm64(d, s, imm) => regs[d as usize] = regs[s as usize].wrapping_mul(imm as i64 as u64),
             Insn::ImulImm32(d, s, imm) => regs[d as usize] = (regs[s as usize] as u32).wrapping_mul(imm as u32) as u64,
             Insn::Mul64(s) => {

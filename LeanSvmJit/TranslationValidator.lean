@@ -2364,7 +2364,7 @@ private def writesRbp : ProdInsn → Bool
   | .andRR64 d _ | .andRR32 d _ | .andImm64 d _ | .andImm32 d _
   | .orRR64 d _  | .orRR32 d _  | .orImm64 d _  | .orImm32 d _
   | .xorRR64 d _ | .xorRR32 d _ | .xorImm64 d _ | .xorImm32 d _
-  | .neg64 d | .neg32 d | .imulRR64 d _ | .imulRR32 d _ | .imulImm64 d _ _ | .imulImm32 d _ _
+  | .neg64 d | .neg32 d | .imulRR64 d _ | .imulRR32 d _ | .bsr64 d _ | .cmove64 d _ | .imulImm64 d _ _ | .imulImm32 d _ _
   | .shlImm64 d _ | .shrImm64 d _ | .sarImm64 d _ | .shlCl64 d | .shrCl64 d | .sarCl64 d
   | .shlImm32 d _ | .shrImm32 d _ | .sarImm32 d _ | .shlCl32 d | .shrCl32 d | .sarCl32 d
   | .rol16Imm d _ | .rol64Imm d _ | .ror64Imm d _ | .rol32Imm d _ | .ror32Imm d _
@@ -2608,7 +2608,7 @@ private def prodWrittenReg? : ProdInsn → Option X64.Reg
   | .andRR64 d _ | .andRR32 d _ | .andImm64 d _ | .andImm32 d _
   | .orRR64 d _  | .orRR32 d _  | .orImm64 d _  | .orImm32 d _
   | .xorRR64 d _ | .xorRR32 d _ | .xorImm64 d _ | .xorImm32 d _
-  | .neg64 d | .neg32 d | .imulRR64 d _ | .imulRR32 d _ | .imulImm64 d _ _ | .imulImm32 d _ _
+  | .neg64 d | .neg32 d | .imulRR64 d _ | .imulRR32 d _ | .bsr64 d _ | .cmove64 d _ | .imulImm64 d _ _ | .imulImm32 d _ _
   | .shlImm64 d _ | .shrImm64 d _ | .sarImm64 d _ | .shlCl64 d | .shrCl64 d | .sarCl64 d
   | .shlImm32 d _ | .shrImm32 d _ | .sarImm32 d _ | .shlCl32 d | .shrCl32 d | .sarCl32 d
   | .rol16Imm d _ | .rol64Imm d _ | .ror64Imm d _ | .rol32Imm d _ | .ror32Imm d _

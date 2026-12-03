@@ -544,7 +544,11 @@ const LBL_RCE_L2_TAIL_R: u32 = 84;
 const LBL_RCE_L2_TAIL_W: u32 = 85;
 const LBL_RCE_FIXED_SLOW_TAIL_R: u32 = 86;
 const LBL_RCE_FIXED_SLOW_TAIL_W: u32 = 87;
-const NUM_GLOBAL_LBLS: usize = 88;
+const LBL_MEM_L2_TAIL_R: u32 = 88;
+const LBL_MEM_L2_TAIL_W: u32 = 89;
+const LBL_MEM_FIXED_SLOW_TAIL_R: u32 = 90;
+const LBL_MEM_FIXED_SLOW_TAIL_W: u32 = 91;
+const NUM_GLOBAL_LBLS: usize = 92;
 
 /// Pass 29B/32C: Lazy shrink-wrap code packed into bits `[24..32)` of `Rdx` on `LBL_DISPATCH_SW`
 /// (`0` = canonical `Full`, `1..=6` = `CalleeFrameKind`, `7` = `FullInternal` guaranteed `depth >= 1`,
@@ -1215,6 +1219,8 @@ struct FastEmitter {
     /// `(hot_patch_off, tgt_leader_idx)` for forward intra-batch edges (0 `binary_search` in Pass 3!).
     lazy_batch_internal_edges: Vec<(u32, usize)>,
     lazy_batch_pending_edges: Vec<(u32, usize)>,
+    /// Pass 36D: `(cold_patch_off, target_pc)` for cold-buffer direct/backpatched `jmp rel32` edges.
+    lazy_batch_pending_cold_edges: Vec<(u32, usize)>,
     /// Pass 29B: `(hot_call_patch_off, target_pc)` for uncompiled shrink-wrapped callees.
     lazy_batch_sw_pending_edges: Vec<(u32, usize)>,
     /// Pass 22A: 128-entry generation-tagged direct-mapped cache `(gen_tag, target_pc, cold_off)`
@@ -1476,6 +1482,7 @@ impl FastEmitter {
             lazy_dual_patch: false,
             lazy_batch_internal_edges: Vec::new(),
             lazy_batch_pending_edges: Vec::new(),
+            lazy_batch_pending_cold_edges: Vec::new(),
             lazy_batch_sw_pending_edges: Vec::new(),
             lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
@@ -1589,6 +1596,7 @@ impl FastEmitter {
             lazy_dual_patch: false,
             lazy_batch_internal_edges: Vec::new(),
             lazy_batch_pending_edges: Vec::new(),
+            lazy_batch_pending_cold_edges: Vec::new(),
             lazy_batch_sw_pending_edges: Vec::new(),
             lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
@@ -1702,6 +1710,7 @@ impl FastEmitter {
             lazy_dual_patch: true,
             lazy_batch_internal_edges: Vec::with_capacity(128),
             lazy_batch_pending_edges: Vec::with_capacity(128),
+            lazy_batch_pending_cold_edges: Vec::with_capacity(32),
             lazy_batch_sw_pending_edges: Vec::with_capacity(32),
             lazy_cold_stubs: [(0, 0, 0); 128],
             lazy_existing_pc_offsets: std::ptr::null(),
@@ -1828,6 +1837,7 @@ impl FastEmitter {
         self.local_offs.clear();
         self.lazy_batch_internal_edges.clear();
         self.lazy_batch_pending_edges.clear();
+        self.lazy_batch_pending_cold_edges.clear();
         self.lazy_batch_sw_pending_edges.clear();
         if gen_tag == (1 << 8) {
             self.lazy_cold_stubs = [(0, 0, 0); 128];
@@ -5027,7 +5037,6 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     let lbl = mem_resolve_lbl(w, is_store);
     e.define_hot(lbl);
     let width_i32 = w.bytes() as i32;
-    let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
     let (fixed_fast_len_off, fixed_fast_hptr_off, need_width_add) = match width_i32 {
         8 => (
             if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF },
@@ -5049,16 +5058,11 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     // saves 2 insns on EVERY L1 account hit (13→11 for W=1, 14→12 for W=2,4) with 0 Fixed regression!
     let l1_fast = !is_store && matches!(w, MemWidth::B1 | MemWidth::B2 | MemWidth::B4);
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
-    let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
     let fixed_slow_restore = e.fresh_local();
-    let fixed_miss_undo_lbl = e.fresh_local();
-    let fixed_miss_lbl = e.fresh_local();
     let acct_tlb_lbl = e.fresh_local();
     let l1_miss_undo_lbl = e.fresh_local();
     let l2_probe_lbl = e.fresh_local();
-    let l2_miss_undo_lbl = e.fresh_local();
-    let slow_miss_lbl = e.fresh_local();
 
     // 1. Pass 33A base-biased flat SIB*8 fixed-region fast path (`vm_addr >> 32 < 4`, `vaddr == slot << 32`):
     //    8 insns for Fixed-first W=1,4,8 (0 `mov eax, eax`, 0 `shl`, 0 `vaddr` load, 0 `jb`!)
@@ -5089,43 +5093,17 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         X64Insn::Ret,
     ]);
 
-    // Cold restore + exact `fixed_regions[slot]` fallback (`Rax` already holds full `vm_addr`!).
+    // Pass 36C: Shared cold `fixed_slow_restore` tail across all 8 `LBL_MEM_{R,W}_{1,2,4,8}` helpers!
     e.define_hot(fixed_slow_restore);
     if need_width_add {
         e.emit_hot(X64Insn::SubImm64(Reg::Rax, width_i32 - 1));
     }
-    e.emit_hot_all(&[
-        X64Insn::ShlImm64(Reg::Rdx, 5),
-        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
-    ]);
-    if width_i32 == 1 {
-        e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax));
-        e.jcc_hot(Cond::Be, fixed_miss_lbl);
+    e.emit_hot(X64Insn::StoreMemImm64(Reg::R15, CTX_SLOW_MEM_VAL_OFF, width_i32 - 1));
+    e.jmp_hot(if is_store {
+        LBL_MEM_FIXED_SLOW_TAIL_W
     } else {
-        e.jcc_hot(Cond::B, fixed_miss_lbl);
-        e.emit_hot_all(&[
-            X64Insn::AddImm64(Reg::Rax, width_i32 - 1),
-            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax),
-        ]);
-        e.jcc_hot(Cond::Be, fixed_miss_undo_lbl);
-    }
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF + 24),
-        X64Insn::Ret,
-    ]);
-
-    if width_i32 > 1 {
-        e.define_hot(fixed_miss_undo_lbl);
-        e.emit_hot(X64Insn::AddImm64(Reg::Rax, -(width_i32 - 1)));
-    }
-    e.define_hot(fixed_miss_lbl);
-    e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
-    if l1_fast {
-        e.emit_hot_all(&[
-            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-            X64Insn::ShrImm64(Reg::Rdx, 15),
-        ]);
-    }
+        LBL_MEM_FIXED_SLOW_TAIL_R
+    });
 
     // 2. Level-1 64-entry account software TLB (`((va>>15) & 0x7E0) == ((va>>20) & 63) * 32`).
     e.define_hot(acct_tlb_lbl);
@@ -5155,7 +5133,7 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
         X64Insn::Ret,
     ]);
 
-    // 3. Level-2 64-entry small-account software TLB (`((va>>2)^(va>>8)) & 0x7E0`; 0 Rcx clobber!).
+    // Pass 36C: Shared cold L2 `small_tlb` + miss tail across all 8 `LBL_MEM_{R,W}_{1,2,4,8}` helpers!
     if width_i32 > 1 {
         e.define_hot(l1_miss_undo_lbl);
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, -(width_i32 - 1)));
@@ -5163,43 +5141,9 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     e.define_hot(l2_probe_lbl);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 2),
-        X64Insn::Ror64Imm(Reg::Rax, 8),
-        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::Rol64Imm(Reg::Rax, 8),
-        X64Insn::AndImm64(Reg::Rdx, 0x7E0),
-        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
+        X64Insn::MovImm32(Reg::Rdx, (width_i32 - 1) as u32),
     ]);
-    if width_i32 == 1 {
-        e.emit_hot(X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l2_len_off, Reg::Rax));
-        e.jcc_hot(Cond::Be, slow_miss_lbl);
-    } else {
-        e.jcc_hot(Cond::B, slow_miss_lbl);
-        e.emit_hot_all(&[
-            X64Insn::AddImm64(Reg::Rax, width_i32 - 1),
-            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l2_len_off, Reg::Rax),
-        ]);
-        e.jcc_hot(Cond::Be, l2_miss_undo_lbl);
-    }
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF + 24),
-        X64Insn::Ret,
-    ]);
-
-    // 4. TLB miss: restore `vm_addr` in Rax, pack `(is_store << 8) | width` in Rdx (preserving Rcx!),
-    //    and tail-jump to shared `LBL_MEM_MISS_HELPER`.
-    if width_i32 > 1 {
-        e.define_hot(l2_miss_undo_lbl);
-        e.emit_hot(X64Insn::AddImm64(Reg::Rax, -(width_i32 - 1)));
-    }
-    e.define_hot(slow_miss_lbl);
-    let packed = (((is_store as u32) << 8) | (w.bytes() as u32)) as u32;
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
-        X64Insn::MovImm32(Reg::Rdx, packed),
-    ]);
-    e.jmp_hot(LBL_MEM_MISS_HELPER);
+    e.jmp_hot(if is_store { LBL_MEM_L2_TAIL_W } else { LBL_MEM_L2_TAIL_R });
 }
 
 /// Ultra-fast 0-push/pop (or 1B push/pop Rcx when `preserve_rcx`) RCE span resolver
@@ -5355,15 +5299,11 @@ fn emit_rce_resolve_fast_hot(e: &mut FastEmitter, is_store: bool, preserve_rcx: 
 fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
     let lbl = if is_store { LBL_RCE_RESOLVE_CONST_W } else { LBL_RCE_RESOLVE_CONST_R };
     e.define_hot(lbl);
-    let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
     let fixed_fast_len_off = if is_store { CTX_FIXED_FAST_WEND1_OFF } else { CTX_FIXED_FAST_REND1_OFF };
     let l1_fast = !is_store;
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
-    let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
 
     let fixed_slow_restore = e.fresh_local();
-    let fixed_miss_undo = e.fresh_local();
-    let fixed_miss = e.fresh_local();
     let try_l1 = e.fresh_local();
     let l1_miss_undo = e.fresh_local();
     let l1_miss = e.fresh_local();
@@ -5396,33 +5336,20 @@ fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::Ret,
     ]);
 
+    // Pass 36C: Reuse shared `LBL_RCE_FIXED_SLOW_TAIL_{R,W}` (saves ~110 B/preamble!).
     e.define_hot(fixed_slow_restore);
     e.emit_hot_all(&[
         X64Insn::SubRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-        X64Insn::ShlImm64(Reg::Rdx, 5),
-        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
+        X64Insn::PushReg(Reg::Rdx),
+        X64Insn::Load64(Reg::Rdx, Reg::Rbp, HOST_R10_RBP_OFF),
+        X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_SLOW_MEM_VAL_OFF),
+        X64Insn::PopReg(Reg::Rdx),
     ]);
-    e.jcc_hot(Cond::B, fixed_miss);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax),
-    ]);
-    e.jcc_hot(Cond::Be, fixed_miss_undo);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF + 24),
-        X64Insn::Ret,
-    ]);
-
-    e.define_hot(fixed_miss_undo);
-    e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF));
-    e.define_hot(fixed_miss);
-    e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF));
-    if l1_fast {
-        e.emit_hot_all(&[
-            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-            X64Insn::ShrImm64(Reg::Rdx, 15),
-        ]);
-    }
+    e.jmp_hot(if is_store {
+        LBL_RCE_FIXED_SLOW_TAIL_W
+    } else {
+        LBL_RCE_FIXED_SLOW_TAIL_R
+    });
 
     // 2. L1 account TLB: 12 insns total on `CONST_R` (Pass 33B), 14 insns on `CONST_W`, 0 Rcx clobber!
     e.define_hot(try_l1);
@@ -5447,29 +5374,15 @@ fn emit_rce_resolve_const_fast_hot(e: &mut FastEmitter, is_store: bool) {
         X64Insn::Ret,
     ]);
 
+    // Pass 36C: Reuse shared `LBL_RCE_L2_TAIL_{R,W}` (saves ~140 B/preamble!).
     e.define_hot(l1_miss_undo);
     e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF));
     e.define_hot(l1_miss);
     e.emit_hot_all(&[
         X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
-        X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::ShrImm64(Reg::Rdx, 2),
-        X64Insn::Ror64Imm(Reg::Rax, 8),
-        X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
-        X64Insn::Rol64Imm(Reg::Rax, 8),
-        X64Insn::AndImm64(Reg::Rdx, 0x7E0),
-        X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
+        X64Insn::Load64(Reg::Rdx, Reg::Rbp, HOST_R10_RBP_OFF),
     ]);
-    e.jcc_hot(Cond::B, LBL_RCE_MISS_RET);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMem64(Reg::Rax, Reg::Rbp, HOST_R10_RBP_OFF),
-        X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l2_len_off, Reg::Rax),
-    ]);
-    e.jcc_hot(Cond::Be, LBL_RCE_MISS_RET);
-    e.emit_hot_all(&[
-        X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF + 24),
-        X64Insn::Ret,
-    ]);
+    e.jmp_hot(if is_store { LBL_RCE_L2_TAIL_W } else { LBL_RCE_L2_TAIL_R });
 }
 
 /// Pass 20A: Specialized `Rcx`-preserving constant-span RCE resolver (`LBL_RCE_{R,W}_{7,15,23,31,39}`).
@@ -5939,6 +5852,98 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
             X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF + 24),
             X64Insn::Ret,
         ]);
+    }
+    // Pass 36C: Shared cold fixed-slow & L2-miss tails for ALL 8 `LBL_MEM_{R,W}_{1,2,4,8}` helpers!
+    // Saves ~1.0 KiB per preamble with 0 extra hot insns on Fixed or L1 hits and 0 `Rcx` clobber.
+    for &(is_store, fixed_lbl, l2_lbl) in &[
+        (false, LBL_MEM_FIXED_SLOW_TAIL_R, LBL_MEM_L2_TAIL_R),
+        (true, LBL_MEM_FIXED_SLOW_TAIL_W, LBL_MEM_L2_TAIL_W),
+    ] {
+        let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
+        let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
+        let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
+        let fixed_miss_undo = e.fresh_local();
+        let fixed_miss = e.fresh_local();
+        let l1_miss_undo = e.fresh_local();
+        let l1_miss = e.fresh_local();
+        let l2_body = e.fresh_local();
+        let l2_miss_undo = e.fresh_local();
+        let slow_miss = e.fresh_local();
+
+        // `LBL_MEM_FIXED_SLOW_TAIL_{R,W}`: `Rax = vm_addr`, `Rdx = slot ∈ 0..3`, `[R15 + SLOW_MEM_VAL] = w-1`.
+        e.define_hot(fixed_lbl);
+        e.emit_hot_all(&[
+            X64Insn::ShlImm64(Reg::Rdx, 5),
+            X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
+        ]);
+        e.jcc_hot(Cond::B, fixed_miss);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF),
+            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, fixed_len_off, Reg::Rax),
+        ]);
+        e.jcc_hot(Cond::Be, fixed_miss_undo);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF + 24),
+            X64Insn::Ret,
+        ]);
+        e.define_hot(fixed_miss_undo);
+        e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF));
+        e.define_hot(fixed_miss);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_FIXED_REGIONS_OFF),
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 15),
+            X64Insn::AndImm64(Reg::Rdx, 0x7E0),
+            X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF),
+        ]);
+        e.jcc_hot(Cond::B, l1_miss);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF),
+            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l1_len_off, Reg::Rax),
+        ]);
+        e.jcc_hot(Cond::Be, l1_miss_undo);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF + 24),
+            X64Insn::Ret,
+        ]);
+        e.define_hot(l1_miss_undo);
+        e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF));
+        e.define_hot(l1_miss);
+        e.emit_hot(X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_TLB_OFF));
+        e.jmp_hot(l2_body);
+
+        // `LBL_MEM_L2_TAIL_{R,W}`: `Rax = vm_addr`, `Rdx = w-1`.
+        e.define_hot(l2_lbl);
+        e.emit_hot(X64Insn::Store64(Reg::R15, Reg::Rdx, CTX_SLOW_MEM_VAL_OFF));
+        e.define_hot(l2_body);
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::ShrImm64(Reg::Rdx, 2),
+            X64Insn::Ror64Imm(Reg::Rax, 8),
+            X64Insn::XorRR64(Reg::Rdx, Reg::Rax),
+            X64Insn::Rol64Imm(Reg::Rax, 8),
+            X64Insn::AndImm64(Reg::Rdx, 0x7E0),
+            X64Insn::SubRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
+        ]);
+        e.jcc_hot(Cond::B, slow_miss);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF),
+            X64Insn::CmpMemSibRR64(Reg::R15, Reg::Rdx, l2_len_off, Reg::Rax),
+        ]);
+        e.jcc_hot(Cond::Be, l2_miss_undo);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF + 24),
+            X64Insn::Ret,
+        ]);
+        e.define_hot(l2_miss_undo);
+        e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::R15, CTX_SLOW_MEM_VAL_OFF));
+        e.define_hot(slow_miss);
+        e.emit_hot_all(&[
+            X64Insn::AddRegMemSib64(Reg::Rax, Reg::R15, Reg::Rdx, CTX_SMALL_TLB_OFF),
+            X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_SLOW_MEM_VAL_OFF),
+            X64Insn::AddImm64(Reg::Rdx, if is_store { 257 } else { 1 }),
+        ]);
+        e.jmp_hot(LBL_MEM_MISS_HELPER);
     }
     for &(is_store, span_m1, lbl) in &[
         (false, 2, LBL_RCE_R_2),
@@ -7707,27 +7712,79 @@ fn emit_lazy_edge_hot(e: &mut FastEmitter, op_kind: u8, cc_opc: u8, t: usize) {
     }
 }
 
-/// Emit a cold-buffer jump to `target_pc` (Eager direct `jmp_cold`, Lazy `mov eax, t; jmp LBL_DISPATCH_PC`,
-/// or OOB `EXIT_CODE_CONTINUE -> LBL_EPILOGUE`).
+/// Return `true` iff `target_pc` is already compiled into `lazy_existing_pc_offsets` (positive offset).
+#[inline(always)]
+fn lazy_pc_is_compiled(e: &FastEmitter, t: usize) -> bool {
+    if e.lazy_existing_pc_offsets.is_null() {
+        return false;
+    }
+    let existing = unsafe {
+        (*e.lazy_existing_pc_offsets.add(t)).load(std::sync::atomic::Ordering::Relaxed)
+    };
+    existing != 0 && existing != LDDW_SECOND_SLOT_SENTINEL && (existing as i32) > 0
+}
+
+/// Emit a cold-buffer jump to `target_pc` (Eager direct `jmp_cold`, Lazy Pass 36D direct/backpatched
+/// 5B `jmp rel32` or deduplicated 10B `mov eax, t; jmp LBL_DISPATCH_PC`, or OOB `EXIT_CODE_CONTINUE`).
 #[inline]
 fn emit_cold_transfer_to_pc(e: &mut FastEmitter, target_pc: isize) {
     if target_pc >= 0 && (target_pc as usize) < e.num_slots {
+        let t = target_pc as usize;
         if e.eager {
             if let Some(thunk_exit_pc) = e.pure_leaf_thunk_exit_pc {
-                e.call_cold(LBL_BLOCK_BASE + (target_pc as u32));
+                e.call_cold(LBL_BLOCK_BASE + (t as u32));
                 e.jmp_cold(LBL_BLOCK_BASE + (thunk_exit_pc as u32));
             } else {
-                e.jmp_cold(LBL_BLOCK_BASE + (target_pc as u32));
+                e.jmp_cold(LBL_BLOCK_BASE + (t as u32));
             }
             return;
         }
         if e.lazy_batch_mode {
-            let pc32 = target_pc as u32;
+            let pc32 = t as u32;
+            // Pass 36D Case 1: Already compiled in `lazy_existing_pc_offsets` -> 5B direct `jmp rel32`
+            // (patched at batch finalize once `hot_len` is known; saves 6B + 0 `LBL_DISPATCH_PC`!).
+            if lazy_pc_is_compiled(e, t) {
+                e.cold.push(0xE9);
+                let cold_patch_off = e.cold.len() as u32;
+                e.cold.extend_from_slice(&0u32.to_le_bytes());
+                e.lazy_batch_pending_cold_edges.push((cold_patch_off, t));
+                return;
+            }
+            // Pass 36D Case 2: Dispatch stub already exists earlier in `e.cold` -> 5B `jmp rel32`
+            // pointing to it, registered for intra-batch resolution or live atomic backpatching!
+            if e.lazy_gen_tag != 0 {
+                let slot = ((t ^ (t >> 7)) & 127) as usize;
+                let ent = e.lazy_cold_stubs[slot];
+                if ent.0 == e.lazy_gen_tag && ent.1 == pc32 {
+                    let stub_off = ent.2;
+                    e.cold.push(0xE9);
+                    let cold_patch_off = e.cold.len() as u32;
+                    let rel = (stub_off as i64 - (cold_patch_off as i64 + 4)) as i32;
+                    e.cold.extend_from_slice(&rel.to_le_bytes());
+                    if e.lazy_dual_patch {
+                        e.lazy_batch_pending_cold_edges.push((cold_patch_off, t));
+                    }
+                    return;
+                }
+                // Case 3: First cold transfer to uncompiled `t`: emit compact 10B dispatch stub
+                // (no redundant 0x40 REX!) and cache in `lazy_cold_stubs` for batch deduplication!
+                let stub_off = e.cold.len() as u32;
+                if pc32 == 0 {
+                    e.cold.extend_from_slice(&[0x31, 0xC0]);
+                } else {
+                    let b = pc32.to_le_bytes();
+                    e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]);
+                }
+                e.jmp_cold(LBL_DISPATCH_PC);
+                e.cold_cat_bytes[1] += (e.cold.len() as u32 - stub_off) as usize;
+                e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, stub_off);
+                return;
+            }
             if pc32 == 0 {
-                e.cold.extend_from_slice(&[0x40, 0x31, 0xC0]);
+                e.cold.extend_from_slice(&[0x31, 0xC0]);
             } else {
                 let b = pc32.to_le_bytes();
-                e.cold.extend_from_slice(&[0x40, 0xB8, b[0], b[1], b[2], b[3]]);
+                e.cold.extend_from_slice(&[0xB8, b[0], b[1], b[2], b[3]]);
             }
             e.jmp_cold(LBL_DISPATCH_PC);
             return;
@@ -7924,6 +7981,18 @@ fn emit_jcc(
                 e.pending_side_exits.push((po, rem_k as u8, target_pc));
             } else {
                 // Cold panic, specialized-callee exit, or OOB side-exit: keep out-of-line in `e.cold`!
+                // Pass 36D: For warm uncompiled Lazy targets (e.g. `PureLeafSuperblock` / `materialize_lbl`
+                // side-exits), pre-seed a deduplicated cold dispatch stub BEFORE `cold_off` so
+                // `emit_cold_transfer_to_pc` emits an atomic-backpatchable 5B `jmp rel32`!
+                if e.lazy_batch_mode
+                    && e.lazy_dual_patch
+                    && target_pc >= 0
+                    && (target_pc as usize) < e.num_slots
+                    && !e.is_cold_target(target_pc as usize)
+                    && !lazy_pc_is_compiled(e, target_pc as usize)
+                {
+                    let _ = emit_cold_dispatch_stub(e, target_pc as usize);
+                }
                 let cold_off = e.cold.len() as u32;
                 e.cold.extend_from_slice(&[0x49, 0x83, 0x07, rem_k as u8]);
                 if e.pure_leaf_zero_push {
@@ -7993,6 +8062,14 @@ fn emit_jcc(
     if e.lazy_batch_mode {
         if let Some(mlbl) = materialize_lbl {
             if !e.cold_emit_mode {
+                if e.lazy_dual_patch
+                    && target_pc >= 0
+                    && (target_pc as usize) < e.num_slots
+                    && !e.is_cold_target(target_pc as usize)
+                    && !lazy_pc_is_compiled(e, target_pc as usize)
+                {
+                    let _ = emit_cold_dispatch_stub(e, target_pc as usize);
+                }
                 let cold_off = e.cold.len() as u32;
                 e.call_cold(mlbl);
                 emit_cold_transfer_to_pc(e, target_pc);
@@ -11350,6 +11427,400 @@ fn is_dead_rce_addr_def(
     false
 }
 
+/// Pass 36A: Return `true` iff sBPF register `r < 10` is unconditionally overwritten before any read,
+/// branch, call, syscall, exit, or potentially-faulting memory access within `[start_pc .. limit)`.
+#[inline]
+fn is_scratch_reg_dead_in_block(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    start_pc: usize,
+    limit: usize,
+    r: u8,
+) -> bool {
+    let ver = cfg.version;
+    let disable_lddw = ver.disable_lddw();
+    let rax_lut = if ver.move_mem_classes() {
+        &MEM_RAX_PRESERVE_V2_LUT
+    } else {
+        &MEM_RAX_PRESERVE_V0_LUT
+    };
+    let mut p = start_pc;
+    let mut steps = 0usize;
+    while p < limit && steps < 24 {
+        let (opc, dst, src, o16, _, _) = read_raw_insn(text, p);
+        if opc == 0x18 {
+            if disable_lddw || p + 1 >= limit {
+                return false;
+            }
+            if dst == r {
+                return true;
+            }
+            p += 2;
+            steps += 1;
+            continue;
+        }
+        let cls = opc & 0x07;
+        if cls == 0x05 || cls == 0x06 {
+            return false;
+        }
+        if let Some((is_ld, is_st, br, _ld_dst, _mo, _w)) = decode_mem_meta(ver, opc, dst, src, o16) {
+            if br == r {
+                return false;
+            }
+            let is_stx = is_st
+                && ((opc & 0x07) == 0x03
+                    || (ver.move_mem_classes() && (opc & 0x0F) == 0x0F));
+            if is_stx && src == r {
+                return false;
+            }
+            // Conservatively do not treat a potentially-faulting load as a guaranteed overwrite.
+            let _ = is_ld;
+            return false;
+        }
+        if rax_lut[opc as usize] != 1 {
+            return false;
+        }
+        if opc == 0xb7 || opc == 0xb4 {
+            if dst == r {
+                return true;
+            }
+        } else if opc == 0xbf || opc == 0xbc {
+            if src == r {
+                return false;
+            }
+            if dst == r {
+                return true;
+            }
+        } else {
+            if dst == r || ((opc & 0x08) != 0 && src == r) {
+                return false;
+            }
+        }
+        p += 1;
+        steps += 1;
+    }
+    false
+}
+
+/// Pass 36A: Match LLVM's software 64-bit `clz64(src)` / `clz64(src | 1)` sequence
+/// (6-step bit-smear `>>1..>>32` + `xor -1` + SWAR popcnt `0x5555.. / 0x3333.. / 0x0f0f.. / 0x0101..`)
+/// and lower it to 4 baseline x86-64 instructions (`mov edx, 127|xor edx, edx; bsr dst, src; cmove dst, rdx; xor dst, 63`),
+/// preserving 100% bit-exact register values (including live constant scratch regs) and exact CU!
+/// Returns `(slots_consumed, insns_consumed)` (`(0, 0)` on miss).
+#[inline]
+fn try_emit_clz64(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    cur: usize,
+    limit: usize,
+    max_rem: usize,
+    e: &mut FastEmitter,
+) -> (usize, u32) {
+    if e.rce_base_reg2 != 0xFF || cur + 32 > limit || max_rem < 32 {
+        return (0, 0);
+    }
+    let ver = cfg.version;
+    let disable_lddw = ver.disable_lddw();
+    let enable_hor64 = ver.disable_lddw();
+    let mul64r_opc: u8 = if ver.enable_pqr() { 0x9e } else { 0x2f };
+
+    let mut cur_const = e.const_reg_val;
+    let mut final_val: [Option<Option<u64>>; 10] = [None; 10];
+
+    let match_const64 = |p: usize, expected: u64| -> Option<(u8, usize, u32)> {
+        if p + 2 > limit {
+            return None;
+        }
+        let (o0, d0, _, _, imm0_u, imm0_s) = read_raw_insn(text, p);
+        if o0 == 0x18 && !disable_lddw && d0 < 10 {
+            let (_, _, _, _, imm1_u, _) = read_raw_insn(text, p + 1);
+            let val = (imm0_u as u64) | ((imm1_u as u64) << 32);
+            if val == expected {
+                return Some((d0, 2, 1));
+            }
+        } else if o0 == 0xb7 && enable_hor64 && d0 < 10 {
+            let (o1, d1, _, _, imm1_u, _) = read_raw_insn(text, p + 1);
+            if o1 == 0xf7 && d1 == d0 {
+                let val = (imm0_s as i64 as u64) | ((imm1_u as u64) << 32);
+                if val == expected {
+                    return Some((d0, 2, 2));
+                }
+            }
+        }
+        None
+    };
+
+    // Step 1: Bit-smear round 0 (`>> 1`): in-place (3 insns) or copy-preserving (4 insns).
+    let (o0, t0, src, _, _, _) = read_raw_insn(text, cur);
+    if o0 != 0xbf || t0 >= 10 || src >= 10 || t0 == src {
+        return (0, 0);
+    }
+    let (o1, d1, _, _, imm1_u, _) = read_raw_insn(text, cur + 1);
+    if o1 != 0x77 || d1 != t0 || imm1_u != 1 {
+        return (0, 0);
+    }
+    final_val[t0 as usize] = Some(None);
+    cur_const[t0 as usize] = None;
+
+    let (o2, d2, s2, _, _, _) = read_raw_insn(text, cur + 2);
+    let (x, mut p, mut ic) = if o2 == 0x4f && d2 == src && s2 == t0 {
+        final_val[src as usize] = Some(None);
+        cur_const[src as usize] = None;
+        (src, cur + 3, 3u32)
+    } else if o2 == 0xbf && d2 < 10 && d2 != t0 && d2 != src && s2 == src {
+        let (o3, d3, s3, _, _, _) = read_raw_insn(text, cur + 3);
+        if o3 != 0x4f || d3 != d2 || s3 != t0 {
+            return (0, 0);
+        }
+        final_val[d2 as usize] = Some(None);
+        cur_const[d2 as usize] = None;
+        (d2, cur + 4, 4u32)
+    } else {
+        return (0, 0);
+    };
+
+    // Rounds 1..5: `>> 2, >> 4, >> 8, >> 16, >> 32`.
+    for sh in [2u32, 4, 8, 16, 32] {
+        if p + 3 > limit {
+            return (0, 0);
+        }
+        let (ma, ti, sa, _, _, _) = read_raw_insn(text, p);
+        let (mb, db, _, _, imb, _) = read_raw_insn(text, p + 1);
+        let (mc, dc, sc, _, _, _) = read_raw_insn(text, p + 2);
+        if ma != 0xbf || ti >= 10 || ti == x || sa != x
+            || mb != 0x77 || db != ti || imb != sh
+            || mc != 0x4f || dc != x || sc != ti
+        {
+            return (0, 0);
+        }
+        final_val[ti as usize] = Some(None);
+        cur_const[ti as usize] = None;
+        p += 3;
+        ic += 3;
+    }
+
+    // Step 2: `xor64i x, -1`.
+    if p + 1 > limit {
+        return (0, 0);
+    }
+    let (ox, dx, _, _, _, imx) = read_raw_insn(text, p);
+    if ox != 0xa7 || dx != x || imx != -1 {
+        return (0, 0);
+    }
+    p += 1;
+    ic += 1;
+
+    // Step 3A: optional `lddw m1, 0x5555..`; `mov u, x; rsh u, 1; and u, m1; [and x, -2]; sub x, u`.
+    const C55: u64 = 0x5555_5555_5555_5555;
+    const C33: u64 = 0x3333_3333_3333_3333;
+    const C0F: u64 = 0x0f0f_0f0f_0f0f_0f0f;
+    const C01: u64 = 0x0101_0101_0101_0101;
+    if let Some((m1, sl, ci)) = match_const64(p, C55) {
+        if m1 == x {
+            return (0, 0);
+        }
+        final_val[m1 as usize] = Some(Some(C55));
+        cur_const[m1 as usize] = Some(C55);
+        p += sl;
+        ic += ci;
+    }
+    if p + 4 > limit {
+        return (0, 0);
+    }
+    let (oa0, u, sa0, _, _, _) = read_raw_insn(text, p);
+    let (oa1, da1, _, _, ia1, _) = read_raw_insn(text, p + 1);
+    let (oa2, da2, m1, _, _, _) = read_raw_insn(text, p + 2);
+    if oa0 != 0xbf || u >= 10 || u == x || sa0 != x
+        || oa1 != 0x77 || da1 != u || ia1 != 1
+        || oa2 != 0x5f || da2 != u || m1 >= 10 || m1 == u || m1 == x
+        || cur_const[m1 as usize] != Some(C55)
+    {
+        return (0, 0);
+    }
+    final_val[u as usize] = Some(None);
+    cur_const[u as usize] = None;
+    p += 3;
+    ic += 3;
+
+    let mut or_one = false;
+    let (oa3, da3, _, _, _, ia3s) = read_raw_insn(text, p);
+    if oa3 == 0x57 && da3 == x && ia3s == -2 {
+        or_one = true;
+        p += 1;
+        ic += 1;
+    }
+    if p + 1 > limit {
+        return (0, 0);
+    }
+    let (oa4, da4, sa4, _, _, _) = read_raw_insn(text, p);
+    if oa4 != 0x1f || da4 != x || sa4 != u {
+        return (0, 0);
+    }
+    p += 1;
+    ic += 1;
+
+    // Step 3B: optional `lddw m2, 0x3333..`; `mov dst, x; and dst, m2; rsh x, 2; and x, m2; add dst, x`.
+    if let Some((m2, sl, ci)) = match_const64(p, C33) {
+        if m2 == x {
+            return (0, 0);
+        }
+        final_val[m2 as usize] = Some(Some(C33));
+        cur_const[m2 as usize] = Some(C33);
+        p += sl;
+        ic += ci;
+    }
+    if p + 5 > limit {
+        return (0, 0);
+    }
+    let (ob0, dst, sb0, _, _, _) = read_raw_insn(text, p);
+    let (ob1, db1, m2, _, _, _) = read_raw_insn(text, p + 1);
+    let (ob2, db2, _, _, ib2, _) = read_raw_insn(text, p + 2);
+    let (ob3, db3, sb3, _, _, _) = read_raw_insn(text, p + 3);
+    let (ob4, db4, sb4, _, _, _) = read_raw_insn(text, p + 4);
+    if ob0 != 0xbf || dst >= 10 || dst == x || sb0 != x
+        || ob1 != 0x5f || db1 != dst || m2 >= 10 || m2 == dst || m2 == x
+        || cur_const[m2 as usize] != Some(C33)
+        || ob2 != 0x77 || db2 != x || ib2 != 2
+        || ob3 != 0x5f || db3 != x || sb3 != m2
+        || ob4 != 0x0f || db4 != dst || sb4 != x
+    {
+        return (0, 0);
+    }
+    final_val[dst as usize] = Some(None);
+    cur_const[dst as usize] = None;
+    p += 5;
+    ic += 5;
+
+    // Step 3C: `mov v, dst; rsh v, 4; add dst, v; [lddw m3, 0x0f0f..]; and dst, m3`.
+    if p + 4 > limit {
+        return (0, 0);
+    }
+    let (oc0, v, sc0, _, _, _) = read_raw_insn(text, p);
+    let (oc1, dc1, _, _, ic1, _) = read_raw_insn(text, p + 1);
+    let (oc2, dc2, sc2, _, _, _) = read_raw_insn(text, p + 2);
+    if oc0 != 0xbf || v >= 10 || v == dst || sc0 != dst
+        || oc1 != 0x77 || dc1 != v || ic1 != 4
+        || oc2 != 0x0f || dc2 != dst || sc2 != v
+    {
+        return (0, 0);
+    }
+    final_val[v as usize] = Some(None);
+    cur_const[v as usize] = None;
+    p += 3;
+    ic += 3;
+
+    if let Some((m3, sl, ci)) = match_const64(p, C0F) {
+        if m3 == dst {
+            return (0, 0);
+        }
+        final_val[m3 as usize] = Some(Some(C0F));
+        cur_const[m3 as usize] = Some(C0F);
+        p += sl;
+        ic += ci;
+    }
+    if p + 1 > limit {
+        return (0, 0);
+    }
+    let (oc3, dc3, m3, _, _, _) = read_raw_insn(text, p);
+    if oc3 != 0x5f || dc3 != dst || m3 >= 10 || m3 == dst || cur_const[m3 as usize] != Some(C0F) {
+        return (0, 0);
+    }
+    p += 1;
+    ic += 1;
+
+    // Step 3D: `[lddw m4, 0x0101..]; mul64 dst, m4; rsh dst, 56`.
+    if let Some((m4, sl, ci)) = match_const64(p, C01) {
+        if m4 == dst {
+            return (0, 0);
+        }
+        final_val[m4 as usize] = Some(Some(C01));
+        cur_const[m4 as usize] = Some(C01);
+        p += sl;
+        ic += ci;
+    }
+    if p + 2 > limit {
+        return (0, 0);
+    }
+    let (od0, dd0, m4, _, _, _) = read_raw_insn(text, p);
+    let (od1, dd1, _, _, id1, _) = read_raw_insn(text, p + 1);
+    if od0 != mul64r_opc || dd0 != dst || m4 >= 10 || m4 == dst || cur_const[m4 as usize] != Some(C01)
+        || od1 != 0x77 || dd1 != dst || id1 != 56
+    {
+        return (0, 0);
+    }
+    p += 2;
+    ic += 2;
+
+    if (ic as usize) > max_rem {
+        return (0, 0);
+    }
+
+    // Check RCE base safety + exact bit-fidelity for all written scratch registers `r != dst`.
+    let mut const_restores: [(u8, u64); 10] = [(0, 0); 10];
+    let mut n_restores = 0usize;
+    for r in 0u8..10u8 {
+        if let Some(fv) = final_val[r as usize] {
+            if e.rce_base_reg == r || e.rce_base_reg2 == r {
+                return (0, 0);
+            }
+            if r != dst {
+                if !is_scratch_reg_dead_in_block(cfg, text, p, limit, r) {
+                    if let Some(c) = fv {
+                        const_restores[n_restores] = (r, c);
+                        n_restores += 1;
+                    } else {
+                        // Live non-constant intermediate scratch register: bail out conservatively!
+                        return (0, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit 4-instruction baseline x86-64 `clz64` (0 `Rax` clobber, 0 `Rcx` clobber, 0 BMI1 needed!).
+    let xd = map_reg(dst);
+    let xs = map_reg(src);
+    if or_one {
+        e.emit_hot(X64Insn::XorRR32(Reg::Rdx, Reg::Rdx));
+    } else {
+        e.reserve_hot(8);
+        unsafe {
+            e.fast_mov_imm32(Reg::Rdx, 127);
+        }
+    }
+    e.emit_hot_all(&[
+        X64Insn::Bsr64(xd, xs),
+        X64Insn::Cmove64(xd, Reg::Rdx),
+        X64Insn::XorImm64(xd, 63),
+    ]);
+    for &(r, c) in &const_restores[..n_restores] {
+        e.emit_hot(X64Insn::MovImm64(map_reg(r), c));
+    }
+
+    // Invalidate emitter tracking for `dst` and all materialized/touched scratch regs.
+    for r in 0u8..10u8 {
+        if final_val[r as usize].is_some() {
+            e.stack_reg_off[r as usize] = STACK_OFF_UNKNOWN;
+            e.const_reg_val[r as usize] = None;
+            e.vn_kill(r);
+            if e.rce_base_reg != 0xFF {
+                e.rce_alias0[r as usize] = STACK_OFF_UNKNOWN;
+                e.rce_alias1[r as usize] = STACK_OFF_UNKNOWN;
+            }
+            if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == r) {
+                e.last_mem_rax = None;
+            }
+            if matches!(e.zf_reg, Some((zr, _)) if zr == r) {
+                e.zf_reg = None;
+            }
+        }
+    }
+    for &(r, c) in &const_restores[..n_restores] {
+        e.const_reg_val[r as usize] = Some(c);
+    }
+    (p - cur, ic)
+}
+
 /// Try to match 2- or 3-instruction 64-bit LEA idioms (`mov+shl+add`, `mov+add+add/sub`,
 /// `mov+add`, `mov+add/sub imm`) and emit a single `lea` instruction. Returns slots consumed (`0` on miss).
 #[inline]
@@ -13927,7 +14398,19 @@ fn emit_block_body(
             if !is_r10_mem
                 && (mem_lut[opc1 as usize] != 0 || opc1 == 0x18 || e.superblock_total_k > 0)
             {
-                if let Some(win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
+                if let Some(mut win) = find_rce_window(cfg, text, cur, limit, max_rem, e) {
+                // Pass 36B: Canonicalize 2-base Read+Write windows so the READ base is ALWAYS
+                // `base_r2` (checked FIRST) and the WRITE base is `base_r` (checked SECOND).
+                // Guarantees an OOB read NEVER triggers a spurious CoW materialization on the write base!
+                if !win.needs_write && win.needs_write2 && win.base_r2 != 0xFF && !win.has_bypass {
+                    std::mem::swap(&mut win.base_r, &mut win.base_r2);
+                    std::mem::swap(&mut win.min_off, &mut win.min_off2);
+                    std::mem::swap(&mut win.max_end, &mut win.max_end2);
+                    std::mem::swap(&mut win.needs_write, &mut win.needs_write2);
+                    for dc in &mut win.dirty_checks[..win.num_dirty_checks as usize] {
+                        dc.1 ^= 1;
+                    }
+                }
                 let const_span = (win.max_end - win.min_off) as u32;
                 let mut slow0_patches = [0u32; 16];
                 let mut slow0_cnt = 0usize;
@@ -14138,11 +14621,15 @@ fn emit_block_body(
                 let mut cow_base1_fail_po: Option<u32> = None;
                 let mut cow_base1_resume_off: u32 = 0;
                 let mut cow_base1_pushed_r2 = false;
+                let mut cow_base2_fail_po: Option<u32> = None;
+                let mut cow_base2_resume_off: u32 = 0;
+                let mut const_span2_val: u32 = 0;
                 let (rax_bias, rdx_bias, rcx_preserved) = if win.base_r2 != 0xFF {
                     // 2-base RCE: resolve `base_r2`, save in `Rcx` (Pass 24C: zero stack traffic +
                     // 0 `PopReg` in cold deopt when `!rcx_is_host_r10` and base_r preserves `Rcx`!)
                     // or `Push(Rax)`/`Pop(Rdx)`, resolve `base_r` -> `Rax`!
                     let const_span2 = (win.max_end2 - win.min_off2) as u32;
+                    const_span2_val = const_span2;
                     let mut rcx_ok = true;
                     if has_stack_alias && win.needs_write2 {
                         emit_rce_stack_disjoint(
@@ -14157,6 +14644,7 @@ fn emit_block_body(
                         );
                         rcx_ok = false;
                     }
+                    let pre_b2_cnt = slow0_cnt;
                     let (b2, p2) = emit_rce_check(
                         e,
                         win.base_r2,
@@ -14166,6 +14654,10 @@ fn emit_block_body(
                         &mut slow0_patches,
                         &mut slow0_cnt,
                     );
+                    if slow0_cnt == pre_b2_cnt + 1 {
+                        cow_base2_fail_po = Some(slow0_patches[pre_b2_cnt]);
+                        cow_base2_resume_off = e.hot.len() as u32;
+                    }
                     let use_rcx_save = !e.rcx_is_host_r10
                         && !(has_stack_alias && win.needs_write)
                         && specialized_rce_helper(const_span - 1, win.needs_write).is_some();
@@ -14618,6 +15110,14 @@ fn emit_block_body(
                     }
                     if op_p == 0xbf {
                         let rem = win.end_pc_excl - p;
+                        if rem >= 32 && unsafe { *text_ptr.add((p + 1) * 8) } == 0x77 {
+                            let (clz_slots, clz_ic) = try_emit_clz64(cfg, text, p, win.end_pc_excl, rem, e);
+                            if clz_slots > 0 {
+                                p += clz_slots;
+                                f_step += clz_ic;
+                                continue;
+                            }
+                        }
                         let fused = try_emit_lea_fusion(cfg, text, p, win.end_pc_excl, rem, e);
                         if fused > 0 {
                             p += fused;
@@ -14794,70 +15294,142 @@ fn emit_block_body(
                     continue;
                 }
 
+                let b1_cow_ok = !win.needs_write
+                    || (win.base_r < 10
+                        && win.min_off >= i32::MIN as i64
+                        && win.min_off <= i32::MAX as i64
+                        && const_span >= 1
+                        && const_span <= 255
+                        && (rax_bias == (const_span - 1) as i32 || rax_bias == 0)
+                        && cow_base1_fail_po.is_some());
+                let b2_cow_ok = !win.needs_write2
+                    || (win.base_r2 < 10
+                        && win.min_off2 >= i32::MIN as i64
+                        && win.min_off2 <= i32::MAX as i64
+                        && const_span2_val >= 1
+                        && const_span2_val <= 255
+                        && (rdx_bias == (const_span2_val - 1) as i32 || rdx_bias == 0)
+                        && cow_base2_fail_po.is_some());
                 if e.use_cold_rce
                     && !e.cold_emit_mode
                     && !win.has_speculative_span
                     && !win.has_bypass
-                    && win.needs_write
-                    && !win.needs_write2
-                    && win.base_r < 10
-                    && win.min_off >= i32::MIN as i64
-                    && win.min_off <= i32::MAX as i64
-                    && const_span >= 1
-                    && const_span <= 255
-                    && (rax_bias == (const_span - 1) as i32 || rax_bias == 0)
-                    && cow_base1_fail_po.is_some()
+                    && (win.needs_write || win.needs_write2)
+                    && b1_cow_ok
+                    && b2_cow_ok
                     && fault_probe.is_none()
                 {
-                    // Pass 35A: Compact ~35B Cold CoW-Retry + Direct-Deopt stub for unconditional
-                    // Write-RCE windows (replaces 150–400B duplicated slow RCE body in `e.cold`!).
-                    // On L1/L2 miss (e.g. Agave CoW first-write), invokes `LBL_RCE_COW_RESOLVE_W`:
-                    // - Success (`ZF == 0`): jumps straight back to `cow_base1_resume_off` in `e.hot`
-                    //   (0 CoW deopts, 0 Adhoc, 0 duplicated slow-path codegen!).
-                    // - Failure (`ZF == 1`, true OOB/RO/cross-region): direct-PC deopt to Adhoc!
-                    let b1_po = cow_base1_fail_po.unwrap();
+                    // Pass 35A + Pass 36B: Compact Cold CoW-Retry + Direct-Deopt stub for ALL
+                    // unconditional 1-base and 2-base Write-RCE windows (write-B1, write-B2, or both!).
+                    // Replaces 150–400B duplicated slow RCE bodies in `e.cold` with ~22–55B cold stubs!
+                    let b1_po_opt = if win.needs_write { cow_base1_fail_po } else { None };
+                    let b2_po_opt = if win.needs_write2 { cow_base2_fail_po } else { None };
                     e.begin_cold_emit();
-                    let cow_cold_off = e.hot.len() as u32;
-                    if win.min_off != 0 {
-                        e.emit_hot(X64Insn::LeaDisp64(
-                            Reg::Rax,
-                            map_reg(win.base_r),
-                            win.min_off as i32,
-                        ));
-                    } else {
-                        e.emit_hot(X64Insn::MovRR64(Reg::Rax, map_reg(win.base_r)));
-                    }
-                    e.reserve_hot(16);
-                    unsafe {
-                        e.fast_mov_imm32(Reg::Rdx, const_span - 1);
-                    }
-                    e.call_hot(LBL_RCE_COW_RESOLVE_W);
-                    if rax_bias == 0 && const_span > 1 {
-                        let span_m1 = (const_span - 1) as i32;
-                        let sub_len = if span_m1 <= 127 { 4i8 } else { 7i8 };
-                        e.reserve_hot(24);
-                        unsafe {
-                            e.fast_jcc_rel8(Cond::E, sub_len + 5);
+                    let stub_start_off = e.hot.len() as u32;
+                    let deopt_lbl = e.fresh_local();
+                    let pop_deopt_lbl = e.fresh_local();
+
+                    // 1. Optional `base_r` CoW retry stub (`cow1_cold_off`).
+                    let mut cow1_cold_off = 0u32;
+                    if win.needs_write {
+                        cow1_cold_off = e.hot.len() as u32;
+                        if win.min_off != 0 {
+                            e.emit_hot(X64Insn::LeaDisp64(
+                                Reg::Rax,
+                                map_reg(win.base_r),
+                                win.min_off as i32,
+                            ));
+                        } else {
+                            e.emit_hot(X64Insn::MovRR64(Reg::Rax, map_reg(win.base_r)));
                         }
-                        e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
-                        let resume_patch = (e.hot.len() + 1) as u32;
+                        e.reserve_hot(16);
                         unsafe {
-                            e.put1_u32(0xE9, 0);
+                            e.fast_mov_imm32(Reg::Rdx, const_span - 1);
                         }
-                        e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
-                    } else {
-                        e.reserve_hot(8);
-                        let resume_patch = (e.hot.len() + 2) as u32;
-                        unsafe {
-                            e.put2_u32(0x0F, Cond::Ne.opcode(), 0);
+                        e.call_hot(LBL_RCE_COW_RESOLVE_W);
+                        if rax_bias == 0 && const_span > 1 {
+                            let span_m1 = (const_span - 1) as i32;
+                            let sub_len = if span_m1 <= 127 { 4i8 } else { 7i8 };
+                            e.reserve_hot(24);
+                            unsafe {
+                                e.fast_jcc_rel8(Cond::E, sub_len + 5);
+                            }
+                            e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
+                            let resume_patch = (e.hot.len() + 1) as u32;
+                            unsafe {
+                                e.put1_u32(0xE9, 0);
+                            }
+                            e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
+                        } else {
+                            e.reserve_hot(8);
+                            let resume_patch = (e.hot.len() + 2) as u32;
+                            unsafe {
+                                e.put2_u32(0x0F, Cond::Ne.opcode(), 0);
+                            }
+                            e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
                         }
-                        e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
+                        if cow_base1_pushed_r2 {
+                            // Falls straight through to `pop_deopt_lbl` right below!
+                        } else if slow1_cnt > 0 || win.needs_write2 {
+                            e.jmp_hot(deopt_lbl);
+                        }
                     }
+
+                    // 2. Shared `PopReg(Rdx)` deopt entry for any `slow1_patches` (`pop_deopt_cold_off`).
                     let pop_deopt_cold_off = e.hot.len() as u32;
-                    if cow_base1_pushed_r2 || slow1_cnt > 0 {
+                    e.define_hot(pop_deopt_lbl);
+                    if slow1_cnt > 0 {
                         e.emit_hot(X64Insn::PopReg(Reg::Rdx));
+                        if win.needs_write2 {
+                            e.jmp_hot(deopt_lbl);
+                        }
                     }
+
+                    // 3. Optional `base_r2` CoW retry stub (`cow2_cold_off`, runs before `PushReg(Rax)`).
+                    let mut cow2_cold_off = 0u32;
+                    if win.needs_write2 {
+                        cow2_cold_off = e.hot.len() as u32;
+                        if win.min_off2 != 0 {
+                            e.emit_hot(X64Insn::LeaDisp64(
+                                Reg::Rax,
+                                map_reg(win.base_r2),
+                                win.min_off2 as i32,
+                            ));
+                        } else {
+                            e.emit_hot(X64Insn::MovRR64(Reg::Rax, map_reg(win.base_r2)));
+                        }
+                        e.reserve_hot(16);
+                        unsafe {
+                            e.fast_mov_imm32(Reg::Rdx, const_span2_val - 1);
+                        }
+                        e.call_hot(LBL_RCE_COW_RESOLVE_W);
+                        if rdx_bias == 0 && const_span2_val > 1 {
+                            let span2_m1 = (const_span2_val - 1) as i32;
+                            let sub_len = if span2_m1 <= 127 { 4i8 } else { 7i8 };
+                            e.reserve_hot(24);
+                            unsafe {
+                                e.fast_jcc_rel8(Cond::E, sub_len + 5);
+                            }
+                            e.emit_hot(X64Insn::SubImm64(Reg::Rax, span2_m1));
+                            let resume_patch = (e.hot.len() + 1) as u32;
+                            unsafe {
+                                e.put1_u32(0xE9, 0);
+                            }
+                            e.fixups_cold_to_hot.push((resume_patch, cow_base2_resume_off));
+                        } else {
+                            e.reserve_hot(8);
+                            let resume_patch = (e.hot.len() + 2) as u32;
+                            unsafe {
+                                e.put2_u32(0x0F, Cond::Ne.opcode(), 0);
+                            }
+                            e.fixups_cold_to_hot.push((resume_patch, cow_base2_resume_off));
+                        }
+                        // Falls straight through to `deopt_cold_off`!
+                    }
+
+                    // 4. Shared direct-PC zero-lookup deopt tail (`deopt_cold_off`).
                     let deopt_cold_off = e.hot.len() as u32;
+                    e.define_hot(deopt_lbl);
                     let fault_step = (step_idx as u16).wrapping_add(e.cur_fault_step_bias);
                     e.emit_hot(X64Insn::MovImm32(Reg::Rax, cur as u32));
                     e.reserve_hot(8);
@@ -14869,16 +15441,21 @@ fn emit_block_body(
                     e.jmp_hot(LBL_RCE_DEOPT_DIRECT);
                     let cow_end_off = e.hot.len() as u32;
                     e.end_cold_emit();
-                    e.cold_cat_bytes[2] += (cow_end_off - cow_cold_off) as usize;
+                    e.cold_cat_bytes[2] += (cow_end_off - stub_start_off) as usize;
 
-                    e.fixups_hot_to_cold.push((b1_po, cow_cold_off));
+                    if let Some(b1_po) = b1_po_opt {
+                        e.fixups_hot_to_cold.push((b1_po, cow1_cold_off));
+                    }
+                    if let Some(b2_po) = b2_po_opt {
+                        e.fixups_hot_to_cold.push((b2_po, cow2_cold_off));
+                    }
                     for &po in &slow0_patches[..slow0_cnt] {
-                        if po != b1_po {
+                        if Some(po) != b1_po_opt && Some(po) != b2_po_opt {
                             e.fixups_hot_to_cold.push((po, deopt_cold_off));
                         }
                     }
                     for &po in &slow1_patches[..slow1_cnt] {
-                        if po != b1_po {
+                        if Some(po) != b1_po_opt && Some(po) != b2_po_opt {
                             e.fixups_hot_to_cold.push((po, pop_deopt_cold_off));
                         }
                     }
@@ -15609,6 +16186,14 @@ fn emit_block_body(
                         step_idx += 3;
                         continue;
                     }
+                }
+            }
+            if opc0 == 0xbf && o1 == 0x77 && cur + 32 <= limit && max_rem >= 32 {
+                let (clz_slots, clz_ic) = try_emit_clz64(cfg, text, cur, limit, max_rem, e);
+                if clz_slots > 0 {
+                    cur += clz_slots;
+                    step_idx += clz_ic;
+                    continue;
                 }
             }
             if opc0 == 0xbf && (o1 == 0x67 || o1 == 0x0f || o1 == 0x07 || o1 == 0x17 || o1 == 0x27) {
@@ -20857,6 +21442,37 @@ impl LazySbpfArena {
                     }
                 }
                 e.fixups_cold_to_hot.clear();
+                // Pass 36D: Resolve cold-buffer `jmp rel32` edges targeting blocks already in this
+                // batch or already compiled in `self.pc_offsets` (uncompiled ones remain pointing at
+                // their deduplicated cold dispatch stub and are registered in `pending_nodes` below!).
+                for &(cold_patch_off, target_pc) in &e.lazy_batch_pending_cold_edges {
+                    let abs_patch = hot_len + cold_patch_off;
+                    let mut resolved_rel: Option<i32> = None;
+                    if !sw_mode {
+                        if let Ok(idx) = leaders.binary_search(&target_pc) {
+                            let hot_tgt = block_hot_offs[idx];
+                            if hot_tgt != OFF_UNSET {
+                                resolved_rel = Some((hot_tgt as i64 - (abs_patch as i64 + 4)) as i32);
+                            }
+                        }
+                    }
+                    if resolved_rel.is_none() {
+                        let cur = load_pc_off(&self.pc_offsets, target_pc);
+                        if cur != 0 && cur != LDDW_SECOND_SLOT_SENTINEL && (cur as i32) > 0 {
+                            let tgt_rx = arena_base + (cur as u64);
+                            let next_ip = dst_rx + (abs_patch as u64) + 4;
+                            resolved_rel = Some(((tgt_rx as i64) - (next_ip as i64)) as i32);
+                        }
+                    }
+                    if let Some(rel) = resolved_rel {
+                        unsafe {
+                            std::ptr::write_unaligned(
+                                cold_ptr.add(cold_patch_off as usize) as *mut u32,
+                                (rel as u32).to_le(),
+                            );
+                        }
+                    }
+                }
             }
             assert!(e.fixups_hot.is_empty());
             assert!(e.fixups_cold_to_hot.is_empty());
@@ -21046,6 +21662,24 @@ impl LazySbpfArena {
                         let node_idx = self.pending_nodes.len() as u32;
                         if node_idx < PENDING_MASK {
                             let arena_rel_off = batch_base_off + hot_patch_off;
+                            self.pending_nodes.push((arena_rel_off, cur));
+                            if cur == 0 {
+                                self.dirty_pcs.push(target_pc);
+                            }
+                            self.pc_offsets[target_pc]
+                                .store(PENDING_TAG | node_idx, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                }
+                for &(cold_patch_off, target_pc) in &e.lazy_batch_pending_cold_edges {
+                    if is_lddw_second_slot_in_text(ver, text, target_pc) {
+                        continue;
+                    }
+                    let cur = load_pc_off(&self.pc_offsets, target_pc);
+                    if cur != LDDW_SECOND_SLOT_SENTINEL && (cur as i32) <= 0 {
+                        let node_idx = self.pending_nodes.len() as u32;
+                        if node_idx < PENDING_MASK {
+                            let arena_rel_off = batch_base_off + hot_len + cold_patch_off;
                             self.pending_nodes.push((arena_rel_off, cur));
                             if cur == 0 {
                                 self.dirty_pcs.push(target_pc);
@@ -23190,6 +23824,10 @@ impl SbpfCompiledProgram {
             (LBL_RCE_L2_TAIL_W, "RCE_L2_TAIL_W"),
             (LBL_RCE_FIXED_SLOW_TAIL_R, "RCE_FIXED_SLOW_TAIL_R"),
             (LBL_RCE_FIXED_SLOW_TAIL_W, "RCE_FIXED_SLOW_TAIL_W"),
+            (LBL_MEM_L2_TAIL_R, "MEM_L2_TAIL_R"),
+            (LBL_MEM_L2_TAIL_W, "MEM_L2_TAIL_W"),
+            (LBL_MEM_FIXED_SLOW_TAIL_R, "MEM_FIXED_SLOW_TAIL_R"),
+            (LBL_MEM_FIXED_SLOW_TAIL_W, "MEM_FIXED_SLOW_TAIL_W"),
             (LBL_TRAP_DIV_ZERO_RIP, "TRAP_DIV_ZERO_RIP"),
             (LBL_TRAP_DIV_OVERFLOW_RIP, "TRAP_DIV_OVERFLOW_RIP"),
             (LBL_TRAP_DEPTH, "TRAP_DEPTH"),
@@ -25477,6 +26115,8 @@ mod tests {
                 | X64Insn::SubImm32(d, _)
                 | X64Insn::ImulRR64(d, _)
                 | X64Insn::ImulRR32(d, _)
+                | X64Insn::Bsr64(d, _)
+                | X64Insn::Cmove64(d, _)
                 | X64Insn::OrRR64(d, _)
                 | X64Insn::OrRR32(d, _)
                 | X64Insn::OrImm64(d, _)

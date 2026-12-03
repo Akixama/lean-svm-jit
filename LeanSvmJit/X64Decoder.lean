@@ -53,6 +53,8 @@ inductive ProdInsn where
   | neg32         (dst : Reg)
   | imulRR64      (dst src : Reg)
   | imulRR32      (dst src : Reg)
+  | bsr64         (dst src : Reg)
+  | cmove64       (dst src : Reg)
   | imulImm64     (dst src : Reg) (imm : Int32)
   | imulImm32     (dst src : Reg) (imm : Int32)
   | mul64         (src : Reg)
@@ -458,13 +460,27 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
     else match opc with
     | 0x0F =>
       let b2 ← getB bs (pos + 2)
-      if b2 == 0xAF && rxX == 0 then
+      if b2 == 0x44 && rxW == 1 && rxX == 0 then
+        let m ← getB bs (pos + 3)
+        if ((m >>> 6) &&& 3) != 3 then none
+        else
+          let d ← decReg rxR ((m >>> 3) &&& 7)
+          let s ← decReg rxB (m &&& 7)
+          return (.cmove64 d s, 4)
+      else if b2 == 0xAF && rxX == 0 then
         let m ← getB bs (pos + 3)
         if ((m >>> 6) &&& 3) != 3 then none
         else
           let d ← decReg rxR ((m >>> 3) &&& 7)
           let s ← decReg rxB (m &&& 7)
           return (if rxW == 1 then .imulRR64 d s else .imulRR32 d s, 4)
+      else if b2 == 0xBD && rxW == 1 && rxX == 0 then
+        let m ← getB bs (pos + 3)
+        if ((m >>> 6) &&& 3) != 3 then none
+        else
+          let d ← decReg rxR ((m >>> 3) &&& 7)
+          let s ← decReg rxB (m &&& 7)
+          return (.bsr64 d s, 4)
       else if b2 == 0xB6 && rxW == 0 then
         let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 3)
         let d ← decReg rxR rf
@@ -791,6 +807,20 @@ def execProdInsn (st : MachineState) (ilen : UInt64) (i : ProdInsn) : ExecResult
   | .neg32 d            => X64.execInsn st ilen (.neg32 d)
   | .imulRR64 d s       => X64.execInsn st ilen (.imulRR64 d s)
   | .imulRR32 d s       => X64.execInsn st ilen (.imulRR32 d s)
+  | .bsr64 d s          =>
+    let v := st.regs s
+    if v == 0 then
+      adv { st with flags := { st.flags with zf := true } }
+    else
+      let idx : UInt64 := Id.run do
+        let mut r : UInt64 := 0
+        for i in [:64] do
+          if ((v >>> UInt64.ofNat i) &&& 1) != 0 then
+            r := UInt64.ofNat i
+        return r
+      adv { st.setReg d idx with flags := { st.flags with zf := false } }
+  | .cmove64 d s        =>
+    if st.flags.zf then adv (st.setReg d (st.regs s)) else adv st
   | .imulImm64 d s v    => adv (st.setReg d (st.regs s * sext32 v))
   | .imulImm32 d s v    => adv (st.setReg d ((st.regs s).toUInt32 * v.toUInt32).toUInt64)
   | .mul64 s            => X64.execInsn st ilen (.mul64 s)

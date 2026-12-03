@@ -501,6 +501,20 @@ impl SharedLibVm {
                     regs[d as usize] =
                         ((regs[d as usize] as u32).wrapping_mul(regs[s as usize] as u32)) as u64;
                 }
+                Insn::Bsr64(d, s) => {
+                    let v = regs[s as usize];
+                    if v == 0 {
+                        flags = Flags::logic64(0);
+                    } else {
+                        flags = Flags::logic64(1);
+                        regs[d as usize] = (63 - v.leading_zeros()) as u64;
+                    }
+                }
+                Insn::Cmove64(d, s) => {
+                    if flags.eval(crate::x64::Cond::E) {
+                        regs[d as usize] = regs[s as usize];
+                    }
+                }
                 Insn::ImulImm64(d, s, imm) => {
                     regs[d as usize] = regs[s as usize].wrapping_mul(imm as i64 as u64);
                 }

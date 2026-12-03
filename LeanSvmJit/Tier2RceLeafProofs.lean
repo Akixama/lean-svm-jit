@@ -2670,4 +2670,148 @@ theorem r39c_cold_block_imm8_cu_header_exact
   have hLt32 : k < 2 ^ 31 := by omega
   simp [hLt8, hLt32]
 
+/-! ### Round 40: Compact Encoding, Monotone Two-Pass Preamble `rel8`, and Borsh `jlt+sub` Fusion -/
+
+/-- **Pass 40A-1 (7-Byte `48/49 C7 /0 imm32` Sign-Extended `MovImm64` Exactness)**:
+    For any negative signed-32-bit 64-bit constant `v : UInt64` (`2^64 - 2^31 ≤ v.toNat < 2^64`),
+    extracting its low 32 bits `imm32 = v.toNat % 2^32` and sign-extending `imm32` to 64 bits
+    (x86-64 7-byte `REX.W C7 /0 imm32`) recovers `v` bit-for-bit, saving 3 bytes over 10-byte
+    `movabs` (`REX.W B8+r imm64`)! -/
+theorem r40a_mov_imm64_sext32_exact
+    (v : UInt64)
+    (hNeg32 : 2 ^ 64 - 2 ^ 31 ≤ v.toNat) :
+    let imm32 : Nat := v.toNat % 2 ^ 32
+    let sext64 : Nat := if imm32 < 2 ^ 31 then imm32 else imm32 + (2 ^ 64 - 2 ^ 32)
+    (2 ^ 31 ≤ imm32) ∧
+    (imm32 < 2 ^ 32) ∧
+    (sext64 = v.toNat) ∧
+    (UInt64.ofNat sext64 = v) := by
+  have hLt64 : v.toNat < 2 ^ 64 := v.toBitVec.isLt
+  have hModLo : 2 ^ 31 ≤ v.toNat % 2 ^ 32 := by omega
+  have hModHi : v.toNat % 2 ^ 32 < 2 ^ 32 := by omega
+  have hNotLt : ¬ (v.toNat % 2 ^ 32 < 2 ^ 31) := by omega
+  have hEq : v.toNat % 2 ^ 32 + (2 ^ 64 - 2 ^ 32) = v.toNat := by omega
+  refine ⟨hModLo, hModHi, ?_, ?_⟩
+  · simp [hNotLt, hEq]
+  · simp only [hNotLt, ↓reduceIte, hEq]
+    exact UInt64.ofNat_toNat
+
+/-- **Pass 40A-2 (Redundant `REX = 0x40` Elision & `Store8` `lo3 < 4` High-Byte Guard)**:
+    When `W = 0, R = 0, X = 0, B = 0`, the REX prefix byte is `0x40` and contributes 0 to every
+    register index (`(0 <<< 3) ||| lo = lo`), so omitting `0x40` on 32-bit/16-bit ALU/load/store
+    and `PushReg`/`PopReg` (`hi1 = 0`) decodes identically while saving 1 byte per instruction.
+    For 8-bit `Store8` (`0x88`), omitting `0x40` is additionally restricted to `loReg < 4`
+    (`AL/CL/DL/BL`), keeping `loReg ≥ 4` (`SPL/BPL/SIL/DIL`) prefixed with `0x40` so it can never
+    alias legacy high-byte registers `AH/CH/DH/BH`. -/
+theorem r40a_rex40_elision_32_16_8_exact
+    (hiR hiX hiB loReg loRm : Nat)
+    (hLoReg : loReg < 8) (hLoRm : loRm < 8)
+    (hZero : hiR = 0 ∧ hiX = 0 ∧ hiB = 0) :
+    let rexByte : Nat := 0x40 + hiR * 4 + hiX * 2 + hiB
+    let regWithRex : Nat := hiR * 8 + loReg
+    let rmWithRex : Nat := hiB * 8 + loRm
+    (rexByte = 0x40) ∧
+    (regWithRex = loReg) ∧
+    (rmWithRex = loRm ∧ rmWithRex < 8) ∧
+    (loReg < 4 → regWithRex < 4) ∧
+    (4 ≤ loReg → 4 ≤ regWithRex ∧ regWithRex < 8) := by
+  rcases hZero with ⟨rfl, rfl, rfl⟩
+  refine ⟨by omega, by omega, ⟨by omega, by omega⟩, ?_, ?_⟩
+  · intro h; omega
+  · intro h; omega
+
+/-- Helper: summing per-instruction lengths over a span is monotone under element-wise shrinking. -/
+private theorem sum_lengths_monotone :
+    ∀ (span : List (Nat × Nat)),
+      (∀ p ∈ span, p.2 ≤ p.1) →
+      (span.map Prod.snd).sum ≤ (span.map Prod.fst).sum
+  | [], _ => Nat.le_refl 0
+  | (l1, l2) :: rest, h => by
+      have hHead : l2 ≤ l1 := h (l1, l2) (List.mem_cons_self ..)
+      have hTail : (rest.map Prod.snd).sum ≤ (rest.map Prod.fst).sum :=
+        sum_lengths_monotone rest (fun p hp => h p (List.mem_cons_of_mem _ hp))
+      simp only [List.map_cons, List.sum_cons]
+      omega
+
+/-- **Pass 40B (Two-Pass Monotone Forward `rel8` Preamble Relaxation Soundness)**:
+    For any forward jump spanning instructions `span : List (Nat × Nat)` where each instruction's
+    Pass-2 length `p.2` is at most its Pass-1 length `p.1` (every relaxed `rel32 → rel8` shrinks
+    by 3 or 4 bytes; all other instructions have `p.2 = p.1`):
+    if Pass 1 measures `rel1 = (span.map Prod.fst).sum ≤ 127`, then Pass 2's exact forward
+    displacement `rel2 = (span.map Prod.snd).sum` satisfies `0 ≤ rel2 ≤ rel1 ≤ 127` (always fits
+    in a non-negative signed 8-bit `rel8` without overflow or re-iteration!). -/
+theorem r40b_two_pass_fwd_rel8_monotone_sound
+    (after2 : Nat)
+    (span : List (Nat × Nat))
+    (hShrink : ∀ p ∈ span, p.2 ≤ p.1)
+    (hRel1 : (span.map Prod.fst).sum ≤ 127) :
+    let rel2 : Nat := (span.map Prod.snd).sum
+    (rel2 ≤ (span.map Prod.fst).sum) ∧
+    (rel2 ≤ 127) ∧
+    (rel2 < 128) ∧
+    (after2 + rel2 - after2 = rel2) := by
+  have hMono := sum_lengths_monotone span hShrink
+  refine ⟨hMono, by omega, by omega, by omega⟩
+
+/-- **Pass 40C (Borsh `jlt64 rD, k, exit; add64 rD, -k` Carry-Flag Fusion & Undo Exactness)**:
+    For any 64-bit guest register `rD : UInt64`, positive `k : Nat` (`1 ≤ k < 2^31`), superblock
+    total CU `totalK`, and step index `stepIdx` (`stepIdx + 1 ≤ totalK`):
+    1. `sub rD, k` sets unsigned borrow `CF = (rD.toNat < k)`, matching sBPF `jlt64 rD, k` exactly.
+    2. On fallthrough (`¬(rD.toNat < k)`), `rD - UInt64.ofNat k` equals `rD + UInt64.ofNat (2^64 - k)`
+       (sBPF `add64 rD, -k`), and `ZF = ((rD - UInt64.ofNat k) == 0)` holds iff `rD.toNat = k`.
+    3. On taken (`rD.toNat < k`), the undo stub `add rD, k` restores `(rD - UInt64.ofNat k) + UInt64.ofNat k = rD`
+       bit-for-bit modulo `2^64`, and refunding `takenRefund = totalK - (stepIdx + 1)` charges
+       exact net CU `totalK - takenRefund = stepIdx + 1`! -/
+theorem r40c_jlt_sub_carry_fusion_and_undo_exact
+    (rD : UInt64) (k totalK stepIdx : Nat)
+    (hkLo : 1 ≤ k) (hkHi : k < 2 ^ 31)
+    (hStep : stepIdx + 1 ≤ totalK) :
+    let k64 : UInt64 := UInt64.ofNat k
+    let negK64 : UInt64 := UInt64.ofNat (2 ^ 64 - k)
+    let rDSub : UInt64 := rD - k64
+    let takenRefund : Nat := totalK - (stepIdx + 1)
+    (k64.toNat = k) ∧
+    (rDSub = rD + negK64) ∧
+    (rDSub + k64 = rD) ∧
+    (rDSub = 0 ↔ rD.toNat = k) ∧
+    (totalK - takenRefund = stepIdx + 1) := by
+  have hRdLt : rD.toNat < 2 ^ 64 := rD.toBitVec.isLt
+  have hkLt : k < 2 ^ 64 := by omega
+  have hNegLt : 2 ^ 64 - k < 2 ^ 64 := by omega
+  have hkToNat : (UInt64.ofNat k).toNat = k := by
+    simp [Nat.mod_eq_of_lt hkLt]
+  have hNegKToNat : (UInt64.ofNat (2 ^ 64 - k)).toNat = 2 ^ 64 - k := by
+    simp [Nat.mod_eq_of_lt hNegLt]
+  have hNegAdd : rD - UInt64.ofNat k = rD + UInt64.ofNat (2 ^ 64 - k) := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_sub, UInt64.toBitVec_add, BitVec.toNat_sub, BitVec.toNat_add]
+    change (2 ^ 64 - (UInt64.ofNat k).toNat + rD.toNat) % 2 ^ 64 =
+      (rD.toNat + (UInt64.ofNat (2 ^ 64 - k)).toNat) % 2 ^ 64
+    rw [hkToNat, hNegKToNat]
+    omega
+  have hUndo : (rD - UInt64.ofNat k) + UInt64.ofNat k = rD := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    change ((2 ^ 64 - (UInt64.ofNat k).toNat + rD.toNat) % 2 ^ 64 + (UInt64.ofNat k).toNat) % 2 ^ 64 =
+      rD.toNat
+    rw [hkToNat]
+    omega
+  have hZeroIff : rD - UInt64.ofNat k = 0 ↔ rD.toNat = k := by
+    constructor
+    · intro hEq
+      have hNat := congrArg UInt64.toNat hEq
+      simp only [UInt64.toNat_sub, hkToNat, UInt64.toNat_zero] at hNat
+      omega
+    · intro hEq
+      apply UInt64.eq_of_toBitVec_eq
+      apply BitVec.eq_of_toNat_eq
+      simp only [UInt64.toBitVec_sub, BitVec.toNat_sub]
+      change (2 ^ 64 - (UInt64.ofNat k).toNat + rD.toNat) % 2 ^ 64 = (0 : UInt64).toNat
+      rw [hkToNat, hEq]
+      change (2 ^ 64 - k + k) % 2 ^ 64 = 0
+      omega
+  refine ⟨hkToNat, hNegAdd, hUndo, hZeroIff, by omega⟩
+
 end LeanSvmJit.Tier2RceLeafProofs

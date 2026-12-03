@@ -920,12 +920,40 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             if b1 == 0x05 {
                 return Some((Insn::Syscall, 2));
             }
+            if b1 == 0xB6 {
+                let (rf, mem, n) = dec_mem_operand(0, 0, &bs[2..])?;
+                let d = dec_reg(0, rf)?;
+                return match mem {
+                    DecMem::BaseDisp(base, disp) => Some((Insn::Load8z(d, base, disp), 2 + n)),
+                    DecMem::Sib(base, idx, 0, disp) => Some((Insn::LoadSib8z(d, base, idx, disp), 2 + n)),
+                    _ => None,
+                };
+            }
+            if b1 == 0xB7 {
+                let (rf, mem, n) = dec_mem_operand(0, 0, &bs[2..])?;
+                let d = dec_reg(0, rf)?;
+                return match mem {
+                    DecMem::BaseDisp(base, disp) => Some((Insn::Load16z(d, base, disp), 2 + n)),
+                    DecMem::Sib(base, idx, 0, disp) => Some((Insn::LoadSib16z(d, base, idx, disp), 2 + n)),
+                    _ => None,
+                };
+            }
             let cc = Cond::of_opcode(b1)?;
             let (rel, n) = dec_i32(&bs[2..])?;
             return Some((Insn::JccRel32(cc, rel), 2 + n));
         }
         0x66 => {
             let b1 = *bs.get(1)?;
+            if b1 == 0x89 {
+                let (reg_f, mem, n) = dec_mem_operand(0, 0, &bs[2..])?;
+                let src = dec_reg(0, reg_f)?;
+                let insn = match mem {
+                    DecMem::BaseDisp(base, disp) => Insn::Store16(base, src, disp),
+                    DecMem::Sib(base, idx, 0, disp) => Insn::StoreSib16(base, idx, disp, src),
+                    _ => return None,
+                };
+                return Some((insn, 2 + n));
+            }
             if b1 == 0xC7 {
                 let (rf, base, disp, n) = dec_mem_disp32(0, &bs[2..])?;
                 if rf != 0 {
@@ -978,49 +1006,58 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
         }
         _ => {}
     }
-    let rx = b0;
-    if (rx & 0xF0) != 0x40 {
+    // Pass 40A: Support REX-elided 32-bit/8-bit/indirect-call encodings (`rx = 0x40`, `p = 0`)
+    // alongside REX-prefixed encodings (`0x40..=0x4F`, `p = 1`).
+    let has_rex = (b0 & 0xF0) == 0x40;
+    let (rx, p, opc) = if has_rex {
+        (b0, 1usize, *bs.get(1)?)
+    } else if matches!(
+        b0,
+        0x01 | 0x09 | 0x21 | 0x29 | 0x39 | 0x81 | 0x83 | 0x88 | 0x89 | 0x8B | 0xC1 | 0xD3 | 0xF7 | 0xFF
+    ) {
+        (0x40u8, 0usize, b0)
+    } else {
         return None;
-    }
-    let opc = *bs.get(1)?;
+    };
+    let rest = &bs[p + 1..];
     let (rx_w, rx_r, rx_x, rx_b) = ((rx >> 3) & 1, (rx >> 2) & 1, (rx >> 1) & 1, rx & 1);
     if rx_x != 0 && !matches!(opc, 0x03 | 0x0F | 0x2B | 0x39 | 0x88 | 0x89 | 0x8B | 0x8D) {
         return None;
     }
-    if opc == 0x99 {
+    if has_rex && opc == 0x99 {
         return if rx == 0x48 { Some((Insn::Cqo, 2)) } else { None };
     }
-    if (0x50..=0x57).contains(&opc) {
+    if has_rex && (0x50..=0x57).contains(&opc) {
         if rx_w != 0 || rx_r != 0 {
             return None;
         }
         return Some((Insn::PushReg(dec_reg(rx_b, opc - 0x50)?), 2));
     }
-    if (0x58..=0x5F).contains(&opc) {
+    if has_rex && (0x58..=0x5F).contains(&opc) {
         if rx_w != 0 || rx_r != 0 {
             return None;
         }
         return Some((Insn::PopReg(dec_reg(rx_b, opc - 0x58)?), 2));
     }
-    if (0xB8..=0xBF).contains(&opc) {
+    if has_rex && (0xB8..=0xBF).contains(&opc) {
         if rx_r != 0 {
             return None;
         }
         let dst = dec_reg(rx_b, opc - 0xB8)?;
         return if rx_w == 1 {
-            let (imm, n) = dec_u64(&bs[2..])?;
+            let (imm, n) = dec_u64(rest)?;
             Some((Insn::MovImm64(dst, imm), 2 + n))
         } else {
-            let (imm, n) = dec_u32(&bs[2..])?;
+            let (imm, n) = dec_u32(rest)?;
             Some((Insn::MovImm32(dst, imm), 2 + n))
         };
     }
     match opc {
-        0x0F => {
-            let b2 = *bs.get(2)?;
+        0x0F if has_rex => {
+            let b2 = *rest.first()?;
             match b2 {
                 0x44 if rx_w == 1 && rx_x == 0 => {
-                    let m = *bs.get(3)?;
+                    let m = *rest.get(1)?;
                     if ((m >> 6) & 3) != 3 {
                         return None;
                     }
@@ -1029,7 +1066,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     Some((Insn::Cmove64(d, s), 4))
                 }
                 0xAF if rx_x == 0 => {
-                    let m = *bs.get(3)?;
+                    let m = *rest.get(1)?;
                     if ((m >> 6) & 3) != 3 {
                         return None;
                     }
@@ -1038,7 +1075,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     Some((if rx_w == 1 { Insn::ImulRR64(d, s) } else { Insn::ImulRR32(d, s) }, 4))
                 }
                 0xBD if rx_w == 1 && rx_x == 0 => {
-                    let m = *bs.get(3)?;
+                    let m = *rest.get(1)?;
                     if ((m >> 6) & 3) != 3 {
                         return None;
                     }
@@ -1047,7 +1084,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     Some((Insn::Bsr64(d, s), 4))
                 }
                 0xB6 if rx_w == 0 => {
-                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[3..])?;
+                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &rest[1..])?;
                     let d = dec_reg(rx_r, rf)?;
                     match mem {
                         DecMem::BaseDisp(base, disp) => Some((Insn::Load8z(d, base, disp), 3 + n)),
@@ -1056,7 +1093,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     }
                 }
                 0xB7 if rx_w == 0 => {
-                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[3..])?;
+                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &rest[1..])?;
                     let d = dec_reg(rx_r, rf)?;
                     match mem {
                         DecMem::BaseDisp(base, disp) => Some((Insn::Load16z(d, base, disp), 3 + n)),
@@ -1071,47 +1108,47 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 _ => None,
             }
         }
-        0x69 => {
-            let m = *bs.get(2)?;
+        0x69 if has_rex => {
+            let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
                 return None;
             }
             let d = dec_reg(rx_r, (m >> 3) & 7)?;
             let s = dec_reg(rx_b, m & 7)?;
-            let (imm, n) = dec_i32(&bs[3..])?;
+            let (imm, n) = dec_i32(&rest[1..])?;
             Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, 3 + n))
         }
-        0x6B => {
-            let m = *bs.get(2)?;
+        0x6B if has_rex => {
+            let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
                 return None;
             }
             let d = dec_reg(rx_r, (m >> 3) & 7)?;
             let s = dec_reg(rx_b, m & 7)?;
-            let imm = (*bs.get(3)? as i8) as i32;
+            let imm = (*rest.get(1)? as i8) as i32;
             Some((if rx_w == 1 { Insn::ImulImm64(d, s, imm) } else { Insn::ImulImm32(d, s, imm) }, 4))
         }
         0x8B => {
-            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
             let d = dec_reg(rx_r, rf)?;
             match mem {
                 DecMem::BaseDisp(base, disp) => {
-                    Some((if rx_w == 1 { Insn::Load64(d, base, disp) } else { Insn::Load32(d, base, disp) }, 2 + n))
+                    Some((if rx_w == 1 { Insn::Load64(d, base, disp) } else { Insn::Load32(d, base, disp) }, p + 1 + n))
                 }
                 DecMem::Sib(base, idx, 0, disp) => {
-                    Some((if rx_w == 1 { Insn::LoadSib64(d, base, idx, disp) } else { Insn::LoadSib32(d, base, idx, disp) }, 2 + n))
+                    Some((if rx_w == 1 { Insn::LoadSib64(d, base, idx, disp) } else { Insn::LoadSib32(d, base, idx, disp) }, p + 1 + n))
                 }
                 _ => None,
             }
         }
-        0x8D if rx_w == 1 => {
-            let m = *bs.get(2)?;
+        0x8D if has_rex && rx_w == 1 => {
+            let m = *rest.first()?;
             if rx_x == 0 && rx_b == 0 && ((m >> 6) & 3) == 0 && (m & 7) == 5 {
                 let d = dec_reg(rx_r, (m >> 3) & 7)?;
-                let (rel, n) = dec_i32(&bs[3..])?;
+                let (rel, n) = dec_i32(&rest[1..])?;
                 return Some((Insn::LeaRip(d, rel), 3 + n));
             }
-            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
             let d = dec_reg(rx_r, rf)?;
             match mem {
                 DecMem::BaseDisp(base, disp) => Some((Insn::LeaDisp64(d, base, disp), 2 + n)),
@@ -1119,28 +1156,38 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             }
         }
         0x88 if rx_w == 0 => {
-            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
+            // Without REX, `reg=4..7` means AH/CH/DH/BH (not SPL/BPL/SIL/DIL)!
+            if !has_rex && rf >= 4 {
+                return None;
+            }
             let s = dec_reg(rx_r, rf)?;
             match mem {
-                DecMem::BaseDisp(base, disp) => Some((Insn::Store8(base, s, disp), 2 + n)),
-                DecMem::Sib(base, idx, 0, disp) => Some((Insn::StoreSib8(base, idx, disp, s), 2 + n)),
+                DecMem::BaseDisp(base, disp) => Some((Insn::Store8(base, s, disp), p + 1 + n)),
+                DecMem::Sib(base, idx, 0, disp) => Some((Insn::StoreSib8(base, idx, disp, s), p + 1 + n)),
                 _ => None,
             }
         }
-        0xC6 if rx_w == 0 && rx_r == 0 => {
-            let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
+        0xC6 if has_rex && rx_w == 0 && rx_r == 0 => {
+            let (rf, base, disp, n) = dec_mem_disp32(rx_b, rest)?;
             if rf != 0 {
                 return None;
             }
-            let imm = *bs.get(2 + n)?;
+            let imm = *rest.get(n)?;
             Some((Insn::StoreMemImm8(base, disp, imm), 3 + n))
         }
-        0xC7 if rx_r == 0 => {
-            let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
+        0xC7 if has_rex && rx_r == 0 => {
+            let m = *rest.first()?;
+            if rx_w == 1 && rx_x == 0 && ((m >> 6) & 3) == 3 && ((m >> 3) & 7) == 0 {
+                let d = dec_reg(rx_b, m & 7)?;
+                let (imm, n2) = dec_i32(&rest[1..])?;
+                return Some((Insn::MovImm64(d, imm as i64 as u64), 3 + n2));
+            }
+            let (rf, base, disp, n) = dec_mem_disp32(rx_b, rest)?;
             if rf != 0 {
                 return None;
             }
-            let (imm, n2) = dec_i32(&bs[2 + n..])?;
+            let (imm, n2) = dec_i32(&rest[n..])?;
             Some((
                 if rx_w == 1 {
                     Insn::StoreMemImm64(base, disp, imm)
@@ -1151,23 +1198,23 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             ))
         }
         0x89 => {
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if ((m >> 6) & 3) == 3 {
                 if rx_x != 0 {
                     return None;
                 }
                 let d = dec_reg(rx_b, m & 7)?;
                 let s = dec_reg(rx_r, (m >> 3) & 7)?;
-                Some((if rx_w == 1 { Insn::MovRR64(d, s) } else { Insn::MovRR32(d, s) }, 3))
+                Some((if rx_w == 1 { Insn::MovRR64(d, s) } else { Insn::MovRR32(d, s) }, p + 2))
             } else {
-                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
                 let s = dec_reg(rx_r, rf)?;
                 match mem {
                     DecMem::BaseDisp(base, disp) => {
-                        Some((if rx_w == 1 { Insn::Store64(base, s, disp) } else { Insn::Store32(base, s, disp) }, 2 + n))
+                        Some((if rx_w == 1 { Insn::Store64(base, s, disp) } else { Insn::Store32(base, s, disp) }, p + 1 + n))
                     }
                     DecMem::Sib(base, idx, 0, disp) => {
-                        Some((if rx_w == 1 { Insn::StoreSib64(base, idx, disp, s) } else { Insn::StoreSib32(base, idx, disp, s) }, 2 + n))
+                        Some((if rx_w == 1 { Insn::StoreSib64(base, idx, disp, s) } else { Insn::StoreSib32(base, idx, disp, s) }, p + 1 + n))
                     }
                     _ => None,
                 }
@@ -1177,10 +1224,10 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             if rx_r != 0 {
                 return None;
             }
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if ((m >> 6) & 3) < 3 {
-                let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
-                let (imm, n2) = dec_i32(&bs[2 + n..])?;
+                let (rf, base, disp, n) = dec_mem_disp32(rx_b, rest)?;
+                let (imm, n2) = dec_i32(&rest[n..])?;
                 let insn = match (rf, rx_w == 1) {
                     (0, true) => Insn::AddMemImm64(base, disp, imm),
                     (5, true) => Insn::SubMemImm64(base, disp, imm),
@@ -1188,10 +1235,10 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (7, true) => Insn::CmpMemImm64(base, disp, imm),
                     _ => return None,
                 };
-                Some((insn, 2 + n + n2))
+                Some((insn, p + 1 + n + n2))
             } else {
                 let d = dec_reg(rx_b, m & 7)?;
-                let (imm, n) = dec_i32(&bs[3..])?;
+                let (imm, n) = dec_i32(&rest[1..])?;
                 let insn = match ((m >> 3) & 7, rx_w == 1) {
                     (0, true) => Insn::AddImm64(d, imm),
                     (0, false) => Insn::AddImm32(d, imm),
@@ -1207,17 +1254,17 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (7, false) => Insn::CmpImm32(d, imm),
                     _ => return None,
                 };
-                Some((insn, 3 + n))
+                Some((insn, p + 2 + n))
             }
         }
         0x83 => {
             if rx_r != 0 {
                 return None;
             }
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if ((m >> 6) & 3) < 3 {
-                let (rf, base, disp, n) = dec_mem_disp32(rx_b, &bs[2..])?;
-                let imm = (*bs.get(2 + n)? as i8) as i32;
+                let (rf, base, disp, n) = dec_mem_disp32(rx_b, rest)?;
+                let imm = (*rest.get(n)? as i8) as i32;
                 let insn = match (rf, rx_w == 1) {
                     (0, true) => Insn::AddMemImm64(base, disp, imm),
                     (5, true) => Insn::SubMemImm64(base, disp, imm),
@@ -1225,10 +1272,10 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (7, true) => Insn::CmpMemImm64(base, disp, imm),
                     _ => return None,
                 };
-                Some((insn, 3 + n))
+                Some((insn, p + 2 + n))
             } else {
                 let d = dec_reg(rx_b, m & 7)?;
-                let imm = (*bs.get(3)? as i8) as i32;
+                let imm = (*rest.get(1)? as i8) as i32;
                 let insn = match ((m >> 3) & 7, rx_w == 1) {
                     (0, true) => Insn::AddImm64(d, imm),
                     (0, false) => Insn::AddImm32(d, imm),
@@ -1244,38 +1291,38 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                     (7, false) => Insn::CmpImm32(d, imm),
                     _ => return None,
                 };
-                Some((insn, 4))
+                Some((insn, p + 3))
             }
         }
         0xF7 => {
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if rx_r != 0 || ((m >> 6) & 3) != 3 {
                 return None;
             }
             let r = dec_reg(rx_b, m & 7)?;
             match ((m >> 3) & 7, rx_w == 1) {
                 (0, true) => {
-                    let (imm, n) = dec_i32(&bs[3..])?;
-                    Some((Insn::TestImm64(r, imm), 3 + n))
+                    let (imm, n) = dec_i32(&rest[1..])?;
+                    Some((Insn::TestImm64(r, imm), p + 2 + n))
                 }
                 (0, false) => {
-                    let (imm, n) = dec_i32(&bs[3..])?;
-                    Some((Insn::TestImm32(r, imm), 3 + n))
+                    let (imm, n) = dec_i32(&rest[1..])?;
+                    Some((Insn::TestImm32(r, imm), p + 2 + n))
                 }
-                (3, true) => Some((Insn::Neg64(r), 3)),
-                (3, false) => Some((Insn::Neg32(r), 3)),
-                (4, true) => Some((Insn::Mul64(r), 3)),
-                (5, true) => Some((Insn::Imul64(r), 3)),
-                (6, true) => Some((Insn::Div64(r), 3)),
-                (6, false) => Some((Insn::Div32(r), 3)),
-                (7, true) => Some((Insn::Idiv64(r), 3)),
-                (7, false) => Some((Insn::Idiv32(r), 3)),
+                (3, true) => Some((Insn::Neg64(r), p + 2)),
+                (3, false) => Some((Insn::Neg32(r), p + 2)),
+                (4, true) => Some((Insn::Mul64(r), p + 2)),
+                (5, true) => Some((Insn::Imul64(r), p + 2)),
+                (6, true) => Some((Insn::Div64(r), p + 2)),
+                (6, false) => Some((Insn::Div32(r), p + 2)),
+                (7, true) => Some((Insn::Idiv64(r), p + 2)),
+                (7, false) => Some((Insn::Idiv32(r), p + 2)),
                 _ => None,
             }
         }
         0xC1 => {
-            let m = *bs.get(2)?;
-            let imm = *bs.get(3)?;
+            let m = *rest.first()?;
+            let imm = *rest.get(1)?;
             if rx_r != 0 || ((m >> 6) & 3) != 3 {
                 return None;
             }
@@ -1293,10 +1340,10 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 (7, false) => Insn::SarImm32(d, imm),
                 _ => return None,
             };
-            Some((insn, 4))
+            Some((insn, p + 3))
         }
         0xD3 => {
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if rx_r != 0 || ((m >> 6) & 3) != 3 {
                 return None;
             }
@@ -1310,37 +1357,37 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 (7, false) => Insn::SarCl32(d),
                 _ => return None,
             };
-            Some((insn, 3))
+            Some((insn, p + 2))
         }
         0xFF => {
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if rx_w != 0 || rx_r != 0 {
                 return None;
             }
             if ((m >> 6) & 3) == 3 {
                 let r = dec_reg(rx_b, m & 7)?;
                 match (m >> 3) & 7 {
-                    2 => Some((Insn::CallReg(r), 3)),
-                    4 => Some((Insn::JmpReg(r), 3)),
+                    2 => Some((Insn::CallReg(r), p + 2)),
+                    4 => Some((Insn::JmpReg(r), p + 2)),
                     _ => None,
                 }
             } else {
-                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
                 match (rf, mem) {
-                    (2, DecMem::BaseDisp(base, disp)) => Some((Insn::CallMem64(base, disp), 2 + n)),
+                    (2, DecMem::BaseDisp(base, disp)) => Some((Insn::CallMem64(base, disp), p + 1 + n)),
                     _ => None,
                 }
             }
         }
-        0x63 => {
-            let m = *bs.get(2)?;
+        0x63 if has_rex => {
+            let m = *rest.first()?;
             if rx_w != 1 {
                 return None;
             }
             if ((m >> 6) & 3) == 3 {
                 Some((Insn::Movsx64_32(dec_reg(rx_r, (m >> 3) & 7)?, dec_reg(rx_b, m & 7)?), 3))
             } else {
-                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
                 let d = dec_reg(rx_r, rf)?;
                 match mem {
                     DecMem::BaseDisp(base, disp) => Some((Insn::Load32s(d, base, disp), 2 + n)),
@@ -1348,11 +1395,11 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 }
             }
         }
-        0x03 | 0x2B => {
+        0x03 | 0x2B if has_rex => {
             if rx_w != 1 {
                 return None;
             }
-            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+            let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
             let d = dec_reg(rx_r, rf)?;
             let insn = match mem {
                 DecMem::BaseDisp(base, disp) => {
@@ -1377,10 +1424,10 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
             Some((insn, 2 + n))
         }
         0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 => {
-            let m = *bs.get(2)?;
+            let m = *rest.first()?;
             if ((m >> 6) & 3) != 3 {
-                if rx_w == 1 && (opc == 0x29 || opc == 0x39) {
-                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, &bs[2..])?;
+                if has_rex && rx_w == 1 && (opc == 0x29 || opc == 0x39) {
+                    let (rf, mem, n) = dec_mem_operand(rx_x, rx_b, rest)?;
                     let s = dec_reg(rx_r, rf)?;
                     let insn = match (opc, mem) {
                         (0x29, DecMem::BaseDisp(base, disp)) => Insn::SubMemRR64(base, disp, s),
@@ -1419,7 +1466,7 @@ pub fn decode_insn(bs: &[u8]) -> Option<(Insn, usize)> {
                 (0x85, false) => Insn::TestRR32(d, s),
                 _ => return None,
             };
-            Some((insn, 3))
+            Some((insn, p + 2))
         }
         _ => None,
     }

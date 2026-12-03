@@ -380,13 +380,34 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
     let b1 ← getB bs (pos + 1)
     if b1 == 0x05 then
       return (.syscall, 2)
+    else if b1 == 0xB6 then
+      let (rf, mem, n) ← decMemOperand 0 0 bs (pos + 2)
+      let d ← decReg 0 rf
+      match mem with
+      | .baseDisp base disp => return (.load8z d base disp, 2 + n)
+      | .sib base idx 0 disp => return (.loadSib8z d base idx disp, 2 + n)
+      | _ => none
+    else if b1 == 0xB7 then
+      let (rf, mem, n) ← decMemOperand 0 0 bs (pos + 2)
+      let d ← decReg 0 rf
+      match mem with
+      | .baseDisp base disp => return (.load16z d base disp, 2 + n)
+      | .sib base idx 0 disp => return (.loadSib16z d base idx disp, 2 + n)
+      | _ => none
     else
       let cc ← Cond.ofOpcode b1
       let rel ← getI32LE bs (pos + 2)
       return (.jccRel32 cc rel, 6)
   else if b0 == 0x66 then
     let b1 ← getB bs (pos + 1)
-    if b1 == 0xC7 then
+    if b1 == 0x89 then
+      let (rf, mem, n) ← decMemOperand 0 0 bs (pos + 2)
+      let src ← decReg 0 rf
+      match mem with
+      | .baseDisp base disp => return (.store16 base src disp, 2 + n)
+      | .sib base idx 0 disp => return (.storeSib16 base idx disp src, 2 + n)
+      | _ => none
+    else if b1 == 0xC7 then
       let (rf, base, disp, n) ← decMemDisp 0 bs (pos + 2)
       if rf != 0 then none
       else
@@ -423,11 +444,18 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
           let imm ← getU16LE bs (pos + 3 + n)
           return (.storeMemImm16 base disp imm, 5 + n)
       else none
-  -- 2. REX-prefixed instructions (`0x40..0x4F`)
-  else if (b0 &&& 0xF0) != 0x40 then none
+  -- 2. REX-prefixed (`0x40..0x4F`) and Pass 40A REX-elided 32-bit/8-bit/indirect-call instructions
   else
-    let rx := b0
-    let opc ← getB bs (pos + 1)
+    let hasRex := (b0 &&& 0xF0) == 0x40
+    let rexOptOk := b0 == 0x01 || b0 == 0x09 || b0 == 0x21 || b0 == 0x29 || b0 == 0x39
+                    || b0 == 0x81 || b0 == 0x83 || b0 == 0x88 || b0 == 0x89 || b0 == 0x8B
+                    || b0 == 0xC1 || b0 == 0xD3 || b0 == 0xF7 || b0 == 0xFF
+    if !hasRex && !rexOptOk then none
+    else
+    let rx : UInt8 := if hasRex then b0 else 0x40
+    let p : Nat := if hasRex then 1 else 0
+    let opc ← if hasRex then getB bs (pos + 1) else some b0
+    let opPos : Nat := pos + p + 1
     let rxW := (rx >>> 3) &&& 1
     let rxR := (rx >>> 2) &&& 1
     let rxX := (rx >>> 1) &&& 1
@@ -435,61 +463,63 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
     let sibOk := opc == 0x03 || opc == 0x0F || opc == 0x2B || opc == 0x39
                  || opc == 0x88 || opc == 0x89 || opc == 0x8B || opc == 0x8D
     if rxX != 0 && !sibOk then none
-    else if opc == 0x99 then
+    else if hasRex && opc == 0x99 then
       if rx == 0x48 then return (.cqo, 2) else none
-    else if 0x50 ≤ opc && opc ≤ 0x57 then
+    else if hasRex && 0x50 ≤ opc && opc ≤ 0x57 then
       if rxW != 0 || rxR != 0 then none
       else
         let r ← decReg rxB (opc - 0x50)
         return (.pushReg r, 2)
-    else if 0x58 ≤ opc && opc ≤ 0x5F then
+    else if hasRex && 0x58 ≤ opc && opc ≤ 0x5F then
       if rxW != 0 || rxR != 0 then none
       else
         let r ← decReg rxB (opc - 0x58)
         return (.popReg r, 2)
-    else if 0xB8 ≤ opc && opc ≤ 0xBF then
+    else if hasRex && 0xB8 ≤ opc && opc ≤ 0xBF then
       if rxR != 0 then none
       else
         let dst ← decReg rxB (opc - 0xB8)
         if rxW == 1 then
-          let imm ← getU64LE bs (pos + 2)
+          let imm ← getU64LE bs opPos
           return (.movImm64 dst imm, 10)
         else
-          let imm ← getU32LE bs (pos + 2)
+          let imm ← getU32LE bs opPos
           return (.movImm32 dst imm, 6)
     else match opc with
     | 0x0F =>
-      let b2 ← getB bs (pos + 2)
+      if !hasRex then none
+      else
+      let b2 ← getB bs opPos
       if b2 == 0x44 && rxW == 1 && rxX == 0 then
-        let m ← getB bs (pos + 3)
+        let m ← getB bs (opPos + 1)
         if ((m >>> 6) &&& 3) != 3 then none
         else
           let d ← decReg rxR ((m >>> 3) &&& 7)
           let s ← decReg rxB (m &&& 7)
           return (.cmove64 d s, 4)
       else if b2 == 0xAF && rxX == 0 then
-        let m ← getB bs (pos + 3)
+        let m ← getB bs (opPos + 1)
         if ((m >>> 6) &&& 3) != 3 then none
         else
           let d ← decReg rxR ((m >>> 3) &&& 7)
           let s ← decReg rxB (m &&& 7)
           return (if rxW == 1 then .imulRR64 d s else .imulRR32 d s, 4)
       else if b2 == 0xBD && rxW == 1 && rxX == 0 then
-        let m ← getB bs (pos + 3)
+        let m ← getB bs (opPos + 1)
         if ((m >>> 6) &&& 3) != 3 then none
         else
           let d ← decReg rxR ((m >>> 3) &&& 7)
           let s ← decReg rxB (m &&& 7)
           return (.bsr64 d s, 4)
       else if b2 == 0xB6 && rxW == 0 then
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 3)
+        let (rf, mem, n) ← decMemOperand rxX rxB bs (opPos + 1)
         let d ← decReg rxR rf
         match mem with
         | .baseDisp base disp => return (.load8z d base disp, 3 + n)
         | .sib base idx 0 disp => return (.loadSib8z d base idx disp, 3 + n)
         | _ => none
       else if b2 == 0xB7 && rxW == 0 then
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 3)
+        let (rf, mem, n) ← decMemOperand rxX rxB bs (opPos + 1)
         let d ← decReg rxR rf
         match mem with
         | .baseDisp base disp => return (.load16z d base disp, 3 + n)
@@ -500,40 +530,44 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
         return (if rxW == 1 then .bswap64 d else .bswap32 d, 3)
       else none
     | 0x69 =>
-      let m ← getB bs (pos + 2)
+      if !hasRex then none
+      else
+      let m ← getB bs opPos
       if ((m >>> 6) &&& 3) != 3 then none
       else
         let d ← decReg rxR ((m >>> 3) &&& 7)
         let s ← decReg rxB (m &&& 7)
-        let imm ← getI32LE bs (pos + 3)
+        let imm ← getI32LE bs (opPos + 1)
         return (if rxW == 1 then .imulImm64 d s imm else .imulImm32 d s imm, 7)
     | 0x6B =>
-      let m ← getB bs (pos + 2)
+      if !hasRex then none
+      else
+      let m ← getB bs opPos
       if ((m >>> 6) &&& 3) != 3 then none
       else
         let d ← decReg rxR ((m >>> 3) &&& 7)
         let s ← decReg rxB (m &&& 7)
-        let imm ← getI8AsI32 bs (pos + 3)
+        let imm ← getI8AsI32 bs (opPos + 1)
         return (if rxW == 1 then .imulImm64 d s imm else .imulImm32 d s imm, 4)
     | 0x8B =>
-      let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+      let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
       let d ← decReg rxR rf
       match mem with
       | .baseDisp base disp =>
-        return (if rxW == 1 then .load64 d base disp else .load32 d base disp, 2 + n)
+        return (if rxW == 1 then .load64 d base disp else .load32 d base disp, p + 1 + n)
       | .sib base idx 0 disp =>
-        return (if rxW == 1 then .loadSib64 d base idx disp else .loadSib32 d base idx disp, 2 + n)
+        return (if rxW == 1 then .loadSib64 d base idx disp else .loadSib32 d base idx disp, p + 1 + n)
       | _ => none
     | 0x8D =>
-      if rxW != 1 then none
+      if !hasRex || rxW != 1 then none
       else
-        let m ← getB bs (pos + 2)
+        let m ← getB bs opPos
         if rxX == 0 && rxB == 0 && ((m >>> 6) &&& 3) == 0 && (m &&& 7) == 5 then
           let d ← decReg rxR ((m >>> 3) &&& 7)
-          let rel ← getI32LE bs (pos + 3)
+          let rel ← getI32LE bs (opPos + 1)
           return (.leaRip d rel, 7)
         else
-          let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+          let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
           let d ← decReg rxR rf
           match mem with
           | .baseDisp base disp => return (.leaDisp64 d base disp, 2 + n)
@@ -541,184 +575,193 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
     | 0x88 =>
       if rxW != 0 then none
       else
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
-        let s ← decReg rxR rf
-        match mem with
-        | .baseDisp base disp => return (.store8 base s disp, 2 + n)
-        | .sib base idx 0 disp => return (.storeSib8 base idx disp s, 2 + n)
-        | _ => none
+        let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
+        if !hasRex && rf ≥ 4 then none
+        else
+          let s ← decReg rxR rf
+          match mem with
+          | .baseDisp base disp => return (.store8 base s disp, p + 1 + n)
+          | .sib base idx 0 disp => return (.storeSib8 base idx disp s, p + 1 + n)
+          | _ => none
     | 0xC6 =>
-      if rxW != 0 || rxR != 0 then none
+      if !hasRex || rxW != 0 || rxR != 0 then none
       else
-        let (rf, base, disp, n) ← decMemDisp rxB bs (pos + 2)
+        let (rf, base, disp, n) ← decMemDisp rxB bs opPos
         if rf != 0 then none
         else
-          let imm ← getB bs (pos + 2 + n)
+          let imm ← getB bs (opPos + n)
           return (.storeMemImm8 base disp imm, 3 + n)
     | 0xC7 =>
-      if rxR != 0 then none
+      if !hasRex || rxR != 0 then none
       else
-        let (rf, base, disp, n) ← decMemDisp rxB bs (pos + 2)
-        if rf != 0 then none
+        let m ← getB bs opPos
+        if rxW == 1 && rxX == 0 && ((m >>> 6) &&& 3) == 3 && ((m >>> 3) &&& 7) == 0 then
+          let d ← decReg rxB (m &&& 7)
+          let imm ← getI32LE bs (opPos + 1)
+          return (.movImm64 d (Int64.ofInt imm.toInt).toUInt64, 7)
         else
-          let imm ← getI32LE bs (pos + 2 + n)
-          return (if rxW == 1 then .storeMemImm64 base disp imm else .storeMemImm32 base disp imm, 6 + n)
+          let (rf, base, disp, n) ← decMemDisp rxB bs opPos
+          if rf != 0 then none
+          else
+            let imm ← getI32LE bs (opPos + n)
+            return (if rxW == 1 then .storeMemImm64 base disp imm else .storeMemImm32 base disp imm, 6 + n)
     | 0x89 =>
-      let m ← getB bs (pos + 2)
+      let m ← getB bs opPos
       if ((m >>> 6) &&& 3) == 3 then
         if rxX != 0 then none
         else
           let d ← decReg rxB (m &&& 7)
           let s ← decReg rxR ((m >>> 3) &&& 7)
-          return (if rxW == 1 then .movRR64 d s else .movRR32 d s, 3)
+          return (if rxW == 1 then .movRR64 d s else .movRR32 d s, p + 2)
       else
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
         let s ← decReg rxR rf
         match mem with
         | .baseDisp base disp =>
-          return (if rxW == 1 then .store64 base s disp else .store32 base s disp, 2 + n)
+          return (if rxW == 1 then .store64 base s disp else .store32 base s disp, p + 1 + n)
         | .sib base idx 0 disp =>
-          return (if rxW == 1 then .storeSib64 base idx disp s else .storeSib32 base idx disp s, 2 + n)
+          return (if rxW == 1 then .storeSib64 base idx disp s else .storeSib32 base idx disp s, p + 1 + n)
         | _ => none
     | 0x81 =>
       if rxR != 0 then none
       else
-        let m ← getB bs (pos + 2)
+        let m ← getB bs opPos
         if ((m >>> 6) &&& 3) < 3 then
-          let (rf, base, disp, n) ← decMemDisp rxB bs (pos + 2)
-          let imm ← getI32LE bs (pos + 2 + n)
+          let (rf, base, disp, n) ← decMemDisp rxB bs opPos
+          let imm ← getI32LE bs (opPos + n)
           match rf, rxW == 1 with
-          | 0, true  => return (.addMemImm64 base disp imm, 6 + n)
-          | 5, true  => return (.subMemImm64 base disp imm, 6 + n)
-          | 5, false => return (.subMemImm32 base disp imm, 6 + n)
-          | 7, true  => return (.cmpMemImm64 base disp imm, 6 + n)
+          | 0, true  => return (.addMemImm64 base disp imm, p + 5 + n)
+          | 5, true  => return (.subMemImm64 base disp imm, p + 5 + n)
+          | 5, false => return (.subMemImm32 base disp imm, p + 5 + n)
+          | 7, true  => return (.cmpMemImm64 base disp imm, p + 5 + n)
           | _, _ => none
         else
           let d ← decReg rxB (m &&& 7)
-          let imm ← getI32LE bs (pos + 3)
+          let imm ← getI32LE bs (opPos + 1)
           match (m >>> 3) &&& 7, rxW == 1 with
-          | 0, true  => return (.addImm64 d imm, 7)
-          | 0, false => return (.addImm32 d imm, 7)
-          | 1, true  => return (.orImm64 d imm, 7)
-          | 1, false => return (.orImm32 d imm, 7)
-          | 4, true  => return (.andImm64 d imm, 7)
-          | 4, false => return (.andImm32 d imm, 7)
-          | 5, true  => return (.subImm64 d imm, 7)
-          | 5, false => return (.subImm32 d imm, 7)
-          | 6, true  => return (.xorImm64 d imm, 7)
-          | 6, false => return (.xorImm32 d imm, 7)
-          | 7, true  => return (.cmpImm64 d imm, 7)
-          | 7, false => return (.cmpImm32 d imm, 7)
+          | 0, true  => return (.addImm64 d imm, p + 6)
+          | 0, false => return (.addImm32 d imm, p + 6)
+          | 1, true  => return (.orImm64 d imm, p + 6)
+          | 1, false => return (.orImm32 d imm, p + 6)
+          | 4, true  => return (.andImm64 d imm, p + 6)
+          | 4, false => return (.andImm32 d imm, p + 6)
+          | 5, true  => return (.subImm64 d imm, p + 6)
+          | 5, false => return (.subImm32 d imm, p + 6)
+          | 6, true  => return (.xorImm64 d imm, p + 6)
+          | 6, false => return (.xorImm32 d imm, p + 6)
+          | 7, true  => return (.cmpImm64 d imm, p + 6)
+          | 7, false => return (.cmpImm32 d imm, p + 6)
           | _, _ => none
     | 0x83 =>
       if rxR != 0 then none
       else
-        let m ← getB bs (pos + 2)
+        let m ← getB bs opPos
         if ((m >>> 6) &&& 3) < 3 then
-          let (rf, base, disp, n) ← decMemDisp rxB bs (pos + 2)
-          let imm ← getI8AsI32 bs (pos + 2 + n)
+          let (rf, base, disp, n) ← decMemDisp rxB bs opPos
+          let imm ← getI8AsI32 bs (opPos + n)
           match rf, rxW == 1 with
-          | 0, true  => return (.addMemImm64 base disp imm, 3 + n)
-          | 5, true  => return (.subMemImm64 base disp imm, 3 + n)
-          | 5, false => return (.subMemImm32 base disp imm, 3 + n)
-          | 7, true  => return (.cmpMemImm64 base disp imm, 3 + n)
+          | 0, true  => return (.addMemImm64 base disp imm, p + 2 + n)
+          | 5, true  => return (.subMemImm64 base disp imm, p + 2 + n)
+          | 5, false => return (.subMemImm32 base disp imm, p + 2 + n)
+          | 7, true  => return (.cmpMemImm64 base disp imm, p + 2 + n)
           | _, _ => none
         else
           let d ← decReg rxB (m &&& 7)
-          let imm ← getI8AsI32 bs (pos + 3)
+          let imm ← getI8AsI32 bs (opPos + 1)
           match (m >>> 3) &&& 7, rxW == 1 with
-          | 0, true  => return (.addImm64 d imm, 4)
-          | 0, false => return (.addImm32 d imm, 4)
-          | 1, true  => return (.orImm64 d imm, 4)
-          | 1, false => return (.orImm32 d imm, 4)
-          | 4, true  => return (.andImm64 d imm, 4)
-          | 4, false => return (.andImm32 d imm, 4)
-          | 5, true  => return (.subImm64 d imm, 4)
-          | 5, false => return (.subImm32 d imm, 4)
-          | 6, true  => return (.xorImm64 d imm, 4)
-          | 6, false => return (.xorImm32 d imm, 4)
-          | 7, true  => return (.cmpImm64 d imm, 4)
-          | 7, false => return (.cmpImm32 d imm, 4)
+          | 0, true  => return (.addImm64 d imm, p + 3)
+          | 0, false => return (.addImm32 d imm, p + 3)
+          | 1, true  => return (.orImm64 d imm, p + 3)
+          | 1, false => return (.orImm32 d imm, p + 3)
+          | 4, true  => return (.andImm64 d imm, p + 3)
+          | 4, false => return (.andImm32 d imm, p + 3)
+          | 5, true  => return (.subImm64 d imm, p + 3)
+          | 5, false => return (.subImm32 d imm, p + 3)
+          | 6, true  => return (.xorImm64 d imm, p + 3)
+          | 6, false => return (.xorImm32 d imm, p + 3)
+          | 7, true  => return (.cmpImm64 d imm, p + 3)
+          | 7, false => return (.cmpImm32 d imm, p + 3)
           | _, _ => none
     | 0xF7 =>
-      let m ← getB bs (pos + 2)
+      let m ← getB bs opPos
       if rxR != 0 || ((m >>> 6) &&& 3) != 3 then none
       else
         let r ← decReg rxB (m &&& 7)
         match (m >>> 3) &&& 7, rxW == 1 with
-        | 0, true  => let imm ← getI32LE bs (pos + 3); return (.testImm64 r imm, 7)
-        | 0, false => let imm ← getI32LE bs (pos + 3); return (.testImm32 r imm, 7)
-        | 3, true  => return (.neg64 r, 3)
-        | 3, false => return (.neg32 r, 3)
-        | 4, true  => return (.mul64 r, 3)
-        | 5, true  => return (.imul64 r, 3)
-        | 6, true  => return (.div64 r, 3)
-        | 6, false => return (.div32 r, 3)
-        | 7, true  => return (.idiv64 r, 3)
-        | 7, false => return (.idiv32 r, 3)
+        | 0, true  => let imm ← getI32LE bs (opPos + 1); return (.testImm64 r imm, p + 6)
+        | 0, false => let imm ← getI32LE bs (opPos + 1); return (.testImm32 r imm, p + 6)
+        | 3, true  => return (.neg64 r, p + 2)
+        | 3, false => return (.neg32 r, p + 2)
+        | 4, true  => return (.mul64 r, p + 2)
+        | 5, true  => return (.imul64 r, p + 2)
+        | 6, true  => return (.div64 r, p + 2)
+        | 6, false => return (.div32 r, p + 2)
+        | 7, true  => return (.idiv64 r, p + 2)
+        | 7, false => return (.idiv32 r, p + 2)
         | _, _ => none
     | 0xC1 =>
-      let m ← getB bs (pos + 2)
-      let imm ← getB bs (pos + 3)
+      let m ← getB bs opPos
+      let imm ← getB bs (opPos + 1)
       if rxR != 0 || ((m >>> 6) &&& 3) != 3 then none
       else
         let d ← decReg rxB (m &&& 7)
         match (m >>> 3) &&& 7, rxW == 1 with
-        | 0, true  => return (.rol64Imm d imm, 4)
-        | 0, false => return (.rol32Imm d imm, 4)
-        | 1, true  => return (.ror64Imm d imm, 4)
-        | 1, false => return (.ror32Imm d imm, 4)
-        | 4, true  => return (.shlImm64 d imm, 4)
-        | 4, false => return (.shlImm32 d imm, 4)
-        | 5, true  => return (.shrImm64 d imm, 4)
-        | 5, false => return (.shrImm32 d imm, 4)
-        | 7, true  => return (.sarImm64 d imm, 4)
-        | 7, false => return (.sarImm32 d imm, 4)
+        | 0, true  => return (.rol64Imm d imm, p + 3)
+        | 0, false => return (.rol32Imm d imm, p + 3)
+        | 1, true  => return (.ror64Imm d imm, p + 3)
+        | 1, false => return (.ror32Imm d imm, p + 3)
+        | 4, true  => return (.shlImm64 d imm, p + 3)
+        | 4, false => return (.shlImm32 d imm, p + 3)
+        | 5, true  => return (.shrImm64 d imm, p + 3)
+        | 5, false => return (.shrImm32 d imm, p + 3)
+        | 7, true  => return (.sarImm64 d imm, p + 3)
+        | 7, false => return (.sarImm32 d imm, p + 3)
         | _, _ => none
     | 0xD3 =>
-      let m ← getB bs (pos + 2)
+      let m ← getB bs opPos
       if rxR != 0 || ((m >>> 6) &&& 3) != 3 then none
       else
         let d ← decReg rxB (m &&& 7)
         match (m >>> 3) &&& 7, rxW == 1 with
-        | 4, true  => return (.shlCl64 d, 3)
-        | 4, false => return (.shlCl32 d, 3)
-        | 5, true  => return (.shrCl64 d, 3)
-        | 5, false => return (.shrCl32 d, 3)
-        | 7, true  => return (.sarCl64 d, 3)
-        | 7, false => return (.sarCl32 d, 3)
+        | 4, true  => return (.shlCl64 d, p + 2)
+        | 4, false => return (.shlCl32 d, p + 2)
+        | 5, true  => return (.shrCl64 d, p + 2)
+        | 5, false => return (.shrCl32 d, p + 2)
+        | 7, true  => return (.sarCl64 d, p + 2)
+        | 7, false => return (.sarCl32 d, p + 2)
         | _, _ => none
     | 0xFF =>
-      let m ← getB bs (pos + 2)
+      let m ← getB bs opPos
       if rxW != 0 || rxR != 0 then none
       else if ((m >>> 6) &&& 3) == 3 then
         let r ← decReg rxB (m &&& 7)
         match (m >>> 3) &&& 7 with
-        | 2 => return (.callReg r, 3)
-        | 4 => return (.jmpReg r, 3)
+        | 2 => return (.callReg r, p + 2)
+        | 4 => return (.jmpReg r, p + 2)
         | _ => none
       else
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
         match rf, mem with
-        | 2, .baseDisp base disp => return (.callMem64 base disp, 2 + n)
+        | 2, .baseDisp base disp => return (.callMem64 base disp, p + 1 + n)
         | _, _ => none
     | 0x63 =>
-      let m ← getB bs (pos + 2)
-      if rxW != 1 then none
-      else if ((m >>> 6) &&& 3) == 3 then
-        let d ← decReg rxR ((m >>> 3) &&& 7)
-        let s ← decReg rxB (m &&& 7)
-        return (.movsx64_32 d s, 3)
+      if !hasRex || rxW != 1 then none
       else
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
-        let d ← decReg rxR rf
-        match mem with
-        | .baseDisp base disp => return (.load32s d base disp, 2 + n)
-        | _ => none
+        let m ← getB bs opPos
+        if ((m >>> 6) &&& 3) == 3 then
+          let d ← decReg rxR ((m >>> 3) &&& 7)
+          let s ← decReg rxB (m &&& 7)
+          return (.movsx64_32 d s, 3)
+        else
+          let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
+          let d ← decReg rxR rf
+          match mem with
+          | .baseDisp base disp => return (.load32s d base disp, 2 + n)
+          | _ => none
     | 0x03 | 0x2B =>
-      if rxW != 1 then none
+      if !hasRex || rxW != 1 then none
       else
-        let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
         let d ← decReg rxR rf
         match mem with
         | .baseDisp base disp =>
@@ -727,10 +770,10 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
           return (if opc == 0x03 then .addRegMemSib64 d base idx disp else .subRegMemSib64 d base idx disp, 2 + n)
         | _ => none
     | 0x01 | 0x09 | 0x21 | 0x29 | 0x31 | 0x39 | 0x85 =>
-      let m ← getB bs (pos + 2)
+      let m ← getB bs opPos
       if ((m >>> 6) &&& 3) != 3 then
-        if rxW == 1 && (opc == 0x29 || opc == 0x39) then
-          let (rf, mem, n) ← decMemOperand rxX rxB bs (pos + 2)
+        if hasRex && rxW == 1 && (opc == 0x29 || opc == 0x39) then
+          let (rf, mem, n) ← decMemOperand rxX rxB bs opPos
           let s ← decReg rxR rf
           match opc, mem with
           | 0x29, .baseDisp base disp => return (.subMemRR64 base disp s, 2 + n)
@@ -743,20 +786,20 @@ def decodeProdInsnRaw (bs : ByteArray) (pos : Nat) : Option (ProdInsn × Nat) :=
         let d ← decReg rxB (m &&& 7)
         let s ← decReg rxR ((m >>> 3) &&& 7)
         match opc, rxW == 1 with
-        | 0x01, true  => return (.addRR64 d s, 3)
-        | 0x01, false => return (.addRR32 d s, 3)
-        | 0x09, true  => return (.orRR64 d s, 3)
-        | 0x09, false => return (.orRR32 d s, 3)
-        | 0x21, true  => return (.andRR64 d s, 3)
-        | 0x21, false => return (.andRR32 d s, 3)
-        | 0x29, true  => return (.subRR64 d s, 3)
-        | 0x29, false => return (.subRR32 d s, 3)
-        | 0x31, true  => return (.xorRR64 d s, 3)
-        | 0x31, false => return (.xorRR32 d s, 3)
-        | 0x39, true  => return (.cmpRR64 d s, 3)
-        | 0x39, false => return (.cmpRR32 d s, 3)
-        | 0x85, true  => return (.testRR64 d s, 3)
-        | 0x85, false => return (.testRR32 d s, 3)
+        | 0x01, true  => return (.addRR64 d s, p + 2)
+        | 0x01, false => return (.addRR32 d s, p + 2)
+        | 0x09, true  => return (.orRR64 d s, p + 2)
+        | 0x09, false => return (.orRR32 d s, p + 2)
+        | 0x21, true  => return (.andRR64 d s, p + 2)
+        | 0x21, false => return (.andRR32 d s, p + 2)
+        | 0x29, true  => return (.subRR64 d s, p + 2)
+        | 0x29, false => return (.subRR32 d s, p + 2)
+        | 0x31, true  => return (.xorRR64 d s, p + 2)
+        | 0x31, false => return (.xorRR32 d s, p + 2)
+        | 0x39, true  => return (.cmpRR64 d s, p + 2)
+        | 0x39, false => return (.cmpRR32 d s, p + 2)
+        | 0x85, true  => return (.testRR64 d s, p + 2)
+        | 0x85, false => return (.testRR32 d s, p + 2)
         | _, _ => none
     | _ => none
 

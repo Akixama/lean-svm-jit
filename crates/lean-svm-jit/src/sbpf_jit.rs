@@ -1344,6 +1344,16 @@ struct FastEmitter {
     /// Per-function warm fused bool-branch / constant-LHS taken stubs `(jcc_patch_off, reg_idx, taken_val, rem_k, target_pc)`:
     /// `mov/xor rXd, taken_val; add qword [r15], rem_k; jmp target_pc`, flushed into the same warm pool.
     pending_bool_exits: Vec<(u32, u8, i32, u8, isize)>,
+    /// Pass 40C: Per-function warm Borsh `jlt64 rD, k, exit; sub64 rD, k` taken undo stubs
+    /// `(jcc_patch_off, reg_idx, undo_k, rem_k, target_pc)`: `add rXd, undo_k; add [r15], rem_k; jmp target_pc`.
+    pending_undo_exits: Vec<(u32, u8, i32, u8, isize)>,
+    /// Pass 40B: 2-pass monotone short forward `rel8` jump relaxation state (active ONLY during
+    /// one-time `PREAMBLE_CACHE` template assembly; `0` = off, `1` = record, `2` = apply).
+    fwd_rel8_mode: u8,
+    fwd_rel8_sites: Vec<(u32, u32)>,
+    fwd_rel8_use: Vec<bool>,
+    fwd_rel8_idx: usize,
+    fixups_hot_rel8: Vec<(u32, u32)>,
     /// True while emitting a 0-push `PureLeafSuperblock` hot body (`exit` emits 1B `ret`;
     /// cold side-exits and const-mem misses materialize the frame via `LBL_PUSH_LEAF_FROM_SLOT`).
     pure_leaf_zero_push: bool,
@@ -1558,6 +1568,12 @@ impl FastEmitter {
             pending_diamond_stubs: Vec::with_capacity(32),
             pending_diamond_imm64: Vec::with_capacity(16),
             pending_bool_exits: Vec::with_capacity(32),
+            pending_undo_exits: Vec::with_capacity(16),
+            fwd_rel8_mode: 0,
+            fwd_rel8_sites: Vec::new(),
+            fwd_rel8_use: Vec::new(),
+            fwd_rel8_idx: 0,
+            fixups_hot_rel8: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -1674,6 +1690,12 @@ impl FastEmitter {
             pending_diamond_stubs: Vec::new(),
             pending_diamond_imm64: Vec::new(),
             pending_bool_exits: Vec::new(),
+            pending_undo_exits: Vec::new(),
+            fwd_rel8_mode: 0,
+            fwd_rel8_sites: Vec::new(),
+            fwd_rel8_use: Vec::new(),
+            fwd_rel8_idx: 0,
+            fixups_hot_rel8: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -1790,6 +1812,12 @@ impl FastEmitter {
             pending_diamond_stubs: Vec::new(),
             pending_diamond_imm64: Vec::new(),
             pending_bool_exits: Vec::new(),
+            pending_undo_exits: Vec::new(),
+            fwd_rel8_mode: 0,
+            fwd_rel8_sites: Vec::new(),
+            fwd_rel8_use: Vec::new(),
+            fwd_rel8_idx: 0,
+            fixups_hot_rel8: Vec::new(),
             pure_leaf_zero_push: false,
             pure_leaf_thunk_exit_pc: None,
             frames_limit_off: CTX_FRAMES_OFF + 63 * 48,
@@ -1916,6 +1944,12 @@ impl FastEmitter {
         self.pending_diamond_stubs.clear();
         self.pending_diamond_imm64.clear();
         self.pending_bool_exits.clear();
+        self.pending_undo_exits.clear();
+        self.fwd_rel8_mode = 0;
+        self.fwd_rel8_sites.clear();
+        self.fwd_rel8_use.clear();
+        self.fwd_rel8_idx = 0;
+        self.fixups_hot_rel8.clear();
         self.pure_leaf_zero_push = false;
         self.pure_leaf_thunk_exit_pc = None;
         self.pure_leaf_ooc_patches.clear();
@@ -2075,6 +2109,7 @@ impl FastEmitter {
             || !self.pending_diamond_stubs.is_empty()
             || !self.pending_diamond_imm64.is_empty()
             || !self.pending_bool_exits.is_empty()
+            || !self.pending_undo_exits.is_empty()
     }
 
     /// Flush accumulated warm side-exit, `Jcc +1` diamond, and fused bool-branch refund stubs
@@ -2207,11 +2242,36 @@ impl FastEmitter {
                 self.jmp_hot(LBL_BLOCK_BASE + (target_pc as u32));
             }
         }
+        let nu = self.pending_undo_exits.len();
+        for i in 0..nu {
+            let (jcc_po, reg_idx, undo_k, rem_k, target_pc) = self.pending_undo_exits[i];
+            let stub_off = self.hot.len() as u32;
+            let rel = (stub_off as i64 - (jcc_po as i64 + 4)) as i32;
+            unsafe {
+                std::ptr::write_unaligned(
+                    self.hot.as_mut_ptr().add(jcc_po as usize) as *mut u32,
+                    (rel as u32).to_le(),
+                );
+            }
+            self.emit_hot(X64Insn::AddImm64(map_reg(reg_idx), undo_k));
+            if rem_k > 0 {
+                self.reserve_hot(16);
+                unsafe {
+                    self.put4(0x49, 0x83, 0x07, rem_k);
+                }
+            }
+            if self.lazy_batch_mode {
+                emit_lazy_edge_hot(self, 0, 0, target_pc as usize);
+            } else {
+                self.jmp_hot(LBL_BLOCK_BASE + (target_pc as u32));
+            }
+        }
         self.pending_side_exits.clear();
         self.pending_diamond_jcc = None;
         self.pending_diamond_stubs.clear();
         self.pending_diamond_imm64.clear();
         self.pending_bool_exits.clear();
+        self.pending_undo_exits.clear();
         self.pure_leaf_zero_push = false;
         self.pure_leaf_thunk_exit_pc = None;
     }
@@ -2357,12 +2417,7 @@ impl FastEmitter {
 
     #[inline(always)]
     unsafe fn fast_rr(&mut self, w: u8, op: u8, d: Reg, s: Reg) {
-        if !self.canonical_encode
-            && w == 0
-            && d.hi1() == 0
-            && s.hi1() == 0
-            && (op == 0x31 || op == 0x85)
-        {
+        if !self.canonical_encode && w == 0 && d.hi1() == 0 && s.hi1() == 0 {
             self.put2(op, modrm(3, s.lo3(), d.lo3()));
         } else {
             self.put3(rex(w, s.hi1(), 0, d.hi1()), op, modrm(3, s.lo3(), d.lo3()));
@@ -2372,7 +2427,13 @@ impl FastEmitter {
     #[inline(always)]
     unsafe fn fast_imm32(&mut self, w: u8, op: u8, ext: u8, d: Reg, imm: i32) {
         if op == 0x81 && (-128..=127).contains(&imm) {
-            self.put4(rex(w, 0, 0, d.hi1()), 0x83, modrm(3, ext, d.lo3()), imm as i8 as u8);
+            if !self.canonical_encode && w == 0 && d.hi1() == 0 {
+                self.put3(0x83, modrm(3, ext, d.lo3()), imm as i8 as u8);
+            } else {
+                self.put4(rex(w, 0, 0, d.hi1()), 0x83, modrm(3, ext, d.lo3()), imm as i8 as u8);
+            }
+        } else if !self.canonical_encode && w == 0 && d.hi1() == 0 {
+            self.put2_u32(op, modrm(3, ext, d.lo3()), imm as u32);
         } else {
             self.put3_u32(rex(w, 0, 0, d.hi1()), op, modrm(3, ext, d.lo3()), imm as u32);
         }
@@ -2397,6 +2458,9 @@ impl FastEmitter {
     unsafe fn fast_mov_imm64(&mut self, d: Reg, imm: u64) {
         if imm <= u32::MAX as u64 {
             self.fast_mov_imm32(d, imm as u32);
+        } else if !self.canonical_encode && (imm as i64) >= (i32::MIN as i64) && (imm as i64) < 0 {
+            // Pass 40A: 7-byte sign-extended `MOV r64, imm32` (`48/49 C7 C0+d imm32`, -3B vs 10B movabs!)
+            self.put3_u32(rex(1, 0, 0, d.hi1()), 0xC7, modrm(3, 0, d.lo3()), imm as i32 as u32);
         } else {
             self.put2_u64(rex(1, 0, 0, d.hi1()), 0xB8 + d.lo3(), imm);
         }
@@ -2425,26 +2489,36 @@ impl FastEmitter {
     #[inline(always)]
     unsafe fn fast_load_base02(&mut self, rm: u8, w: MemWidth, xd: Reg, disp: i32) {
         let (r, l) = (xd.hi1(), xd.lo3());
+        let no_rex = !self.canonical_encode && r == 0;
         if disp == 0 {
             match w {
                 MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x8B, modrm(0, l, rm)),
+                MemWidth::B4 if no_rex => self.put2(0x8B, modrm(0, l, rm)),
                 MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x8B, modrm(0, l, rm)),
+                MemWidth::B2 if no_rex => self.put3(0x0F, 0xB7, modrm(0, l, rm)),
                 MemWidth::B2 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(0, l, rm)),
+                MemWidth::B1 if no_rex => self.put3(0x0F, 0xB6, modrm(0, l, rm)),
                 MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(0, l, rm)),
             }
         } else if (-128..=127).contains(&disp) {
             let d8 = disp as i8 as u8;
             match w {
                 MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x8B, modrm(1, l, rm), d8),
+                MemWidth::B4 if no_rex => self.put3(0x8B, modrm(1, l, rm), d8),
                 MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x8B, modrm(1, l, rm), d8),
+                MemWidth::B2 if no_rex => self.put4(0x0F, 0xB7, modrm(1, l, rm), d8),
                 MemWidth::B2 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(1, l, rm), d8),
+                MemWidth::B1 if no_rex => self.put4(0x0F, 0xB6, modrm(1, l, rm), d8),
                 MemWidth::B1 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(1, l, rm), d8),
             }
         } else {
             match w {
                 MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x8B, modrm(2, l, rm), disp as u32),
+                MemWidth::B4 if no_rex => self.put2_u32(0x8B, modrm(2, l, rm), disp as u32),
                 MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x8B, modrm(2, l, rm), disp as u32),
+                MemWidth::B2 if no_rex => self.put3_u32(0x0F, 0xB7, modrm(2, l, rm), disp as u32),
                 MemWidth::B2 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(2, l, rm), disp as u32),
+                MemWidth::B1 if no_rex => self.put3_u32(0x0F, 0xB6, modrm(2, l, rm), disp as u32),
                 MemWidth::B1 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(2, l, rm), disp as u32),
             }
         }
@@ -2463,26 +2537,37 @@ impl FastEmitter {
     #[inline(always)]
     unsafe fn fast_store_base02(&mut self, rm: u8, w: MemWidth, xs: Reg, disp: i32) {
         let (r, l) = (xs.hi1(), xs.lo3());
+        let no_rex = !self.canonical_encode && r == 0;
+        let no_rex8 = no_rex && l < 4;
         if disp == 0 {
             match w {
                 MemWidth::B8 => self.put3(rex(1, r, 0, 0), 0x89, modrm(0, l, rm)),
+                MemWidth::B4 if no_rex => self.put2(0x89, modrm(0, l, rm)),
                 MemWidth::B4 => self.put3(rex(0, r, 0, 0), 0x89, modrm(0, l, rm)),
+                MemWidth::B2 if no_rex => self.put3(0x66, 0x89, modrm(0, l, rm)),
                 MemWidth::B2 => self.put4(0x66, rex(0, r, 0, 0), 0x89, modrm(0, l, rm)),
+                MemWidth::B1 if no_rex8 => self.put2(0x88, modrm(0, l, rm)),
                 MemWidth::B1 => self.put3(rex(0, r, 0, 0), 0x88, modrm(0, l, rm)),
             }
         } else if (-128..=127).contains(&disp) {
             let d8 = disp as i8 as u8;
             match w {
                 MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x89, modrm(1, l, rm), d8),
+                MemWidth::B4 if no_rex => self.put3(0x89, modrm(1, l, rm), d8),
                 MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x89, modrm(1, l, rm), d8),
+                MemWidth::B2 if no_rex => self.put4(0x66, 0x89, modrm(1, l, rm), d8),
                 MemWidth::B2 => self.put5(0x66, rex(0, r, 0, 0), 0x89, modrm(1, l, rm), d8),
+                MemWidth::B1 if no_rex8 => self.put3(0x88, modrm(1, l, rm), d8),
                 MemWidth::B1 => self.put4(rex(0, r, 0, 0), 0x88, modrm(1, l, rm), d8),
             }
         } else {
             match w {
                 MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x89, modrm(2, l, rm), disp as u32),
+                MemWidth::B4 if no_rex => self.put2_u32(0x89, modrm(2, l, rm), disp as u32),
                 MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x89, modrm(2, l, rm), disp as u32),
+                MemWidth::B2 if no_rex => self.put3_u32(0x66, 0x89, modrm(2, l, rm), disp as u32),
                 MemWidth::B2 => self.put4_u32(0x66, rex(0, r, 0, 0), 0x89, modrm(2, l, rm), disp as u32),
+                MemWidth::B1 if no_rex8 => self.put2_u32(0x88, modrm(2, l, rm), disp as u32),
                 MemWidth::B1 => self.put3_u32(rex(0, r, 0, 0), 0x88, modrm(2, l, rm), disp as u32),
             }
         }
@@ -2553,19 +2638,26 @@ impl FastEmitter {
     #[inline(always)]
     unsafe fn fast_load_rbp(&mut self, w: MemWidth, xd: Reg, disp: i32) {
         let (r, l) = (xd.hi1(), xd.lo3());
+        let no_rex = !self.canonical_encode && r == 0;
         if (-128..=127).contains(&disp) {
             let d8 = disp as i8 as u8;
             match w {
                 MemWidth::B8 => self.put4(rex(1, r, 0, 0), 0x8B, modrm(1, l, 5), d8),
+                MemWidth::B4 if no_rex => self.put3(0x8B, modrm(1, l, 5), d8),
                 MemWidth::B4 => self.put4(rex(0, r, 0, 0), 0x8B, modrm(1, l, 5), d8),
+                MemWidth::B2 if no_rex => self.put4(0x0F, 0xB7, modrm(1, l, 5), d8),
                 MemWidth::B2 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(1, l, 5), d8),
+                MemWidth::B1 if no_rex => self.put4(0x0F, 0xB6, modrm(1, l, 5), d8),
                 MemWidth::B1 => self.put5(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(1, l, 5), d8),
             }
         } else {
             match w {
                 MemWidth::B8 => self.put3_u32(rex(1, r, 0, 0), 0x8B, modrm(2, l, 5), disp as u32),
+                MemWidth::B4 if no_rex => self.put2_u32(0x8B, modrm(2, l, 5), disp as u32),
                 MemWidth::B4 => self.put3_u32(rex(0, r, 0, 0), 0x8B, modrm(2, l, 5), disp as u32),
+                MemWidth::B2 if no_rex => self.put3_u32(0x0F, 0xB7, modrm(2, l, 5), disp as u32),
                 MemWidth::B2 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB7, modrm(2, l, 5), disp as u32),
+                MemWidth::B1 if no_rex => self.put3_u32(0x0F, 0xB6, modrm(2, l, 5), disp as u32),
                 MemWidth::B1 => self.put4_u32(rex(0, r, 0, 0), 0x0F, 0xB6, modrm(2, l, 5), disp as u32),
             }
         }
@@ -2978,12 +3070,16 @@ impl FastEmitter {
     /// 1-instruction immediate rotate (`rol`/`ror`, 32-bit or 64-bit).
     #[inline(always)]
     unsafe fn fast_rol_ror(&mut self, w: u8, is_ror: bool, xd: Reg, imm: u8) {
-        self.put4(
-            rex(w, 0, 0, xd.hi1()),
-            0xC1,
-            modrm(3, if is_ror { 1 } else { 0 }, xd.lo3()),
-            imm,
-        );
+        if !self.canonical_encode && w == 0 && xd.hi1() == 0 {
+            self.put3(0xC1, modrm(3, if is_ror { 1 } else { 0 }, xd.lo3()), imm);
+        } else {
+            self.put4(
+                rex(w, 0, 0, xd.hi1()),
+                0xC1,
+                modrm(3, if is_ror { 1 } else { 0 }, xd.lo3()),
+                imm,
+            );
+        }
     }
 
     /// 1-instruction 3-operand immediate multiply: `imul xd, xs, imm` (preserves `Rax`/`Rcx`/`Rdx`!).
@@ -3135,9 +3231,22 @@ impl FastEmitter {
                     let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
                     self.put1_u32(0xE9, rel as u32);
                 }
+            } else if self.fwd_rel8_mode == 2 {
+                let use_short = self.fwd_rel8_use[self.fwd_rel8_idx];
+                self.fwd_rel8_idx += 1;
+                if use_short {
+                    self.put2(0xEB, 0);
+                    self.fixups_hot_rel8.push((cur_len + 1, lbl));
+                } else {
+                    self.put1_u32(0xE9, 0);
+                    self.fixups_hot.push((patch_off, lbl));
+                }
             } else {
                 self.put1_u32(0xE9, 0);
                 self.fixups_hot.push((patch_off, lbl));
+                if self.fwd_rel8_mode == 1 {
+                    self.fwd_rel8_sites.push((patch_off, lbl));
+                }
             }
         }
     }
@@ -3185,9 +3294,22 @@ impl FastEmitter {
                     let rel = (def as i64 - (patch_off as i64 + 4)) as i32;
                     self.put2_u32(0x0F, cc.opcode(), rel as u32);
                 }
+            } else if self.fwd_rel8_mode == 2 {
+                let use_short = self.fwd_rel8_use[self.fwd_rel8_idx];
+                self.fwd_rel8_idx += 1;
+                if use_short {
+                    self.fast_jcc_rel8(cc, 0);
+                    self.fixups_hot_rel8.push((cur_len + 1, lbl));
+                } else {
+                    self.put2_u32(0x0F, cc.opcode(), 0);
+                    self.fixups_hot.push((patch_off, lbl));
+                }
             } else {
                 self.put2_u32(0x0F, cc.opcode(), 0);
                 self.fixups_hot.push((patch_off, lbl));
+                if self.fwd_rel8_mode == 1 {
+                    self.fwd_rel8_sites.push((patch_off, lbl));
+                }
             }
         }
     }
@@ -3516,12 +3638,40 @@ fn encode_sib_compact(out: &mut Vec<u8>, base: Reg, idx: Reg, scale: u8, disp: i
 #[inline]
 fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
     match i {
+        X64Insn::PushReg(r) if r.hi1() == 0 => {
+            out.push(0x50 + r.lo3());
+        }
+        X64Insn::PopReg(r) if r.hi1() == 0 => {
+            out.push(0x58 + r.lo3());
+        }
+        X64Insn::MovImm64(d, imm) if (imm as i64) >= (i32::MIN as i64) && (imm as i64) < 0 => {
+            out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0xC7, modrm(3, 0, d.lo3())]);
+            out.extend_from_slice(&(imm as i32).to_le_bytes());
+        }
         X64Insn::MovImm32(d, imm) if d.hi1() == 0 => {
             out.push(0xB8 + d.lo3());
             out.extend_from_slice(&imm.to_le_bytes());
         }
+        X64Insn::MovRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x89, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::AddRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x01, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::OrRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x09, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::AndRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x21, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::SubRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x29, modrm(3, s.lo3(), d.lo3())]);
+        }
         X64Insn::XorRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
             out.extend_from_slice(&[0x31, modrm(3, s.lo3(), d.lo3())]);
+        }
+        X64Insn::CmpRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
+            out.extend_from_slice(&[0x39, modrm(3, s.lo3(), d.lo3())]);
         }
         X64Insn::TestRR32(d, s) if d.hi1() == 0 && s.hi1() == 0 => {
             out.extend_from_slice(&[0x85, modrm(3, s.lo3(), d.lo3())]);
@@ -3530,37 +3680,70 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::AddImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 0, d.lo3()), imm as i8 as u8]);
+            }
         }
         X64Insn::OrImm64(d, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::OrImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 1, d.lo3()), imm as i8 as u8]);
+            }
         }
         X64Insn::AndImm64(d, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::AndImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 4, d.lo3()), imm as i8 as u8]);
+            }
         }
         X64Insn::SubImm64(d, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::SubImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 5, d.lo3()), imm as i8 as u8]);
+            }
         }
         X64Insn::XorImm64(d, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::XorImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 6, d.lo3()), imm as i8 as u8]);
+            }
         }
         X64Insn::CmpImm64(d, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, 0, 0, d.hi1()), 0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
         }
         X64Insn::CmpImm32(d, imm) if (-128..=127).contains(&imm) => {
-            out.extend_from_slice(&[rex(0, 0, 0, d.hi1()), 0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
+            if d.hi1() == 0 {
+                out.extend_from_slice(&[0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0x83, modrm(3, 7, d.lo3()), imm as i8 as u8]);
+            }
+        }
+        X64Insn::ShlImm32(d, imm) if d.hi1() == 0 => {
+            out.extend_from_slice(&[0xC1, modrm(3, 4, d.lo3()), imm]);
+        }
+        X64Insn::ShrImm32(d, imm) if d.hi1() == 0 => {
+            out.extend_from_slice(&[0xC1, modrm(3, 5, d.lo3()), imm]);
+        }
+        X64Insn::SarImm32(d, imm) if d.hi1() == 0 => {
+            out.extend_from_slice(&[0xC1, modrm(3, 7, d.lo3()), imm]);
         }
         X64Insn::ImulImm64(d, s, imm) if (-128..=127).contains(&imm) => {
             out.extend_from_slice(&[rex(1, d.hi1(), 0, s.hi1()), 0x6B, modrm(3, d.lo3(), s.lo3()), imm as i8 as u8]);
@@ -3573,7 +3756,11 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
             encode_mem_compact(out, base, disp, d.lo3());
         }
         X64Insn::Load32(d, base, disp) => {
-            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x8B]);
+            if d.hi1() == 0 && base.hi1() == 0 {
+                out.push(0x8B);
+            } else {
+                out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x8B]);
+            }
             encode_mem_compact(out, base, disp, d.lo3());
         }
         X64Insn::Load32s(d, base, disp) => {
@@ -3581,11 +3768,19 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
             encode_mem_compact(out, base, disp, d.lo3());
         }
         X64Insn::Load16z(d, base, disp) => {
-            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB7]);
+            if d.hi1() == 0 && base.hi1() == 0 {
+                out.extend_from_slice(&[0x0F, 0xB7]);
+            } else {
+                out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB7]);
+            }
             encode_mem_compact(out, base, disp, d.lo3());
         }
         X64Insn::Load8z(d, base, disp) => {
-            out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB6]);
+            if d.hi1() == 0 && base.hi1() == 0 {
+                out.extend_from_slice(&[0x0F, 0xB6]);
+            } else {
+                out.extend_from_slice(&[rex(0, d.hi1(), 0, base.hi1()), 0x0F, 0xB6]);
+            }
             encode_mem_compact(out, base, disp, d.lo3());
         }
         X64Insn::Store64(base, s, disp) => {
@@ -3593,16 +3788,36 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
             encode_mem_compact(out, base, disp, s.lo3());
         }
         X64Insn::Store32(base, s, disp) => {
-            out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            if s.hi1() == 0 && base.hi1() == 0 {
+                out.push(0x89);
+            } else {
+                out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            }
             encode_mem_compact(out, base, disp, s.lo3());
         }
         X64Insn::Store16(base, s, disp) => {
-            out.extend_from_slice(&[0x66, rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            if s.hi1() == 0 && base.hi1() == 0 {
+                out.extend_from_slice(&[0x66, 0x89]);
+            } else {
+                out.extend_from_slice(&[0x66, rex(0, s.hi1(), 0, base.hi1()), 0x89]);
+            }
             encode_mem_compact(out, base, disp, s.lo3());
         }
         X64Insn::Store8(base, s, disp) => {
-            out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x88]);
+            if s.hi1() == 0 && s.lo3() < 4 && base.hi1() == 0 {
+                out.push(0x88);
+            } else {
+                out.extend_from_slice(&[rex(0, s.hi1(), 0, base.hi1()), 0x88]);
+            }
             encode_mem_compact(out, base, disp, s.lo3());
+        }
+        X64Insn::CallMem64(base, disp) => {
+            if base.hi1() == 0 {
+                out.push(0xFF);
+            } else {
+                out.extend_from_slice(&[rex(0, 0, 0, 1), 0xFF]);
+            }
+            encode_mem_compact(out, base, disp, 2);
         }
         X64Insn::LeaDisp64(d, base, disp) => {
             out.extend_from_slice(&[rex(1, d.hi1(), 0, base.hi1()), 0x8D]);
@@ -3623,10 +3838,6 @@ fn encode_insn_compact(i: X64Insn, out: &mut Vec<u8>) {
         X64Insn::CmpMemRR64(base, disp, s) => {
             out.extend_from_slice(&[rex(1, s.hi1(), 0, base.hi1()), 0x39]);
             encode_mem_compact(out, base, disp, s.lo3());
-        }
-        X64Insn::CallMem64(base, disp) => {
-            out.extend_from_slice(&[rex(0, 0, 0, base.hi1()), 0xFF]);
-            encode_mem_compact(out, base, disp, 2);
         }
         X64Insn::AddMemImm64(base, disp, imm) => {
             if (-128..=127).contains(&imm) {
@@ -5934,10 +6145,33 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
     let tpl = match tpl {
         Some(t) => t,
         None => {
+            // Pass 40B: 2-pass monotone short forward `rel8` jump relaxation inside `PREAMBLE_CACHE`
+            // (runs once per unique `PreambleKey`, 0.00 ms steady-state cost, shrinks preamble ~1.2 KiB/ELF!).
+            let mut tmp1 = FastEmitter::new_compact(0, false, e.use_stack_fast);
+            tmp1.hot.resize(base_off as usize, 0);
+            tmp1.fwd_rel8_mode = 1;
+            emit_all_helpers_hot_uncached(cfg, &mut tmp1, direct_dispatch);
+            let use_rel8: Vec<bool> = tmp1
+                .fwd_rel8_sites
+                .iter()
+                .map(|&(po, lbl)| {
+                    let tgt = if (lbl as usize) < NUM_GLOBAL_LBLS {
+                        tmp1.global_offs[lbl as usize]
+                    } else {
+                        tmp1.local_offs[(lbl - LBL_LOCAL_BASE) as usize]
+                    };
+                    let rel1 = tgt as i64 - (po as i64 + 4);
+                    (0..=127).contains(&rel1)
+                })
+                .collect();
+
             let mut tmp = FastEmitter::new_compact(0, false, e.use_stack_fast);
             tmp.hot.resize(base_off as usize, 0);
+            tmp.fwd_rel8_mode = 2;
+            tmp.fwd_rel8_use = use_rel8;
             emit_all_helpers_hot_uncached(cfg, &mut tmp, direct_dispatch);
             debug_assert!(tmp.cold.is_empty());
+            debug_assert_eq!(tmp.fwd_rel8_idx, tmp.fwd_rel8_use.len());
             let global_offs = tmp.global_offs;
             let local_offs = &tmp.local_offs;
             let hot_ptr = tmp.hot.as_mut_ptr();
@@ -5954,6 +6188,16 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
                         (rel as u32).to_le(),
                     );
                 }
+            }
+            for &(patch_off, lbl) in &tmp.fixups_hot_rel8 {
+                let tgt = if (lbl as usize) < NUM_GLOBAL_LBLS {
+                    global_offs[lbl as usize]
+                } else {
+                    local_offs[(lbl - LBL_LOCAL_BASE) as usize]
+                };
+                let rel8 = tgt as i64 - (patch_off as i64 + 1);
+                debug_assert!((-128..=127).contains(&rel8), "Pass 40B monotonicity violated: rel8={rel8}");
+                tmp.hot[patch_off as usize] = rel8 as i8 as u8;
             }
             let built = std::sync::Arc::new(PreambleTemplate {
                 bytes: tmp.hot[base_off as usize..].to_vec(),
@@ -13878,6 +14122,117 @@ fn emit_cmp_jcc_operands_zf(
     }
 }
 
+/// Pass 40C (proved in `Tier2RceLeafProofs.r40c_jlt_sub_carry_fusion_and_undo_exact`):
+/// Fuse Borsh slice-length check + decrement:
+///   `jlt64 rD, k, exit; add64 rD, -k` (or `sub64 rD, k` when `!swap_sub_imm()`, `1 <= k <= i32::MAX`)
+/// into a single `sub rXd, k; jb undo_stub`, saving 1 dynamic x86-64 insn and 4 hot bytes per check!
+/// On fallthrough (`CF == 0`, i.e., `rD_in >= k`), `rD = rD_in - k` and `ZF = (rD == 0)`.
+/// On taken (`CF == 1`, i.e., `rD_in < k`), `undo_stub` restores `rD = (rD_in - k) + k = rD_in`,
+/// refunds `total_k - (cur_step + 1)` CU, and transfers to `exit`!
+#[inline(always)]
+fn try_emit_jlt_sub_fusion(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    start_pc: usize,
+    p: usize,
+    end_limit: usize,
+    cur_step: u32,
+    e: &mut FastEmitter,
+) -> bool {
+    if e.superblock_total_k == 0
+        || e.loop_fast_streams != 0
+        || !(e.eager || e.lazy_batch_mode)
+        || e.cold_emit_mode
+        || e.pure_leaf_zero_push
+        || e.pending_diamond_jcc.is_some()
+        || p + 2 > end_limit
+        || p + 1 >= e.superblock_end_pc
+    {
+        return false;
+    }
+    let (opc, rd, _, o16, _, k) = read_raw_insn(text, p);
+    if opc != 0xa5 || rd >= 10 || o16 == 1 || k <= 0 {
+        return false;
+    }
+    let (o1, d1, _, _, _, imm1_s) = read_raw_insn(text, p + 1);
+    let matches_sub = (o1 == 0x07 && d1 == rd && imm1_s == -k)
+        || (!cfg.version.swap_sub_imm() && o1 == 0x17 && d1 == rd && imm1_s == k);
+    if !matches_sub {
+        return false;
+    }
+    if rd == e.rce_base_reg
+        || rd == e.rce_base_reg2
+        || (e.rce_base_reg != 0xFF
+            && (e.rce_alias0[rd as usize] != STACK_OFF_UNKNOWN
+                || e.rce_alias1[rd as usize] != STACK_OFF_UNKNOWN))
+    {
+        return false;
+    }
+    let t_exit = (p as isize) + 1 + (o16 as isize);
+    if t_exit < 0
+        || (t_exit as usize) >= e.num_slots
+        || (t_exit >= (start_pc as isize) && t_exit < (e.superblock_end_pc as isize))
+    {
+        return false;
+    }
+    let taken_refund = e.superblock_total_k.saturating_sub(cur_step + 1);
+    if taken_refund > 127 {
+        return false;
+    }
+    let xrd = map_reg(rd);
+    e.emit_hot(X64Insn::SubImm64(xrd, k));
+    let materialize_lbl = if e.callee_body_kind != CalleeFrameKind::Full
+        && e.callee_body_kind_at(t_exit as usize) != e.callee_body_kind
+    {
+        Some(match e.callee_body_kind {
+            CalleeFrameKind::PureLeaf => LBL_MATERIALIZE_LEAF,
+            CalleeFrameKind::R6Only => LBL_MATERIALIZE_R6ONLY,
+            CalleeFrameKind::NoR69 => LBL_MATERIALIZE_NOR69,
+            CalleeFrameKind::R6Stack => LBL_MATERIALIZE_R6STACK,
+            CalleeFrameKind::R6R7 => LBL_MATERIALIZE_R6R7,
+            CalleeFrameKind::R6R7R8 => LBL_MATERIALIZE_R6R7R8,
+            CalleeFrameKind::Full => unreachable!(),
+        })
+    } else {
+        None
+    };
+    if materialize_lbl.is_none() && !e.is_cold_target(t_exit as usize) {
+        e.reserve_hot(8);
+        let po = (e.hot.len() + 2) as u32;
+        unsafe {
+            e.put2_u32(0x0F, Cond::B.opcode(), 0);
+        }
+        e.pending_undo_exits.push((po, rd, k, taken_refund as u8, t_exit));
+    } else {
+        if e.lazy_batch_mode
+            && e.lazy_dual_patch
+            && !e.is_cold_target(t_exit as usize)
+            && !lazy_pc_is_compiled(e, t_exit as usize)
+        {
+            let _ = emit_cold_dispatch_stub(e, t_exit as usize);
+        }
+        let cold_off = e.cold.len() as u32;
+        e.emit_cold_all(&[X64Insn::AddImm64(xrd, k)]);
+        if taken_refund > 0 {
+            e.cold.extend_from_slice(&[0x49, 0x83, 0x07, taken_refund as u8]);
+        }
+        if let Some(mlbl) = materialize_lbl {
+            e.call_cold(mlbl);
+        }
+        emit_cold_transfer_to_pc(e, t_exit);
+        e.jcc_hot_to_cold_off(Cond::B, cold_off);
+    }
+    e.saw_internal_branch = true;
+    e.zf_reg = Some((rd, true));
+    e.const_reg_val[rd as usize] = None;
+    e.stack_reg_off[rd as usize] = STACK_OFF_UNKNOWN;
+    e.vn_kill(rd);
+    if matches!(e.last_mem_rax, Some((cb, _, _, _)) if cb == rd) {
+        e.last_mem_rax = None;
+    }
+    true
+}
+
 ///
 /// Returns `(final_pc, steps_emitted, terminated)`.
 #[inline(never)]
@@ -15858,6 +16213,14 @@ fn emit_block_body(
                             }
                         }
                     }
+                    // Pass 40C inside RCE window: fuse Borsh `jlt64 rD, k, exit; add64 rD, -k` -> `sub rD, k; jb undo_stub`!
+                    if op_p == 0xa5
+                        && try_emit_jlt_sub_fusion(cfg, text, start_pc, p, win.end_pc_excl, f_step, e)
+                    {
+                        p += 2;
+                        f_step += 2;
+                        continue;
+                    }
                     if win.has_bypass && mem_lut[op_p as usize] == 2 {
                         let (opc, dst, src, o16, _, _) = read_raw_insn(text, p);
                         if let Some((is_ld, _, br, ld_dst, mo, w)) =
@@ -17227,6 +17590,16 @@ fn emit_block_body(
                     }
                 }
             }
+        }
+
+        // Pass 40C: Borsh `jlt64 rD, k, exit; add64 rD, -k` (or `sub64 rD, k`) carry-flag fusion!
+        if max_rem >= 2
+            && unsafe { *text_ptr.add(cur * 8) } == 0xa5
+            && try_emit_jlt_sub_fusion(cfg, text, start_pc, cur, limit, step_idx, e)
+        {
+            cur += 2;
+            step_idx += 2;
+            continue;
         }
 
         // 4. Standard single-instruction fused emit

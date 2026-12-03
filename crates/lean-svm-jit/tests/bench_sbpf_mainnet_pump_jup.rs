@@ -263,6 +263,9 @@ fn known_syscall_hashes() -> HashSet<u32> {
         h.sol_memcmp,
         h.sol_sha256,
         h.sol_keccak256,
+        h.sol_secp256k1_recover,
+        h.sol_curve_validate_point,
+        h.sol_curve_group_op,
         h.sol_get_clock,
         h.sol_get_rent,
         h.sol_get_epoch_schedule,
@@ -676,6 +679,7 @@ impl SbpfMainnetEngine {
 
         let mut init_regs = [0u64; 11];
         init_regs[1] = MM_INPUT_START;
+        init_regs[2] = ser.instruction_data_vaddr;
         init_regs[10] = if prog.elf.version.manual_stack_frame_bump() {
             MM_STACK_START + stack_bytes as u64
         } else {

@@ -13,14 +13,45 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+
+/// Ultra-fast zero-dependency identity hasher for 32-byte cryptographic Solana pubkeys.
+#[derive(Default)]
+struct PubkeyHasher(u64);
+impl Hasher for PubkeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+        } else {
+            for &b in bytes {
+                self.0 = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(b as u64);
+            }
+        }
+    }
+}
+#[derive(Default, Clone, Copy)]
+struct PubkeyBuildHasher;
+impl BuildHasher for PubkeyBuildHasher {
+    type Hasher = PubkeyHasher;
+    #[inline]
+    fn build_hasher(&self) -> PubkeyHasher {
+        PubkeyHasher(0)
+    }
+}
+type PubkeyMap<V> = HashMap<[u8; 32], V, PubkeyBuildHasher>;
 use std::sync::Arc;
 use std::time::Instant;
 
 use lean_svm_jit::builtins::{
-    execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_RENT_ID,
+    execute_builtin_with_context, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID,
+    COMPUTE_BUDGET_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID,
+    SPL_TOKEN_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
 };
 const SYSVAR_INSTRUCTIONS_ID: [u8; 32] =
     Address::from_str_const("Sysvar1nstructions1111111111111111111111111").to_bytes();
@@ -33,9 +64,13 @@ use lean_svm_jit::memory::{
 };
 use lean_svm_jit::runtime::{DEFAULT_COMPUTE_BUDGET, DEFAULT_HEAP_SIZE, MAX_COMPUTE_BUDGET};
 use lean_svm_jit::sbpf::{parse_elf_shared_text, LoadedElfShared};
+#[cfg(all(target_arch = "aarch64", unix))]
+use lean_svm_jit::aarch64_jit::Aarch64CompiledProgram;
+#[cfg(not(all(target_arch = "aarch64", unix)))]
+use lean_svm_jit::sbpf_jit::SbpfCompiledProgram;
 use lean_svm_jit::sbpf_jit::{
-    small_tlb_bucket, tlb_bucket, SbpfCompileConfig, SbpfCompiledProgram, SbpfExitCode,
-    SbpfJitContext, TlbEntry, CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM, CB_KIND_SYSCALL,
+    small_tlb_bucket, tlb_bucket, SbpfCompileConfig, SbpfExitCode, SbpfJitContext, TlbEntry,
+    CB_KIND_RESOLVE_ADDR, CB_KIND_SLOW_MEM, CB_KIND_SYSCALL,
 };
 use lean_svm_jit::syscalls::{syscall_trampoline, ClockData, RentData, SyscallState, SYSCALL_HASHES};
 
@@ -236,6 +271,9 @@ fn known_syscall_hashes() -> HashSet<u32> {
         h.sol_memcmp,
         h.sol_sha256,
         h.sol_keccak256,
+        h.sol_secp256k1_recover,
+        h.sol_curve_validate_point,
+        h.sol_curve_group_op,
         h.sol_get_clock,
         h.sol_get_rent,
         h.sol_get_epoch_schedule,
@@ -262,6 +300,32 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
     let kind = ctx.cb_kind as i32;
 
     if kind == CB_KIND_SYSCALL {
+        // Sound lazy stack expansion: if ANY syscall executes with `r10` or any pointer arg `r1..r5`
+        // touching beyond `active_stack_len` (or close to it for memcpy/memset), expand `fixed_regions[2]`
+        // to the full 256 KiB stack so dirty-only zeroing on return is 100% airtight!
+        let full_stack = ctx.regions[0].len;
+        let active_stack = ctx.fixed_regions[2].write_len;
+        if active_stack < full_stack {
+            let mut need_expand = ctx.regs[10] > MM_STACK_START + active_stack;
+            if !need_expand {
+                let extra = ctx.regs[3].min(full_stack);
+                for &r in &ctx.regs[1..=5] {
+                    if r >= MM_STACK_START && r < MM_STACK_START + full_stack {
+                        let off = r - MM_STACK_START;
+                        if off.saturating_add(4096) > active_stack
+                            || off.saturating_add(extra) > active_stack
+                        {
+                            need_expand = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if need_expand {
+                ctx.fixed_regions[2].read_len = full_stack;
+                ctx.fixed_regions[2].write_len = full_stack;
+            }
+        }
         let rc = syscall_trampoline(ctx_ptr);
         if rc != 0 {
             ctx.exit_code = match ExitCode::from_u32(ctx.exit_code) {
@@ -342,6 +406,10 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
                     write_len: wlen,
                     host_ptr: r.host_ptr,
                 };
+                if (addr >> 32) == 2 && r.vaddr == MM_STACK_START {
+                    ctx.fixed_regions[2].read_len = r.len;
+                    ctx.fixed_regions[2].write_len = r.len;
+                }
                 if (addr >> 32) >= 4 {
                     if !is_store || wlen > 0 {
                         ctx.tlb[tlb_bucket(addr)] = entry;
@@ -437,19 +505,26 @@ unsafe extern "C" fn cow_mainnet_trampoline(ctx_ptr: u64) -> u32 {
 // Multi-Program `SbpfCompiledProgram` Engine
 // ============================================================================
 
+#[cfg(all(target_arch = "aarch64", unix))]
+type NativeCompiledProg = Aarch64CompiledProgram;
+#[cfg(not(all(target_arch = "aarch64", unix)))]
+type NativeCompiledProg = SbpfCompiledProgram;
+
 struct CompiledProg {
     elf: LoadedElfShared,
-    compiled: SbpfCompiledProgram,
+    compiled: NativeCompiledProg,
 }
 
 struct ReplayEngine {
-    accounts: HashMap<[u8; 32], RuntimeAccount>,
-    programs: HashMap<[u8; 32], Arc<CompiledProg>>,
+    accounts: PubkeyMap<RuntimeAccount>,
+    programs: PubkeyMap<Arc<CompiledProg>>,
     syscalls: Arc<HashSet<u32>>,
     clock: ClockData,
     rent: RentData,
+    blockhash: [u8; 32],
     cow_mode: bool,
-    reusable_stacks: Vec<Vec<u8>>,
+    /// `(buf, dirty_bytes)` — only `buf[..dirty_bytes]` needs zeroing before reuse!
+    reusable_stacks: Vec<(Vec<u8>, usize)>,
     reusable_heaps: Vec<Vec<u8>>,
     reusable_sers: Vec<Vec<u8>>,
 }
@@ -464,13 +539,16 @@ impl ReplayEngine {
         let syscalls = Arc::new(known_syscall_hashes());
         let rent = RentData::default();
         let mut engine = Self {
-            accounts: HashMap::with_capacity(8192),
-            programs: HashMap::with_capacity(elfs.len() + 4),
+            accounts: HashMap::with_capacity_and_hasher(8192, PubkeyBuildHasher),
+            programs: HashMap::with_capacity_and_hasher(elfs.len() + 4, PubkeyBuildHasher),
             syscalls: Arc::clone(&syscalls),
             clock: ClockData::default(),
             rent,
+            blockhash: [0u8; 32],
             cow_mode,
-            reusable_stacks: (0..6).map(|_| vec![0u8; MAX_CALL_DEPTH * STACK_FRAME_SIZE]).collect(),
+            reusable_stacks: (0..6)
+                .map(|_| (vec![0u8; MAX_CALL_DEPTH * STACK_FRAME_SIZE], 0usize))
+                .collect(),
             reusable_heaps: (0..6).map(|_| vec![0u8; DEFAULT_HEAP_SIZE]).collect(),
             reusable_sers: (0..6).map(|_| Vec::with_capacity(256 * 1024)).collect(),
         };
@@ -500,6 +578,16 @@ impl ReplayEngine {
                 stack_frame_size: STACK_FRAME_SIZE,
                 ..SbpfCompileConfig::default()
             };
+            #[cfg(all(target_arch = "aarch64", unix))]
+            let compiled = Aarch64CompiledProgram::new(
+                cfg,
+                elf.text(),
+                elf.entry_pc,
+                lazy,
+                &|h| syscalls.contains(&h),
+            )
+            .unwrap_or_else(|e| panic!("compile program {} lazy={lazy}: {e:?}", Address::new_from_array(pid)));
+            #[cfg(not(all(target_arch = "aarch64", unix)))]
             let compiled = SbpfCompiledProgram::compile_borrowed_tagged_calls(
                 cfg,
                 elf.text(),
@@ -663,7 +751,7 @@ impl ReplayEngine {
             if self.programs.contains_key(&k) {
                 continue;
             }
-            if pre_bal == 0 && acc.data.is_empty() {
+            if pre_bal == 0 {
                 self.accounts.remove(&k);
             } else {
                 self.accounts.insert(
@@ -681,7 +769,8 @@ impl ReplayEngine {
     }
 
     fn execute_tx(&mut self, tx: &TxRecord) -> (Result<(), String>, u64) {
-        let mut cu_limit = DEFAULT_COMPUTE_BUDGET;
+        let mut explicit_cu = false;
+        let mut cu_limit = 0u64;
         let mut heap_size = DEFAULT_HEAP_SIZE;
         let mut seen_non_cb = false;
         let mut cb_ix_count = 0u64;
@@ -699,6 +788,7 @@ impl ReplayEngine {
                     2 if ix.data.len() >= 5 => {
                         let req = u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as u64;
                         cu_limit = req.min(MAX_COMPUTE_BUDGET);
+                        explicit_cu = true;
                     }
                     _ => {}
                 }
@@ -706,27 +796,31 @@ impl ReplayEngine {
                 seen_non_cb = true;
             }
         }
+        if !explicit_cu {
+            let mut default_cu = 0u64;
+            for ix in &tx.instructions {
+                let pid = ix.program_id.to_bytes();
+                if !self.programs.contains_key(&pid) && is_builtin_program(&pid) {
+                    default_cu += 3_000;
+                } else {
+                    default_cu += DEFAULT_COMPUTE_BUDGET;
+                }
+            }
+            cu_limit = default_cu.min(MAX_COMPUTE_BUDGET);
+        }
         if !seen_non_cb && cb_ix_count > 0 {
             return (Ok(()), cb_ix_count * 150);
         }
 
-        // Snapshot writable accounts for atomic tx rollback on failure
-        let mut snapshot: Vec<([u8; 32], Option<RuntimeAccount>)> = Vec::new();
-        let mut snap_seen: HashSet<[u8; 32]> = HashSet::new();
-        for ix in &tx.instructions {
-            for m in &ix.accounts {
-                if m.is_writable {
-                    let k = m.pubkey.to_bytes();
-                    if snap_seen.insert(k) {
-                        snapshot.push((k, self.accounts.get(&k).cloned()));
-                    }
-                }
-            }
-        }
+        // Lazy undo-log: only records the original pre-tx account the FIRST time a writable
+        // account is actually written back (ZERO upfront snapshot cloning on failed/read-only txs!).
+        let mut undo_log: Vec<([u8; 32], Option<RuntimeAccount>)> = Vec::new();
+        let mut undo_seen: Vec<[u8; 32]> = Vec::new();
 
         let mut cu_remaining = cu_limit as i64;
         let mut logs = Vec::new();
         let mut return_data = ([0u8; 32], Vec::new());
+        let payer_bytes = tx.payer.to_bytes();
 
         for (ix_idx, ix) in tx.instructions.iter().enumerate() {
             // Update SysvarInstructions current_index (last 2 bytes)
@@ -737,28 +831,75 @@ impl ReplayEngine {
                 }
             }
             let pid = ix.program_id.to_bytes();
-            let mut invoke_accs: Vec<InvokeAccount> = ix
-                .accounts
-                .iter()
-                .map(|m| {
-                    let k = m.pubkey.to_bytes();
-                    let acc = self.accounts.get(&k).cloned().unwrap_or_default();
-                    let any_signer = m.is_signer
-                        || m.pubkey == tx.payer
-                        || ix.accounts.iter().any(|o| o.pubkey == m.pubkey && o.is_signer);
-                    let any_writable = m.is_writable
-                        || m.pubkey == tx.payer
-                        || ix.accounts.iter().any(|o| o.pubkey == m.pubkey && o.is_writable);
-                    InvokeAccount {
-                        key: k,
-                        is_signer: any_signer,
-                        is_writable: any_writable,
-                        account: acc,
-                    }
-                })
-                .collect();
+            let is_bpf = self.programs.contains_key(&pid) || !is_builtin_program(&pid);
 
-            if let Err(e) = self.invoke_instruction(
+            // O(M) single-pass privilege deduplication + zero-clone move-out for read-only accounts!
+            let m_len = ix.accounts.len();
+            let mut keys_tmp: Vec<[u8; 32]> = Vec::with_capacity(m_len);
+            let mut first_of: Vec<usize> = Vec::with_capacity(m_len);
+            let mut signers: Vec<bool> = Vec::with_capacity(m_len);
+            let mut writables: Vec<bool> = Vec::with_capacity(m_len);
+            for (i, m) in ix.accounts.iter().enumerate() {
+                let k = m.pubkey.to_bytes();
+                let s = m.is_signer || k == payer_bytes;
+                let w = m.is_writable || k == payer_bytes;
+                if let Some(first) = keys_tmp.iter().position(|pk| *pk == k) {
+                    if s {
+                        signers[first] = true;
+                    }
+                    if w {
+                        writables[first] = true;
+                    }
+                    first_of.push(first);
+                } else {
+                    first_of.push(i);
+                }
+                keys_tmp.push(k);
+                signers.push(s);
+                writables.push(w);
+            }
+
+            let mut moved_ro: Vec<(usize, [u8; 32])> = Vec::new();
+            let mut invoke_accs: Vec<InvokeAccount> = Vec::with_capacity(m_len);
+            for i in 0..m_len {
+                let k = keys_tmp[i];
+                let first = first_of[i];
+                let any_signer = signers[first];
+                let any_writable = writables[first];
+                let acc = if first != i {
+                    if is_bpf {
+                        RuntimeAccount::default()
+                    } else {
+                        invoke_accs[first].account.clone()
+                    }
+                } else if !any_writable
+                    && k != SYSVAR_CLOCK_ID
+                    && k != SYSVAR_RENT_ID
+                    && k != SYSVAR_INSTRUCTIONS_ID
+                {
+                    let can_move = self
+                        .accounts
+                        .get(&k)
+                        .map(|a| !a.executable)
+                        .unwrap_or(false);
+                    if can_move {
+                        moved_ro.push((i, k));
+                        self.accounts.remove(&k).unwrap()
+                    } else {
+                        self.accounts.get(&k).cloned().unwrap_or_default()
+                    }
+                } else {
+                    self.accounts.get(&k).cloned().unwrap_or_default()
+                };
+                invoke_accs.push(InvokeAccount {
+                    key: k,
+                    is_signer: any_signer,
+                    is_writable: any_writable,
+                    account: acc,
+                });
+            }
+
+            let res = self.invoke_instruction(
                 &pid,
                 &ix.data,
                 &mut invoke_accs,
@@ -767,8 +908,16 @@ impl ReplayEngine {
                 &mut return_data,
                 1,
                 heap_size,
-            ) {
-                for (k, prev) in snapshot {
+            );
+
+            // Always restore moved-out read-only accounts (zero clones!)
+            for (idx, k) in moved_ro {
+                let acc = std::mem::take(&mut invoke_accs[idx].account);
+                self.accounts.insert(k, acc);
+            }
+
+            if let Err(e) = res {
+                for (k, prev) in undo_log.into_iter().rev() {
                     if let Some(a) = prev {
                         self.accounts.insert(k, a);
                     } else {
@@ -779,19 +928,20 @@ impl ReplayEngine {
                 return (Err(e), cu_used);
             }
 
-            // Write back deduplicating duplicate account keys cleanly (ONLY first occurrence
-            // holds deserialized state; later duplicate metas are stale clones!).
-            let mut written_keys: HashSet<[u8; 32]> = HashSet::with_capacity(invoke_accs.len());
-            for ia in invoke_accs {
-                if !written_keys.insert(ia.key) {
+            // Write back unique writable accounts cleanly, capturing displaced pre-tx state into undo_log!
+            for (i, ia) in invoke_accs.into_iter().enumerate() {
+                if first_of[i] != i || !ia.is_writable {
                     continue;
                 }
-                if ia.is_writable {
-                    if ia.account.lamports == 0 && ia.account.data.is_empty() {
-                        self.accounts.remove(&ia.key);
-                    } else {
-                        self.accounts.insert(ia.key, ia.account);
-                    }
+                let k = ia.key;
+                let prev = if ia.account.lamports == 0 && ia.account.data.is_empty() {
+                    self.accounts.remove(&k)
+                } else {
+                    self.accounts.insert(k, ia.account)
+                };
+                if !undo_seen.contains(&k) {
+                    undo_seen.push(k);
+                    undo_log.push((k, prev));
                 }
             }
         }
@@ -814,11 +964,33 @@ impl ReplayEngine {
     ) -> Result<(), String> {
         return_data.1.clear();
         if !self.programs.contains_key(program_id) && is_builtin_program(program_id) {
-            let cost = execute_builtin(program_id, accounts, ix_data)
-                .map_err(|e| format!("builtin err {e}"))?;
-            *cu_remaining -= cost as i64;
-            if *cu_remaining < 0 {
-                return Err("builtin OOC".into());
+            let pre_cost = if *program_id == lean_svm_jit::builtins::SYSTEM_PROGRAM_ID
+                || *program_id == COMPUTE_BUDGET_PROGRAM_ID
+            {
+                150u64
+            } else {
+                0u64
+            };
+            if pre_cost > 0 {
+                *cu_remaining -= pre_cost as i64;
+                if *cu_remaining < 0 {
+                    return Err("builtin OOC".into());
+                }
+            }
+            let cost = execute_builtin_with_context(
+                program_id,
+                accounts,
+                ix_data,
+                &self.blockhash,
+                &self.rent,
+            )
+            .map_err(|e| format!("builtin err {e}"))?;
+            let rem_cost = cost.saturating_sub(pre_cost);
+            if rem_cost > 0 {
+                *cu_remaining -= rem_cost as i64;
+                if *cu_remaining < 0 {
+                    return Err("builtin OOC".into());
+                }
             }
             return Ok(());
         }
@@ -833,8 +1005,11 @@ impl ReplayEngine {
         let mut ser = serialize_parameters_into(ser_buf, program_id, accounts, ix_data);
 
         let stack_bytes = MAX_CALL_DEPTH * STACK_FRAME_SIZE;
-        let mut stack_buf = if let Some(mut v) = self.reusable_stacks.pop() {
-            v.fill(0);
+        let mut stack_buf = if let Some((mut v, dirty)) = self.reusable_stacks.pop() {
+            if dirty > 0 {
+                let n = dirty.min(v.len());
+                v[..n].fill(0);
+            }
             v
         } else {
             vec![0u8; stack_bytes]
@@ -852,6 +1027,7 @@ impl ReplayEngine {
 
         let mut init_regs = [0u64; 11];
         init_regs[1] = MM_INPUT_START;
+        init_regs[2] = ser.instruction_data_vaddr;
         init_regs[10] = if prog.elf.version.manual_stack_frame_bump() {
             MM_STACK_START + stack_bytes as u64
         } else {
@@ -899,10 +1075,15 @@ impl ReplayEngine {
                 host_ptr: prog.elf.rodata.as_ptr() as u64,
             };
         }
+        let initial_stack_len = if prog.elf.version.manual_stack_frame_bump() {
+            stack_buf.len() as u64
+        } else {
+            (4 * STACK_FRAME_SIZE).min(stack_buf.len()) as u64
+        };
         ctx.fixed_regions[2] = TlbEntry {
             vaddr: MM_STACK_START,
-            read_len: stack_buf.len() as u64,
-            write_len: stack_buf.len() as u64,
+            read_len: initial_stack_len,
+            write_len: initial_stack_len,
             host_ptr: stack_buf.as_mut_ptr() as u64,
         };
         ctx.fixed_regions[3] = TlbEntry {
@@ -1067,16 +1248,24 @@ impl ReplayEngine {
         ctx.user_data = &mut syscall_state as *mut SyscallState<'_> as *mut std::ffi::c_void;
 
         let exit_code = unsafe {
-            prog.compiled
-                .run_with_text(
-                    &mut ctx,
-                    prog.elf.entry_pc,
-                    prog.elf.text(),
-                    &|h| syscalls_ref.contains(&h),
-                    &|_| None,
-                    cow_mainnet_trampoline,
-                )
-                .map_err(|t| format!("hw trap: {t:?}"))?
+            #[cfg(all(target_arch = "aarch64", unix))]
+            let r = prog.compiled.run_with_text(
+                &mut ctx,
+                prog.elf.entry_pc,
+                prog.elf.text(),
+                &|h| syscalls_ref.contains(&h),
+                cow_mainnet_trampoline,
+            );
+            #[cfg(not(all(target_arch = "aarch64", unix)))]
+            let r = prog.compiled.run_with_text(
+                &mut ctx,
+                prog.elf.entry_pc,
+                prog.elf.text(),
+                &|h| syscalls_ref.contains(&h),
+                &|_| None,
+                cow_mainnet_trampoline,
+            );
+            r.map_err(|t| format!("hw trap: {t:?}"))?
         };
 
         if self.cow_mode {
@@ -1091,6 +1280,20 @@ impl ReplayEngine {
 
         let ret_r0 = ctx.regs[0];
         let result = if exit_code != SbpfExitCode::Ok {
+            // Exact Agave SVM rule: unhandled VM trap (`ProgramFailedToComplete`) forfeits remaining CUs
+            if cpi_err.is_none()
+                && matches!(
+                    exit_code,
+                    SbpfExitCode::OutOfCompute
+                        | SbpfExitCode::DivideByZero
+                        | SbpfExitCode::AccessViolation
+                        | SbpfExitCode::CallDepthExceeded
+                        | SbpfExitCode::CallOutsideTextSegment
+                        | SbpfExitCode::ExecutionOverrun
+                )
+            {
+                *cu_remaining = 0;
+            }
             Err(cpi_err.unwrap_or_else(|| format!("exit={exit_code:?}")))
         } else if ret_r0 != 0 {
             Err(format!("prog_err=0x{ret_r0:x}"))
@@ -1098,8 +1301,9 @@ impl ReplayEngine {
             deserialize_parameters(program_id, &ser, accounts).map_err(|e| format!("deser: {e:?}"))
         };
 
+        let dirty_stack = ctx.fixed_regions[2].write_len as usize;
         self.reusable_sers.push(ser.buffer);
-        self.reusable_stacks.push(stack_buf);
+        self.reusable_stacks.push((stack_buf, dirty_stack));
         if heap_buf.len() == DEFAULT_HEAP_SIZE {
             self.reusable_heaps.push(heap_buf);
         }
@@ -1237,7 +1441,9 @@ fn restore_agave_tx(
 #[test]
 #[ignore]
 fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
-    let dir = Path::new(SAMPLE_DIR);
+    let sample_dir_str =
+        std::env::var("LEAN_SVM_SAMPLE_DIR").unwrap_or_else(|_| SAMPLE_DIR.to_string());
+    let dir = Path::new(&sample_dir_str);
     if !dir.join("manifest.bin").exists() {
         eprintln!("Skipping replay_1000_blocks: {} not present", dir.display());
         return;
@@ -1273,6 +1479,9 @@ fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
 
     let (mut lean_lazy, lazy_setup_ms) = ReplayEngine::new(&elfs, &all_accounts, true, true);
     let (mut lean_eager, eager_setup_ms) = ReplayEngine::new(&elfs, &all_accounts, false, true);
+    let ag_bh = agave.latest_blockhash().to_bytes();
+    lean_lazy.blockhash = ag_bh;
+    lean_eager.blockhash = ag_bh;
     println!(
         "Setup/Compile: Agave={agave_setup_ms:.1} ms | Lean Lazy={lazy_setup_ms:.1} ms | Lean Eager={eager_setup_ms:.1} ms"
     );
@@ -1493,6 +1702,67 @@ fn replay_1000_mainnet_blocks_parity_and_cow_benchmark() {
             delta_pct,
         );
     }
+
+    // Per-block warm wall-clock summary (total ms + speedup vs Agave)
+    let mut slot_order: Vec<u64> = Vec::new();
+    for tx in &txs {
+        if !slot_order.contains(&tx.slot) {
+            slot_order.push(tx.slot);
+        }
+    }
+    let ag_tot_ms: f64 = ag_us.iter().sum::<f64>() / 1000.0;
+    let lz_tot_ms: f64 = lz_us.iter().sum::<f64>() / 1000.0;
+    let eg_tot_ms: f64 = eg_us.iter().sum::<f64>() / 1000.0;
+    println!(
+        "\n--- WARM REPLAY TOTALS ({} slots, {} txs) ---",
+        slot_order.len(),
+        txs.len()
+    );
+    if slot_order.len() <= 16 {
+        println!(
+            "  {:<12} | {:>5} | {:>6} | {:>10} | {:>10} ({:>5}) | {:>10} ({:>5})",
+            "Slot", "Txs", "Ixs", "Agave ms", "Lazy ms", "vs Ag", "Eager ms", "vs Ag"
+        );
+        for &slot in &slot_order {
+            let mut n_tx = 0usize;
+            let mut n_ix = 0usize;
+            let mut a = 0.0f64;
+            let mut l = 0.0f64;
+            let mut e = 0.0f64;
+            for (i, tx) in txs.iter().enumerate() {
+                if tx.slot == slot {
+                    n_tx += 1;
+                    n_ix += tx.instructions.len();
+                    a += ag_us[i];
+                    l += lz_us[i];
+                    e += eg_us[i];
+                }
+            }
+            let (am, lm, em) = (a / 1000.0, l / 1000.0, e / 1000.0);
+            println!(
+                "  {:<12} | {:>5} | {:>6} | {:>10.2} | {:>10.2} ({:>4.2}x) | {:>10.2} ({:>4.2}x)",
+                slot,
+                n_tx,
+                n_ix,
+                am,
+                lm,
+                am / lm.max(1e-6),
+                em,
+                am / em.max(1e-6),
+            );
+        }
+    }
+    println!(
+        "  {:<12} | {:>5} | {:>6} | {:>10.2} | {:>10.2} ({:>4.2}x) | {:>10.2} ({:>4.2}x)",
+        "TOTAL",
+        txs.len(),
+        txs.iter().map(|t| t.instructions.len()).sum::<usize>(),
+        ag_tot_ms,
+        lz_tot_ms,
+        ag_tot_ms / lz_tot_ms.max(1e-6),
+        eg_tot_ms,
+        ag_tot_ms / eg_tot_ms.max(1e-6),
+    );
 
     // 4. Emit 4-Dimension Code-Size & Cold-Compile Footprint across all 120 real mainnet ELFs!
     let mut lz_tot = 0usize;

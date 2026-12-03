@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    execute_builtin, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID,
-    INCINERATOR_ID, PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
-    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
-    SYSVAR_RENT_ID,
+    execute_builtin_with_context, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID,
+    COMPUTE_BUDGET_PROGRAM_ID, INCINERATOR_ID, PINOCCHIO_TOKEN_PROGRAM_ELF,
+    SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -550,8 +550,25 @@ impl SvmEngine {
             } else {
                 None
             };
-            let cost = execute_builtin(program_id, accounts, ix_data)
-                .map_err(ExecError::from_program_return)?;
+            let pre_cost = if *program_id == SYSTEM_PROGRAM_ID || *program_id == COMPUTE_BUDGET_PROGRAM_ID {
+                150u64
+            } else {
+                0u64
+            };
+            if pre_cost > 0 {
+                *cu_remaining -= pre_cost as i64;
+                if *cu_remaining < 0 {
+                    return Err(ExecError::OutOfCompute);
+                }
+            }
+            let cost = execute_builtin_with_context(
+                program_id,
+                accounts,
+                ix_data,
+                &self.blockhash,
+                &self.rent,
+            )
+            .map_err(ExecError::from_program_return)?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -592,9 +609,12 @@ impl SvmEngine {
                     }
                 }
             }
-            *cu_remaining -= cost as i64;
-            if *cu_remaining < 0 {
-                return Err(ExecError::OutOfCompute);
+            let rem_cost = cost.saturating_sub(pre_cost);
+            if rem_cost > 0 {
+                *cu_remaining -= rem_cost as i64;
+                if *cu_remaining < 0 {
+                    return Err(ExecError::OutOfCompute);
+                }
             }
             return Ok(());
         }
@@ -658,6 +678,8 @@ impl SvmEngine {
         let mut ctx = JitContext::default();
         ctx.cu_remaining = *cu_remaining;
         ctx.regs[1] = MM_INPUT_START;
+        // SIMD-0321: pass instruction data virtual address in `r2`
+        ctx.regs[2] = ser.instruction_data_vaddr;
         // Initial frame pointer `r10`: top of first frame (`MM_STACK_START + STACK_FRAME_SIZE`)
         ctx.regs[10] = if jit_prog.verified.version.manual_stack_frame_bump() {
             MM_STACK_START + stack_bytes as u64

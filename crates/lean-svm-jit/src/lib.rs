@@ -20,6 +20,8 @@
 //!   - Zero `#SS` / ROP (bounded shadow call frames `< 64`; validated `callx` dispatch)
 //!   - Exact CU metering & termination + bit-exact ALU & branch refinement.
 
+#[cfg(all(target_arch = "aarch64", unix))]
+pub mod aarch64_jit;
 pub mod builtins;
 pub mod crypto;
 pub mod elf_so;

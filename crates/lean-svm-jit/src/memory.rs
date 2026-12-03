@@ -68,6 +68,9 @@ pub struct SerializedAccountMeta {
 pub struct SerializedInput {
     pub buffer: Vec<u8>,
     pub metas: Vec<SerializedAccountMeta>,
+    /// Guest virtual address of the instruction data bytes (`MM_INPUT_START + ix_data_off`),
+    /// passed in `r2` on VM entry per SIMD-0321 (`provide_instruction_data_offset_in_vm_r2`).
+    pub instruction_data_vaddr: u64,
 }
 
 #[inline]
@@ -156,12 +159,10 @@ pub fn serialize_parameters_into(
         let data_len_off = buf.len();
         let data_len = acc.account.data.len();
         buf.extend_from_slice(&(data_len as u64).to_le_bytes());
-        // data bytes + 10 KiB realloc space
+        // data bytes + 10 KiB realloc space + 8-byte alignment padding before rent_epoch
         let data_off = buf.len();
         buf.extend_from_slice(&acc.account.data);
-        buf.resize(buf.len() + MAX_PERMITTED_DATA_INCREASE, 0);
-        // 8-byte alignment padding before rent_epoch
-        let aligned = align_up(buf.len(), BPF_ALIGN_OF_U128);
+        let aligned = align_up(buf.len() + MAX_PERMITTED_DATA_INCREASE, BPF_ALIGN_OF_U128);
         buf.resize(aligned, 0);
         // rent_epoch (u64 LE)
         buf.extend_from_slice(&acc.account.rent_epoch.to_le_bytes());
@@ -181,11 +182,16 @@ pub fn serialize_parameters_into(
 
     // Instruction data length (u64 LE) + bytes
     buf.extend_from_slice(&(ix_data.len() as u64).to_le_bytes());
+    let ix_data_off = buf.len();
     buf.extend_from_slice(ix_data);
     // Program ID (32 bytes)
     buf.extend_from_slice(program_id);
 
-    SerializedInput { buffer: buf, metas }
+    SerializedInput {
+        buffer: buf,
+        metas,
+        instruction_data_vaddr: MM_INPUT_START + ix_data_off as u64,
+    }
 }
 
 /// Deserialize account mutations back from the BPF input buffer with **atomic** two-pass
@@ -203,9 +209,15 @@ pub fn deserialize_parameters(
 ) -> Result<(), &'static str> {
     let mut pre_lamports_sum: u128 = 0;
     let mut post_lamports_sum: u128 = 0;
+    let mut dirty_mask: u64 = 0;
+    let mut dirty_extra: Vec<bool> = if ser.metas.len() > 64 {
+        vec![false; ser.metas.len()]
+    } else {
+        Vec::new()
+    };
 
     // Pass 1: validate EVERY account & global lamport conservation BEFORE mutating any account!
-    for meta in &ser.metas {
+    for (mi, meta) in ser.metas.iter().enumerate() {
         if meta.duplicate_of.is_some() {
             continue;
         }
@@ -252,6 +264,13 @@ pub fn deserialize_parameters(
             if owner_changed && !owned_by_program {
                 return Err("ModifiedProgramId");
             }
+            if data_changed {
+                if mi < 64 {
+                    dirty_mask |= 1u64 << mi;
+                } else {
+                    dirty_extra[mi] = true;
+                }
+            }
             post_lamports_sum += new_lamports as u128;
         }
     }
@@ -261,7 +280,7 @@ pub fn deserialize_parameters(
     }
 
     // Pass 2: commit validated mutations atomically to unique accounts, then sync duplicates.
-    for meta in &ser.metas {
+    for (mi, meta) in ser.metas.iter().enumerate() {
         if meta.duplicate_of.is_some() || !meta.is_writable {
             continue;
         }
@@ -271,17 +290,22 @@ pub fn deserialize_parameters(
                 .try_into()
                 .unwrap(),
         );
-        let new_len = u64::from_le_bytes(
-            ser.buffer[meta.data_len_off..meta.data_len_off + 8]
-                .try_into()
-                .unwrap(),
-        ) as usize;
         let new_owner = &ser.buffer[meta.owner_off..meta.owner_off + 32];
-        let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
 
         acc.account.lamports = new_lamports;
         acc.account.owner.copy_from_slice(new_owner);
-        if new_data != acc.account.data.as_slice() {
+        let data_dirty = if mi < 64 {
+            (dirty_mask & (1u64 << mi)) != 0
+        } else {
+            dirty_extra[mi]
+        };
+        if data_dirty {
+            let new_len = u64::from_le_bytes(
+                ser.buffer[meta.data_len_off..meta.data_len_off + 8]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let new_data = &ser.buffer[meta.data_off..meta.data_off + new_len];
             acc.account.data.clear();
             acc.account.data.extend_from_slice(new_data);
         }

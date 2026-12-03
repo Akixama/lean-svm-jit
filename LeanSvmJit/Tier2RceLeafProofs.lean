@@ -2917,4 +2917,98 @@ theorem r41c_lazy_lddw_second_slot_fast_path_exact
       · have hBeq : (opc p == 0x18) = false := beq_false_of_ne hEq
         simp [hEq, hBeq]
 
+/-! ### Round 42: Compact `and64`/`LDDW` Delta, Cold-Mode Backpatched Edges & `rel8` Skips, Commuted `clz64` -/
+
+/-- **Pass 42A (Positive-Immediate 32-Bit `and64` & Cross-Register `LDDW` Constant Delta Exactness)**:
+    1. For any 64-bit guest register `rD : UInt64` and positive signed-32-bit mask `imm : UInt64`
+       (`imm.toNat < 2^31`), masking the low 32 bits (`rD &&& 0xFFFF_FFFF &&& imm`) and zero-extending
+       to 64 bits (32-bit `and r32, imm`, `w = 0`, eliding REX on `r0..r3`) produces the bit-exact
+       64-bit result `rD &&& imm` (because all upper 32 bits of `imm` are `0`!).
+    2. For any live 64-bit constant `c : UInt64` and target 64-bit constant `full : UInt64`,
+       computing `c + (full - c)` via `LeaDisp64` / `MovRR64` recovers `full` bit-for-bit without
+       modifying EFLAGS! -/
+theorem r42a_and64_pos_imm32_and_lddw_delta_exact
+    (rD imm c full : UInt64)
+    (hImmPos : imm.toNat < 2 ^ 31) :
+    let mask32 : UInt64 := UInt64.ofNat (2 ^ 32 - 1)
+    let res32 : UInt64 := (rD &&& mask32) &&& imm
+    let res64 : UInt64 := rD &&& imm
+    (res32 = res64) ∧
+    (res32 = 0 ↔ res64 = 0) ∧
+    (c + (full - c) = full) := by
+  have hMask : UInt64.ofNat (2 ^ 32 - 1) &&& imm = imm := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    simp only [UInt64.toBitVec_and, BitVec.getLsbD_and]
+    have hImmBit : imm.toBitVec.getLsbD i = true → i < 31 := by
+      intro hT
+      rcases Nat.lt_or_ge i 31 with hLt31 | hGe31
+      · exact hLt31
+      · have hTest : imm.toBitVec.toNat.testBit i = true := by
+          simpa [BitVec.getLsbD] using hT
+        have hPow : 2 ^ 31 ≤ 2 ^ i := Nat.pow_le_pow_right (by omega) hGe31
+        have hLt : imm.toBitVec.toNat < 2 ^ i := by
+          change imm.toNat < 2 ^ i
+          omega
+        have hFalse := Nat.testBit_lt_two_pow hLt
+        rw [hTest] at hFalse
+        cases hFalse
+    by_cases hI : imm.toBitVec.getLsbD i = true
+    · have hi31 : i < 31 := hImmBit hI
+      have hMaskBit : (UInt64.ofNat (2 ^ 32 - 1)).toBitVec.getLsbD i = true := by
+        change ((2 ^ 32 - 1) % 2 ^ 64).testBit i = true
+        have hMod : (2 ^ 32 - 1) % 2 ^ 64 = 2 ^ 32 - 1 := Nat.mod_eq_of_lt (by omega)
+        rw [hMod, Nat.testBit_two_pow_sub_one]
+        simp [show i < 32 by omega]
+      rw [hI, hMaskBit]; rfl
+    · simp [hI]
+  have hAnd : (rD &&& UInt64.ofNat (2 ^ 32 - 1)) &&& imm = rD &&& imm := by
+    rw [UInt64.and_assoc, hMask]
+  have hDelta : c + (full - c) = full := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hcLt : c.toBitVec.toNat < 2 ^ 64 := c.toBitVec.isLt
+    have hfLt : full.toBitVec.toNat < 2 ^ 64 := full.toBitVec.isLt
+    omega
+  refine ⟨hAnd, by rw [hAnd], hDelta⟩
+
+/-- **Pass 42B (Cold-Mode Backpatched `jmp`-over-Stub Non-Zero Displacement & 2-Byte `rel8` Skip)**:
+    1. Emitting `jmp +5 (2B); [stub_off: call LBL_DISPATCH_PC_RIP (5B)]; jmp stub_off (5B)` places
+       `stub_off = base + 2`, `patch_off = base + 8`, and `next_ip = base + 12`, so the initial
+       relative displacement `rel32 = stub_off - next_ip = -10 ≠ 0` (always strictly non-zero,
+       satisfying `ERR_UNRESOLVED_FIXUP` while targeting `stub_off` exactly and allowing atomic
+       4-byte `rel32` backpatching to a direct `jmp target_rx`!).
+    2. Replacing a 6-byte `JccRel32` forward skip over `skipLen ≤ 127` bytes with a 2-byte
+       `JccRel8` targets `jccOff + 2 + skipLen`, saving 4 bytes per cold branch! -/
+theorem r42b_cold_mode_backpatch_and_rel8_skip_exact
+    (base jccOff skipLen : Nat)
+    (hSkip : skipLen ≤ 127) :
+    let stubOff : Int := (base + 2 : Nat)
+    let nextIp : Int := (base + 12 : Nat)
+    let rel32 : Int := stubOff - nextIp
+    (rel32 = -10) ∧
+    (rel32 ≠ 0) ∧
+    (nextIp + rel32 = stubOff) ∧
+    (skipLen < 128) ∧
+    (jccOff + 2 + skipLen - (jccOff + 2) = skipLen) := by
+  refine ⟨by omega, by omega, by omega, by omega, by omega⟩
+
+/-- **Pass 42C (Commuted Step-3B SWAR `clz64` Equivalence)**:
+    LLVM's in-place `dst == x` Step 3B lowering (`mov tmp, x; rsh tmp, 2; and x, m2; and tmp, m2; add x, tmp`,
+    or with the two `and`s swapped) computes the exact same 64-bit word as the standard `dst != x`
+    Step 3B lowering (`(x &&& m2) + ((x >>> 2) &&& m2)`), justifying identical 4-instruction
+    hardware `bsr64`+`cmove64` lowering! -/
+theorem r42c_clz64_commuted_step3b_exact (x m2 : UInt64) :
+    let std3B : UInt64 := (x &&& m2) + ((x >>> 2) &&& m2)
+    let comm3B_a : UInt64 := (x &&& m2) + ((x >>> 2) &&& m2)
+    let comm3B_b : UInt64 := ((x >>> 2) &&& m2) + (x &&& m2)
+    (comm3B_a = std3B) ∧ (comm3B_b = std3B) := by
+  refine ⟨rfl, ?_⟩
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  simp only [UInt64.toBitVec_add, BitVec.toNat_add]
+  omega
+
 end LeanSvmJit.Tier2RceLeafProofs

@@ -8414,9 +8414,67 @@ fn emit_lazy_edge_hot(e: &mut FastEmitter, op_kind: u8, cc_opc: u8, t: usize) {
     if e.cold_emit_mode {
         // Inside `begin_cold_emit()`, `e.hot` is swapped with `e.cold` and `e.fixups_hot` with
         // `e.fixups_cold`, so NEVER push cold offsets into `lazy_batch_internal_edges` /
-        // `lazy_batch_pending_edges` (which patch `e.hot`)! Dispatch via `LBL_DISPATCH_PC`.
+        // `lazy_batch_pending_edges` (which patch `e.hot`)!
+        // Pass 42B: Under dual-mapped Lazy (`lazy_dual_patch`), use `lazy_batch_pending_cold_edges`
+        // (direct 5B `jmp rel32` when already compiled or deduplicated `lazy_cold_stubs` hit,
+        // otherwise 5B `call LBL_DISPATCH_PC_RIP` for cold targets or backpatchable `jmp`+stub
+        // for warm targets) + 2B `fast_jcc_rel8` for `op_kind == 2`!
+        let emit_cold_jmp_to_t = |e: &mut FastEmitter, t: usize| {
+            let pc32 = t as u32;
+            if e.lazy_dual_patch && lazy_pc_is_compiled(e, t) {
+                e.hot.push(0xE9);
+                let cold_patch_off = e.hot.len() as u32;
+                e.hot.extend_from_slice(&0u32.to_le_bytes());
+                e.lazy_batch_pending_cold_edges.push((cold_patch_off, t));
+                return;
+            }
+            if e.lazy_dual_patch && e.lazy_gen_tag != 0 {
+                let slot = ((t ^ (t >> 7)) & 127) as usize;
+                let ent = e.lazy_cold_stubs[slot];
+                if ent.0 == e.lazy_gen_tag && ent.1 == pc32 {
+                    e.hot.push(0xE9);
+                    let cold_patch_off = e.hot.len() as u32;
+                    let rel = (ent.2 as i64 - (cold_patch_off as i64 + 4)) as i32;
+                    e.hot.extend_from_slice(&rel.to_le_bytes());
+                    e.lazy_batch_pending_cold_edges.push((cold_patch_off, t));
+                    return;
+                }
+                if e.is_cold_target(t) {
+                    let stub_off = e.hot.len() as u32;
+                    e.call_hot(LBL_DISPATCH_PC_RIP);
+                    let cold_ret_off = e.hot.len() as u32;
+                    e.disp_cold_entries.push((cold_ret_off, pc32));
+                    e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, stub_off);
+                    return;
+                }
+                // Warm uncompiled target inside `rce_dup`: emit `jmp +5 (2B); [stub: call LBL_DISPATCH_PC_RIP (5B)];
+                // jmp stub (5B, rel=-10 != 0!)` so `validate_lazy_batch` never sees `rel32 == 0`, subsequent
+                // edges to `t` share the 5B stub via `lazy_cold_stubs`, and first execution atomically backpatches
+                // the `jmp` to a 1-insn direct `jmp target_rx`!
+                e.hot.extend_from_slice(&[0xEB, 0x05]);
+                let stub_off = e.hot.len() as u32;
+                e.call_hot(LBL_DISPATCH_PC_RIP);
+                let cold_ret_off = e.hot.len() as u32;
+                e.disp_cold_entries.push((cold_ret_off, pc32));
+                e.lazy_cold_stubs[slot] = (e.lazy_gen_tag, pc32, stub_off);
+                e.hot.push(0xE9);
+                let cold_patch_off = e.hot.len() as u32;
+                let rel = (stub_off as i64 - (cold_patch_off as i64 + 4)) as i32;
+                e.hot.extend_from_slice(&rel.to_le_bytes());
+                e.lazy_batch_pending_cold_edges.push((cold_patch_off, t));
+                return;
+            }
+            if e.lazy_dual_patch {
+                e.call_hot(LBL_DISPATCH_PC_RIP);
+                let cold_ret_off = e.hot.len() as u32;
+                e.disp_cold_entries.push((cold_ret_off, pc32));
+                return;
+            }
+            e.reserve_hot(16);
+            unsafe { e.fast_mov_imm32(Reg::Rax, pc32); }
+            e.jmp_hot(LBL_DISPATCH_PC);
+        };
         if op_kind == 2 {
-            let skip = e.fresh_local();
             let inv = match cc_opc {
                 0x82 => Cond::Ae, 0x83 => Cond::B,
                 0x84 => Cond::Ne, 0x85 => Cond::E,
@@ -8426,19 +8484,19 @@ fn emit_lazy_edge_hot(e: &mut FastEmitter, op_kind: u8, cc_opc: u8, t: usize) {
                 0x8E => Cond::G,  0x8F => Cond::Le,
                 _ => unreachable!(),
             };
-            e.jcc_hot(inv, skip);
             e.reserve_hot(16);
-            unsafe { e.fast_mov_imm32(Reg::Rax, t as u32); }
-            e.jmp_hot(LBL_DISPATCH_PC);
-            e.define_hot(skip);
+            let rel_pos = e.hot.len() + 1;
+            unsafe { e.fast_jcc_rel8(inv, 0); }
+            emit_cold_jmp_to_t(e, t);
+            let skip_len = e.hot.len() - (rel_pos + 1);
+            debug_assert!(skip_len <= 127);
+            e.hot[rel_pos] = skip_len as u8;
+        } else if op_kind == 0 {
+            emit_cold_jmp_to_t(e, t);
         } else {
             e.reserve_hot(16);
             unsafe { e.fast_mov_imm32(Reg::Rax, t as u32); }
-            if op_kind == 1 {
-                e.call_hot(LBL_DISPATCH_PC);
-            } else {
-                e.jmp_hot(LBL_DISPATCH_PC);
-            }
+            e.call_hot(LBL_DISPATCH_PC);
         }
         return;
     }
@@ -8868,8 +8926,22 @@ fn emit_jcc(
             }
         } else {
             // Inside a cold RCE slow fallback spanning a superblock side-exit: inline refund!
-            let skip_lbl = e.fresh_local();
-            e.jcc_hot(xcc.invert(), skip_lbl);
+            // Pass 42B: Use 2-byte `fast_jcc_rel8` (patched in-place, -4B per internal branch in
+            // `rce_dup`!) whenever the skipped inline refund + transfer is guaranteed <= 127 bytes!
+            let use_rel8 = !e.pure_leaf_zero_push
+                && (e.lazy_sw_mode || materialize_lbl.is_none())
+                && target_pc >= 0
+                && (target_pc as usize) < e.num_slots;
+            let (rel8_pos, skip_lbl) = if use_rel8 {
+                e.reserve_hot(8);
+                let rp = e.hot.len() + 1;
+                unsafe { e.fast_jcc_rel8(xcc.invert(), 0); }
+                (Some(rp), 0u32)
+            } else {
+                let sl = e.fresh_local();
+                e.jcc_hot(xcc.invert(), sl);
+                (None, sl)
+            };
             e.reserve_hot(8);
             unsafe {
                 e.put4(0x49, 0x83, 0x07, rem_k as u8);
@@ -8906,7 +8978,13 @@ fn emit_jcc(
             } else {
                 emit_transfer(e, target_pc, None);
             }
-            e.define_hot(skip_lbl);
+            if let Some(rp) = rel8_pos {
+                let skip_len = e.hot.len() - (rp + 1);
+                debug_assert!(skip_len <= 127);
+                e.hot[rp] = skip_len as u8;
+            } else {
+                e.define_hot(skip_lbl);
+            }
         }
         return false;
     }
@@ -9877,7 +9955,56 @@ fn emit_sbpf_insn(
                 e.zf_reg = prev_zf;
                 return (2, false);
             }
-            unsafe { e.fast_mov_imm64(map_reg(dst), full); }
+            // Pass 42A: Cross-register 64-bit `LDDW` constant delta (`mov`/`lea [rK + disp]`, 3–7B
+            // vs 10B `movabs`!) with zero flag clobber (preserves `prev_zf`!).
+            let mut emitted_delta = false;
+            if (dst as usize) < 10
+                && full > 0xFFFF_FFFF
+                && (full as i64) < (i32::MIN as i64)
+                && !e.canonical_encode
+                && !e.cold_emit_mode
+                && e.superblock_total_k > 0
+                && (e.rce_base_reg != 0xFF || e.saw_internal_branch)
+            {
+                // Best match: (score, src_reg, diff_i32) where score: 0=exact(3B), 1=disp8(4B), 2=disp32(7B)
+                let mut best: Option<(u8, u8, i32)> = None;
+                for k in 0u8..10u8 {
+                    let c_opt = if k == dst { prev_const } else { e.const_reg_val[k as usize] };
+                    if let Some(c) = c_opt {
+                        let diff = full.wrapping_sub(c) as i64;
+                        let cand = if diff == 0 && k != dst {
+                            Some((0u8, k, 0i32))
+                        } else if (-128..=127).contains(&diff) && diff != 0 {
+                            Some((1u8, k, diff as i32))
+                        } else if (i32::MIN as i64..=i32::MAX as i64).contains(&diff) && diff != 0 {
+                            Some((2u8, k, diff as i32))
+                        } else {
+                            None
+                        };
+                        if let Some(sc) = cand {
+                            if best.is_none_or(|b| sc.0 < b.0) {
+                                best = Some(sc);
+                                if sc.0 == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((score, src_k, disp)) = best {
+                    let xd = map_reg(dst);
+                    let xk = map_reg(src_k);
+                    if score == 0 {
+                        unsafe { e.fast_mov64_rr(xd, xk); }
+                    } else {
+                        e.emit_hot(X64Insn::LeaDisp64(xd, xk, disp));
+                    }
+                    emitted_delta = true;
+                }
+            }
+            if !emitted_delta {
+                unsafe { e.fast_mov_imm64(map_reg(dst), full); }
+            }
             if full == 0 {
                 if dst < 10 { e.zf_reg = Some((dst, false)); }
             } else if matches!(prev_zf, Some((zr, _)) if zr != dst) {
@@ -10346,7 +10473,11 @@ fn emit_sbpf_insn(
                 unsafe { e.fast_rr(0, 0x31, xd, xd); }
                 if dst < 10 { e.zf_reg = Some((dst, true)); }
             } else if imm_s != -1 {
-                unsafe { e.fast_imm32(1, 0x81, 4, map_reg(dst), imm_s); }
+                // Pass 42A: Positive `imm_s` (`1..=i32::MAX`) zero-extends to 64 bits identically
+                // under 32-bit `and r32, imm` (`w=0`), eliding REX on `r0..r3` (-1B, verified in
+                // `TranslationValidator.lean:247`)!
+                let w = if imm_s > 0 { 0 } else { 1 };
+                unsafe { e.fast_imm32(w, 0x81, 4, map_reg(dst), imm_s); }
                 if dst < 10 { e.zf_reg = Some((dst, true)); }
             }
             (1, false)
@@ -12522,7 +12653,10 @@ fn try_emit_clz64(
     p += 1;
     ic += 1;
 
-    // Step 3B: optional `lddw m2, 0x3333..`; `mov dst, x; and dst, m2; rsh x, 2; and x, m2; add dst, x`.
+    // Step 3B: optional `lddw m2, 0x3333..`;
+    //   - Standard: `mov dst, x; and dst, m2; rsh x, 2; and x, m2; add dst, x`
+    //   - Pass 42C commuted (`dst == x`): `mov tmp, x; rsh tmp, 2; and x, m2; and tmp, m2; add x, tmp`
+    //     (or `mov tmp, x; rsh tmp, 2; and tmp, m2; and x, m2; add x, tmp`)
     if let Some((m2, sl, ci)) = match_const64(p, C33) {
         if m2 == x {
             return (0, 0);
@@ -12535,22 +12669,34 @@ fn try_emit_clz64(
     if p + 5 > limit {
         return (0, 0);
     }
-    let (ob0, dst, sb0, _, _, _) = read_raw_insn(text, p);
-    let (ob1, db1, m2, _, _, _) = read_raw_insn(text, p + 1);
-    let (ob2, db2, _, _, ib2, _) = read_raw_insn(text, p + 2);
+    let (ob0, d_b0, sb0, _, _, _) = read_raw_insn(text, p);
+    let (ob1, db1, sb1, _, ib1, _) = read_raw_insn(text, p + 1);
+    let (ob2, db2, sb2, _, ib2, _) = read_raw_insn(text, p + 2);
     let (ob3, db3, sb3, _, _, _) = read_raw_insn(text, p + 3);
     let (ob4, db4, sb4, _, _, _) = read_raw_insn(text, p + 4);
-    if ob0 != 0xbf || dst >= 10 || dst == x || sb0 != x
-        || ob1 != 0x5f || db1 != dst || m2 >= 10 || m2 == dst || m2 == x
-        || cur_const[m2 as usize] != Some(C33)
-        || ob2 != 0x77 || db2 != x || ib2 != 2
-        || ob3 != 0x5f || db3 != x || sb3 != m2
-        || ob4 != 0x0f || db4 != dst || sb4 != x
+    let dst = if ob0 == 0xbf && d_b0 < 10 && d_b0 != x && sb0 == x
+        && ob1 == 0x5f && db1 == d_b0 && sb1 < 10 && sb1 != d_b0 && sb1 != x
+        && cur_const[sb1 as usize] == Some(C33)
+        && ob2 == 0x77 && db2 == x && ib2 == 2
+        && ob3 == 0x5f && db3 == x && sb3 == sb1
+        && ob4 == 0x0f && db4 == d_b0 && sb4 == x
     {
+        final_val[d_b0 as usize] = Some(None);
+        cur_const[d_b0 as usize] = None;
+        d_b0
+    } else if ob0 == 0xbf && d_b0 < 10 && d_b0 != x && sb0 == x
+        && ob1 == 0x77 && db1 == d_b0 && ib1 == 2
+        && ob2 == 0x5f && ob3 == 0x5f && sb2 == sb3 && sb2 < 10 && sb2 != d_b0 && sb2 != x
+        && cur_const[sb2 as usize] == Some(C33)
+        && ((db2 == x && db3 == d_b0) || (db2 == d_b0 && db3 == x))
+        && ob4 == 0x0f && db4 == x && sb4 == d_b0
+    {
+        final_val[d_b0 as usize] = Some(None);
+        cur_const[d_b0 as usize] = None;
+        x
+    } else {
         return (0, 0);
-    }
-    final_val[dst as usize] = Some(None);
-    cur_const[dst as usize] = None;
+    };
     p += 5;
     ic += 5;
 
@@ -20564,7 +20710,6 @@ fn emit_loop_optimized_block(
             }
         }
         let qcmp_loop = e.fresh_local();
-        let qcmp_mismatch = e.fresh_local();
         if push_scaled_shift == 0 {
             e.emit_hot(X64Insn::ShlImm64(Reg::Rax, 3));
         }
@@ -20579,7 +20724,10 @@ fn emit_loop_optimized_block(
             X64Insn::LoadSib64(xv0, Reg::Rdx, Reg::Rax, 0),
             X64Insn::CmpMemSibRR64(Reg::Rcx, Reg::Rax, 0, xv0),
         ]);
-        e.jcc_hot(Cond::Ne, qcmp_mismatch);
+        // Pass 42C: 2-byte `fast_jcc_rel8` forward jump over full-match exit (<= 65B, saves 4 hot bytes in loop!).
+        e.reserve_hot(8);
+        let qcmp_mis_rel8_pos = e.hot.len() + 1;
+        unsafe { e.fast_jcc_rel8(Cond::Ne, 0); }
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, 8));
         e.jcc_hot(Cond::Ne, qcmp_loop);
 
@@ -20606,7 +20754,9 @@ fn emit_loop_optimized_block(
         emit_loop_exit_transfer(e, exit_pc, None);
 
         // Mismatch exit: `done_bytes = total_bytes + rax` (`rax < 0`), sync IVs, deduct CU directly, load exact `v1`!
-        e.define_hot(qcmp_mismatch);
+        let qcmp_mis_len = e.hot.len() - (qcmp_mis_rel8_pos + 1);
+        debug_assert!(qcmp_mis_len <= 127);
+        e.hot[qcmp_mis_rel8_pos] = qcmp_mis_len as u8;
         e.emit_hot(X64Insn::AddRR64(xv1, Reg::Rax));
         for r in 0..10u8 {
             if (qc.iv8_mask & (1u16 << r)) != 0 {

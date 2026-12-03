@@ -1633,6 +1633,74 @@ fn verify_and_report(label: &str, name: &str) {
             }
         }
     }
+    if std::env::var_os("DIFF_LAZY_EAGER").is_some() {
+        println!("  --- DIFF LAZY vs EAGER ({label}) ---");
+        // Helper diff
+        let mut hkeys: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        for &k in lz_p.helper_insns.keys() { hkeys.insert(k); }
+        for &k in p.helper_insns.keys() { hkeys.insert(k); }
+        for k in hkeys {
+            let li = *lz_p.helper_insns.get(k).unwrap_or(&0) as i64;
+            let ei = *p.helper_insns.get(k).unwrap_or(&0) as i64;
+            let lc = *lz_p.helper_calls.get(k).unwrap_or(&0) as i64;
+            let ec = *p.helper_calls.get(k).unwrap_or(&0) as i64;
+            if li != ei || lc != ec {
+                println!("    HELPER {k:22}: Lazy={li:6} ({lc:4}c) vs Eager={ei:6} ({ec:4}c) | diff={:+6} insns ({:+4}c)", li - ei, lc - ec);
+            }
+        }
+        // Per-(prog_idx, start_pc) block diff (note: lazy_engine.prog_order may differ from engine.prog_order, map by pubkey!)
+        let mut lz_by_pk_pc: HashMap<([u8; 32], u32), (u64, u64, u32)> = HashMap::new();
+        for (&(pidx, sp, ic), &ins) in &lz_p.block_insns {
+            let pk = lazy_engine.prog_order[pidx];
+            let hits = *lz_p.block_entries.get(&(pidx, sp)).unwrap_or(&0);
+            let e = lz_by_pk_pc.entry((pk, sp)).or_insert((0, 0, ic));
+            e.0 += ins;
+            e.1 += hits;
+        }
+        let mut eg_by_pk_pc: HashMap<([u8; 32], u32), (u64, u64, u32)> = HashMap::new();
+        for (&(pidx, sp, ic), &ins) in &p.block_insns {
+            let pk = engine.prog_order[pidx];
+            let hits = *p.block_entries.get(&(pidx, sp)).unwrap_or(&0);
+            let e = eg_by_pk_pc.entry((pk, sp)).or_insert((0, 0, ic));
+            e.0 += ins;
+            e.1 += hits;
+        }
+        // Also sum by program!
+        let mut prog_diffs: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
+        for (&(pk, _), &(ins, _, _)) in &lz_by_pk_pc {
+            prog_diffs.entry(pk).or_default().0 += ins;
+        }
+        for (&(pk, _), &(ins, _, _)) in &eg_by_pk_pc {
+            prog_diffs.entry(pk).or_default().1 += ins;
+        }
+        for (pidx, pk) in engine.prog_order.iter().enumerate() {
+            let (li, ei) = prog_diffs.get(pk).copied().unwrap_or((0, 0));
+            println!("    PROG[{pidx}] body: Lazy={li:6} vs Eager={ei:6} | diff={:+6}", li as i64 - ei as i64);
+        }
+        // Top-20 positive & negative block diffs (Lazy - Eager)
+        let mut all_keys: std::collections::HashSet<([u8; 32], u32)> = HashSet::new();
+        for &k in lz_by_pk_pc.keys() { all_keys.insert(k); }
+        for &k in eg_by_pk_pc.keys() { all_keys.insert(k); }
+        let mut diffs: Vec<(i64, usize, u32, u64, u64, u32, u64, u64, u32)> = Vec::new();
+        for (pk, sp) in all_keys {
+            let pidx = engine.prog_order.iter().position(|x| x == &pk).unwrap_or(99);
+            let (li, lh, lic) = lz_by_pk_pc.get(&(pk, sp)).copied().unwrap_or((0, 0, 0));
+            let (ei, eh, eic) = eg_by_pk_pc.get(&(pk, sp)).copied().unwrap_or((0, 0, 0));
+            let d = li as i64 - ei as i64;
+            if d != 0 {
+                diffs.push((d, pidx, sp, li, lh, lic, ei, eh, eic));
+            }
+        }
+        diffs.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("    TOP 15 LAZY SLOWER BLOCKS (Lazy - Eager > 0):");
+        for (d, pidx, sp, li, lh, lic, ei, eh, eic) in diffs.iter().take(15) {
+            println!("      prog[{pidx}] pc={sp:6}: Lazy={li:5} ({lh:3}h, +{lic:2}) vs Eager={ei:5} ({eh:3}h, +{eic:2}) | diff={d:+5}");
+        }
+        println!("    TOP 10 LAZY FASTER BLOCKS (Lazy - Eager < 0):");
+        for (d, pidx, sp, li, lh, lic, ei, eh, eic) in diffs.iter().rev().take(10) {
+            println!("      prog[{pidx}] pc={sp:6}: Lazy={li:5} ({lh:3}h, +{lic:2}) vs Eager={ei:5} ({eh:3}h, +{eic:2}) | diff={d:+5}");
+        }
+    }
     if std::env::var_os("DUMP_R20_STATS").is_some() {
         println!("  --- R20 HELPER & RCE SPAN STATS ---");
         println!(

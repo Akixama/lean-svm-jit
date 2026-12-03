@@ -9415,6 +9415,10 @@ fn classify_lazy_shrink_wrap(
     if scan_lazy_pure_leaf_sb(cfg, text, num_slots, target_pc).is_some() {
         return Some(SW_CODE_PURE_LEAF_SB);
     }
+    // Pass 43C: Ball-Larus cold-panic exclusion in Lazy shrink-wrapping (`SW_WIN = 256`):
+    // skip `ColdBlockKind::Panic` branch targets/fallthroughs in BOTH classifier & `sw_mode` batch
+    // emitter so cold panic arms neither pollute `writes_r6..r9`/`has_syscall` nor bloat `sw_entries`!
+    // Any taken panic edge automatically materializes via `LBL_MATERIALIZE_*` -> canonical `pc_offsets`.
     const SW_WIN: usize = 256;
     const MAX_SW_BLOCKS: usize = 48;
     const MAX_SW_INSNS: usize = 384;
@@ -9451,6 +9455,19 @@ fn classify_lazy_shrink_wrap(
         queue[*q_tail] = pc;
         *q_tail += 1;
         true
+    };
+    let is_sw_panic = |pc: usize| -> bool {
+        pc > target_pc
+            && pc < win_end
+            && classify_cold_block(
+                text,
+                num_slots,
+                pc,
+                disable_lddw,
+                static_syscalls,
+                abort_hash,
+                panic_hash,
+            ) == ColdBlockKind::Panic
     };
 
     visited[0] = 1;
@@ -9518,7 +9535,7 @@ fn classify_lazy_shrink_wrap(
             if cls == 0x05 {
                 if op == 0x05 {
                     let tgt = (cur as isize) + 1 + (o16 as isize);
-                    if tgt >= 0 && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
+                    if tgt >= 0 && !is_sw_panic(tgt as usize) && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
                         return None;
                     }
                     break;
@@ -9577,11 +9594,11 @@ fn classify_lazy_shrink_wrap(
                 if d == 10 || ((op & 0x08) != 0 && s == 10) {
                     uses_r10 = true;
                 }
-                if !enqueue(cur + 1, &mut visited, &mut queue, &mut q_tail) {
+                if !is_sw_panic(cur + 1) && !enqueue(cur + 1, &mut visited, &mut queue, &mut q_tail) {
                     return None;
                 }
                 let tgt = (cur as isize) + 1 + (o16 as isize);
-                if tgt >= 0 && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
+                if tgt >= 0 && !is_sw_panic(tgt as usize) && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
                     return None;
                 }
                 break;
@@ -9594,11 +9611,11 @@ fn classify_lazy_shrink_wrap(
                     if d == 10 || ((op & 0x08) != 0 && s == 10) {
                         uses_r10 = true;
                     }
-                    if !enqueue(cur + 1, &mut visited, &mut queue, &mut q_tail) {
+                    if !is_sw_panic(cur + 1) && !enqueue(cur + 1, &mut visited, &mut queue, &mut q_tail) {
                         return None;
                     }
                     let tgt = (cur as isize) + 1 + (o16 as isize);
-                    if tgt >= 0 && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
+                    if tgt >= 0 && !is_sw_panic(tgt as usize) && !enqueue(tgt as usize, &mut visited, &mut queue, &mut q_tail) {
                         return None;
                     }
                     break;
@@ -13394,6 +13411,84 @@ fn is_direct_panic_block(
     false
 }
 
+/// Pass 43B: Straight-line non-zero error-return recognizer (`Err(ProgramError::...)` / `mov r0, err!=0; exit`)
+/// for speculative RCE cold-exit classification (preserves 100% exact error semantics via `LBL_RCE_DEOPT_COLD_RIP`
+/// while avoiding 150–400B duplicated `rce_dup` slow bodies on error-check branches!).
+#[inline]
+fn is_direct_error_return_block(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    start: usize,
+) -> bool {
+    let log_h = crate::syscalls::SYSCALL_HASHES.sol_log;
+    let static_syscalls = cfg.version.static_syscalls();
+    let disable_lddw = cfg.version.disable_lddw();
+    let move_mem = cfg.version.move_mem_classes();
+    let mut p = start;
+    let mut steps = 0usize;
+    let mut r0_nonzero = false;
+    while p < num_slots && steps < 8 {
+        let (opc, dst, src, o16, imm_u, imm_s) = read_raw_insn(text, p);
+        if opc == 0x18 && !disable_lddw {
+            if p + 1 >= num_slots {
+                return false;
+            }
+            if dst == 0 {
+                let hi = u32::from_le_bytes(text[(p + 1) * 8 + 4..(p + 1) * 8 + 8].try_into().unwrap());
+                r0_nonzero = imm_u != 0 || hi != 0;
+            }
+            p += 2;
+            steps += 1;
+            continue;
+        }
+        if opc == 0x95 || (static_syscalls && opc == 0x9d) {
+            return r0_nonzero;
+        }
+        if opc == 0x05 {
+            let nt = (p as isize) + 1 + (o16 as isize);
+            if nt >= 0 && (nt as usize) < num_slots {
+                p = nt as usize;
+                steps += 1;
+                continue;
+            }
+            return false;
+        }
+        if opc == 0x85 {
+            if (!static_syscalls || src == 0) && imm_u == log_h {
+                r0_nonzero = false; // syscall clobbers r0
+                p += 1;
+                steps += 1;
+                continue;
+            }
+            return false;
+        }
+        let cls = opc & 0x07;
+        if cls == 0x05 || cls == 0x06 {
+            return false;
+        }
+        // Reject any memory store (could mutate visible state) or load into r0.
+        let is_store = if !move_mem {
+            matches!(opc, 0x62 | 0x63 | 0x6a | 0x6b | 0x72 | 0x73 | 0x7a | 0x7b)
+        } else {
+            matches!(opc, 0x27 | 0x2f | 0x37 | 0x3f | 0x87 | 0x8f | 0x97 | 0x9f)
+        };
+        if is_store {
+            return false;
+        }
+        if dst == 0 {
+            if opc == 0xb7 || opc == 0xb4 {
+                r0_nonzero = imm_s != 0;
+            } else {
+                r0_nonzero = false;
+            }
+        }
+        p += 1;
+        steps += 1;
+    }
+    false
+}
+
 /// Scan forward up to 64 slots in the current basic block/superblock for 1- or 2-base non-stack
 /// memory spans (`>= 2` accesses off `base_r < 10`, plus optional interleaved `base_r2 < 10`,
 /// `LDDW`, `mul`, forward superblock `Jcc`, or 1-base Borsh cursor bypass) that coalesce into
@@ -13585,6 +13680,12 @@ fn find_rce_window(
                                     lookup_internal,
                                     tgt as usize,
                                     0,
+                                )
+                                || is_direct_error_return_block(
+                                    cfg,
+                                    text,
+                                    e.num_slots,
+                                    tgt as usize,
                                 ));
                         if !is_cold_exit {
                             saw_cond_jcc = true;
@@ -15967,7 +16068,14 @@ fn emit_block_body(
                             *cnt += 1;
                         }
                     }
-                    let ok_disjoint = e.fresh_local();
+                    // Pass 43B: 2-byte `fast_jcc_rel8` + compact `SubImm64` (`48 83 /5 imm8` when
+                    // `span - 1 <= 127`) saves 7 hot bytes per stack-disjoint RCE guard!
+                    let (ok_rel8_pos, ok_disjoint) = if !e.canonical_encode {
+                        (None::<usize>, 0u32)
+                    } else {
+                        (None::<usize>, e.fresh_local())
+                    };
+                    let mut ok_rel8_pos = ok_rel8_pos;
                     if e.global_rcx_r10 {
                         // Pass 31A: Use `Rdx` scratch (preserving canonical `Rcx == host_r10`!)
                         e.emit_hot_all(&[
@@ -15978,11 +16086,17 @@ fn emit_block_body(
                             e.emit_hot(X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, s_max));
                         }
                         e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rdx));
-                        e.jcc_hot(Cond::Ae, ok_disjoint);
+                        if !e.canonical_encode {
+                            e.reserve_hot(4);
+                            ok_rel8_pos = Some(e.hot.len() + 1);
+                            unsafe { e.fast_jcc_rel8(Cond::Ae, 0); }
+                        } else {
+                            e.jcc_hot(Cond::Ae, ok_disjoint);
+                        }
                         e.emit_hot(X64Insn::LeaDisp64(Reg::Rdx, Reg::Rdx, s_min - s_max));
-                        e.reserve_hot(32);
+                        e.emit_hot(X64Insn::SubImm64(Reg::Rdx, (span - 1) as i32));
+                        e.reserve_hot(24);
                         unsafe {
-                            e.fast_imm32(1, 0x81, 5, Reg::Rdx, (span - 1) as i32);
                             let po1 = (e.hot.len() + 2) as u32;
                             e.put2_u32(0x0F, Cond::B.opcode(), 0);
                             patches[*cnt] = po1;
@@ -16002,11 +16116,17 @@ fn emit_block_body(
                             e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, s_max));
                         }
                         e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rcx));
-                        e.jcc_hot(Cond::Ae, ok_disjoint);
+                        if !e.canonical_encode {
+                            e.reserve_hot(4);
+                            ok_rel8_pos = Some(e.hot.len() + 1);
+                            unsafe { e.fast_jcc_rel8(Cond::Ae, 0); }
+                        } else {
+                            e.jcc_hot(Cond::Ae, ok_disjoint);
+                        }
                         e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, s_min - s_max));
-                        e.reserve_hot(32);
+                        e.emit_hot(X64Insn::SubImm64(Reg::Rcx, (span - 1) as i32));
+                        e.reserve_hot(24);
                         unsafe {
-                            e.fast_imm32(1, 0x81, 5, Reg::Rcx, (span - 1) as i32);
                             let po1 = (e.hot.len() + 2) as u32;
                             e.put2_u32(0x0F, Cond::B.opcode(), 0);
                             patches[*cnt] = po1;
@@ -16018,7 +16138,13 @@ fn emit_block_body(
                             *cnt += 1;
                         }
                     }
-                    e.define_hot(ok_disjoint);
+                    if let Some(rp) = ok_rel8_pos {
+                        let skip_len = e.hot.len() - (rp + 1);
+                        debug_assert!(skip_len <= 127);
+                        e.hot[rp] = skip_len as u8;
+                    } else {
+                        e.define_hot(ok_disjoint);
+                    }
                 };
 
                 let emit_rce_check = |e: &mut FastEmitter,
@@ -16820,26 +16946,25 @@ fn emit_block_body(
                         && const_span2_val <= 255
                         && (rdx_bias == (const_span2_val - 1) as i32 || rdx_bias == 0)
                         && cow_base2_fail_po.is_some());
-                // Pass 39B: Wide-span (`const_span > 255`) Write-RCE windows also use
-                // compact cold CoW-retry + 5-byte `LBL_RCE_DEOPT_COLD_RIP` (0 duplicated slow body!).
+                // Pass 43B: Allow 2-base Write-RCE with bypass (`win.has_bypass && win.base_r2 != 0xFF`)
+                // because BOTH `base_r2` and `base_r` checks run before any bypass or guest mutation!
                 if e.use_cold_rce
                     && !e.cold_emit_mode
                     && !win.has_speculative_span
-                    && (!win.has_bypass || win.base_r2 == 0xFF)
                     && (win.needs_write || win.needs_write2)
                     && b1_cow_ok
                     && b2_cow_ok
                     && fault_probe.is_none()
                 {
-                    // Pass 35A + Pass 36B: Compact Cold CoW-Retry + Direct-Deopt stub for ALL
-                    // unconditional 1-base and 2-base Write-RCE windows (write-B1, write-B2, or both!).
-                    // Replaces 150–400B duplicated slow RCE bodies in `e.cold` with ~22–55B cold stubs!
+                    // Pass 35A + Pass 36B + Pass 43B: Compact Cold CoW-Retry + Direct-Deopt stub for ALL
+                    // unconditional 1-base and 2-base Write-RCE windows (including 2-base with bypass!),
+                    // with 2-byte `EB rel8` forward jumps to `deopt_cold_off` (-3B per cold stub!).
                     let b1_po_opt = if win.needs_write { cow_base1_fail_po } else { None };
                     let b2_po_opt = if win.needs_write2 { cow_base2_fail_po } else { None };
                     e.begin_cold_emit();
                     let stub_start_off = e.hot.len() as u32;
-                    let deopt_lbl = e.fresh_local();
-                    let pop_deopt_lbl = e.fresh_local();
+                    let mut deopt_rel8_patches = [0usize; 2];
+                    let mut deopt_rel8_cnt = 0usize;
 
                     // 1. Optional `base_r` CoW retry stub (`cow1_cold_off`).
                     let mut cow1_cold_off = 0u32;
@@ -16881,19 +17006,24 @@ fn emit_block_body(
                             e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
                         }
                         if cow_base1_pushed_r2 {
-                            // Falls straight through to `pop_deopt_lbl` right below!
+                            // Falls straight through to `pop_deopt_cold_off` right below!
                         } else if slow1_cnt > 0 || win.needs_write2 {
-                            e.jmp_hot(deopt_lbl);
+                            e.reserve_hot(4);
+                            deopt_rel8_patches[deopt_rel8_cnt] = e.hot.len() + 1;
+                            deopt_rel8_cnt += 1;
+                            unsafe { e.put2(0xEB, 0); }
                         }
                     }
 
                     // 2. Shared `PopReg(Rdx)` deopt entry for any `slow1_patches` (`pop_deopt_cold_off`).
                     let pop_deopt_cold_off = e.hot.len() as u32;
-                    e.define_hot(pop_deopt_lbl);
                     if slow1_cnt > 0 {
                         e.emit_hot(X64Insn::PopReg(Reg::Rdx));
                         if win.needs_write2 {
-                            e.jmp_hot(deopt_lbl);
+                            e.reserve_hot(4);
+                            deopt_rel8_patches[deopt_rel8_cnt] = e.hot.len() + 1;
+                            deopt_rel8_cnt += 1;
+                            unsafe { e.put2(0xEB, 0); }
                         }
                     }
 
@@ -16941,7 +17071,11 @@ fn emit_block_body(
 
                     // 4. Shared 5-byte RIP-relative cold deopt tail (`deopt_cold_off`, Pass 37A).
                     let deopt_cold_off = e.hot.len() as u32;
-                    e.define_hot(deopt_lbl);
+                    for &rp in &deopt_rel8_patches[..deopt_rel8_cnt] {
+                        let rel8 = (deopt_cold_off as usize) - (rp + 1);
+                        debug_assert!(rel8 <= 127);
+                        e.hot[rp] = rel8 as u8;
+                    }
                     let fault_step = (step_idx as u16).wrapping_add(e.cur_fault_step_bias);
                     e.call_hot(LBL_RCE_DEOPT_COLD_RIP);
                     let cold_ret_off = e.hot.len() as u32;
@@ -19906,7 +20040,7 @@ fn emit_loop_preheader(
         //   EITHER `lo_vm >= vm_r10 + sMax` (fast path for all account/heap writes & higher stack buffers)
         //   OR `span - 1 <= vm_r10 + sMin && lo_vm < (vm_r10 + sMin) - (span - 1)` (fast path for disjoint stack buffers!).
         if s.needs_write && plan.uses_hoisted_stack_slot {
-            let ok_disjoint = e.fresh_local();
+            let ok_disjoint = if e.canonical_encode { e.fresh_local() } else { 0 };
             e.emit_hot_all(&[
                 X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF),
                 X64Insn::SubRegMem64(Reg::Rcx, Reg::R15, CTX_STACK_BIAS_OFF),
@@ -19915,7 +20049,15 @@ fn emit_loop_preheader(
                 e.emit_hot(X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, plan.hoisted_stack_max));
             }
             e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rcx));
-            e.jcc_hot(Cond::Ae, ok_disjoint);
+            let ok_rel8_pos = if !e.canonical_encode {
+                e.reserve_hot(4);
+                let rp = e.hot.len() + 1;
+                unsafe { e.fast_jcc_rel8(Cond::Ae, 0); }
+                Some(rp)
+            } else {
+                e.jcc_hot(Cond::Ae, ok_disjoint);
+                None
+            };
             e.emit_hot_all(&[
                 X64Insn::LeaDisp64(Reg::Rcx, Reg::Rcx, plan.hoisted_stack_min - plan.hoisted_stack_max),
                 X64Insn::SubRR64(Reg::Rcx, Reg::Rdx),
@@ -19923,7 +20065,13 @@ fn emit_loop_preheader(
             jcc_slow(e, Cond::B, sp);
             e.emit_hot(X64Insn::CmpRR64(Reg::Rax, Reg::Rcx));
             jcc_slow(e, Cond::Ae, sp);
-            e.define_hot(ok_disjoint);
+            if let Some(rp) = ok_rel8_pos {
+                let skip_len = e.hot.len() - (rp + 1);
+                debug_assert!(skip_len <= 127);
+                e.hot[rp] = skip_len as u8;
+            } else {
+                e.define_hot(ok_disjoint);
+            }
         }
         if want_direct_host {
             e.call_hot(if s.needs_write {
@@ -21852,6 +22000,17 @@ impl LazySbpfArena {
                                 if (!sw_mode || t >= start_pc)
                                     && (sw_mode || (load_pc_off(&self.pc_offsets, t) as i32) <= 0)
                                     && (seen_gen[t] & !0xFF) != gen_tag
+                                    && !(sw_mode
+                                        && t > start_pc
+                                        && classify_cold_block(
+                                            text,
+                                            n,
+                                            t,
+                                            disable_lddw,
+                                            static_syscalls,
+                                            abort_hash,
+                                            panic_hash,
+                                        ) == ColdBlockKind::Panic)
                                 {
                                     seen_gen[t] = gen_tag;
                                     // Pass 28A: Split intra-block backward `Ja` loop headers cleanly
@@ -21992,12 +22151,34 @@ impl LazySbpfArena {
                                 None
                             };
                             if sw_mode {
-                                if next_pc < win_end && (seen_gen[next_pc] & !0xFF) != gen_tag {
+                                if next_pc < win_end
+                                    && (seen_gen[next_pc] & !0xFF) != gen_tag
+                                    && classify_cold_block(
+                                        text,
+                                        n,
+                                        next_pc,
+                                        disable_lddw,
+                                        static_syscalls,
+                                        abort_hash,
+                                        panic_hash,
+                                    ) != ColdBlockKind::Panic
+                                {
                                     seen_gen[next_pc] = gen_tag;
                                     queue.push_front((next_pc, call_depth, false));
                                 }
                                 if let Some(t) = tgt_in {
-                                    if (seen_gen[t] & !0xFF) != gen_tag {
+                                    if (seen_gen[t] & !0xFF) != gen_tag
+                                        && !(t > start_pc
+                                            && classify_cold_block(
+                                                text,
+                                                n,
+                                                t,
+                                                disable_lddw,
+                                                static_syscalls,
+                                                abort_hash,
+                                                panic_hash,
+                                            ) == ColdBlockKind::Panic)
+                                    {
                                         seen_gen[t] = gen_tag;
                                         if o16 < 0 && t > b_start && t <= cur {
                                             queue.push_front((t, call_depth, is_uncond));
@@ -22135,12 +22316,34 @@ impl LazySbpfArena {
                             None
                         };
                         if sw_mode {
-                            if next_pc < win_end && (seen_gen[next_pc] & !0xFF) != gen_tag {
+                            if next_pc < win_end
+                                && (seen_gen[next_pc] & !0xFF) != gen_tag
+                                && classify_cold_block(
+                                    text,
+                                    n,
+                                    next_pc,
+                                    disable_lddw,
+                                    static_syscalls,
+                                    abort_hash,
+                                    panic_hash,
+                                ) != ColdBlockKind::Panic
+                            {
                                 seen_gen[next_pc] = gen_tag;
                                 queue.push_front((next_pc, call_depth, false));
                             }
                             if let Some(t) = tgt_in {
-                                if (seen_gen[t] & !0xFF) != gen_tag {
+                                if (seen_gen[t] & !0xFF) != gen_tag
+                                    && !(t > start_pc
+                                        && classify_cold_block(
+                                            text,
+                                            n,
+                                            t,
+                                            disable_lddw,
+                                            static_syscalls,
+                                            abort_hash,
+                                            panic_hash,
+                                        ) == ColdBlockKind::Panic)
+                                {
                                     seen_gen[t] = gen_tag;
                                     if o16 < 0 && t > b_start && t <= cur {
                                         queue.push_front((t, call_depth, is_uncond));
@@ -23665,15 +23868,35 @@ impl SbpfCompiledProgram {
         lookup_syscall: &dyn Fn(u32) -> bool,
         lookup_internal: &dyn Fn(u32) -> Option<usize>,
     ) -> Result<Self, SbpfCompileError> {
+        Self::compile_owned_with_mode(
+            cfg,
+            text.to_vec().into_boxed_slice(),
+            entry_pc,
+            lazy,
+            lookup_syscall,
+            lookup_internal,
+        )
+    }
+
+    /// Pass 43A: Zero-copy owned-text compilation (moves `text` directly into `owned_text`
+    /// without cloning `.text` on cold load!).
+    pub fn compile_owned_with_mode(
+        cfg: SbpfCompileConfig,
+        text: Box<[u8]>,
+        entry_pc: usize,
+        lazy: bool,
+        lookup_syscall: &dyn Fn(u32) -> bool,
+        lookup_internal: &dyn Fn(u32) -> Option<usize>,
+    ) -> Result<Self, SbpfCompileError> {
         let mut prog = Self::compile_borrowed_with_mode(
             cfg,
-            text,
+            &text,
             entry_pc,
             lazy,
             lookup_syscall,
             lookup_internal,
         )?;
-        prog.owned_text = Some(text.to_vec().into_boxed_slice());
+        prog.owned_text = Some(text);
         Ok(prog)
     }
 

@@ -257,25 +257,26 @@ fn known_syscall_hashes() -> HashSet<u32> {
     .collect()
 }
 
-fn prepare_sbpf_text(elf: &LoadedElf, syscalls: &HashSet<u32>) -> (Vec<u8>, HashMap<u32, usize>) {
-    let mut text = elf.text.clone();
+fn prepare_sbpf_text(elf: &mut LoadedElf, syscalls: &HashSet<u32>) -> (Vec<u8>, HashMap<u32, usize>) {
+    let mut text = std::mem::take(&mut elf.text);
     let mut internal_targets = HashMap::new();
     if elf.version.static_syscalls() {
         return (text, internal_targets);
     }
     let n = text.len() / 8;
+    let disable_lddw = elf.version.disable_lddw();
     let mut pc = 0usize;
     while pc < n {
         let off = pc * 8;
         let opc = text[off];
-        if opc == 0x18 && !elf.version.disable_lddw() {
+        if opc == 0x18 && !disable_lddw {
             pc += 2;
             continue;
         }
         if opc == 0x85 {
             let src = text[off + 1] >> 4;
-            let imm_s = i32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
             if src == 1 {
+                let imm_s = i32::from_le_bytes(text[off + 4..off + 8].try_into().unwrap());
                 let target_pc = ((pc as isize) + 1 + (imm_s as isize)) as usize;
                 let mut h = 0x9E37_79B9u32 ^ ((target_pc as u32).wrapping_mul(0x85EB_CA6B));
                 while syscalls.contains(&h)
@@ -526,11 +527,11 @@ impl ReplayEngine {
         }
 
         for (pid, elf_bytes) in all_elfs {
-            let elf = match parse_elf(elf_bytes) {
+            let mut elf = match parse_elf(elf_bytes) {
                 Ok(e) => e,
                 Err(_) => continue,
             };
-            let (text, internal_targets) = prepare_sbpf_text(&elf, &syscalls);
+            let (text, internal_targets) = prepare_sbpf_text(&mut elf, &syscalls);
             let cfg = SbpfCompileConfig {
                 version: elf.version,
                 text_vaddr: elf.text_vaddr,
@@ -538,7 +539,7 @@ impl ReplayEngine {
                 stack_frame_size: STACK_FRAME_SIZE,
                 ..SbpfCompileConfig::default()
             };
-            let compiled = SbpfCompiledProgram::compile_with_mode(
+            let compiled = SbpfCompiledProgram::compile_borrowed_with_mode(
                 cfg,
                 &text,
                 elf.entry_pc,

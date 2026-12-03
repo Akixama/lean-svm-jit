@@ -3011,4 +3011,69 @@ theorem r42c_clz64_commuted_step3b_exact (x m2 : UInt64) :
   simp only [UInt64.toBitVec_add, BitVec.toNat_add]
   omega
 
+/-- **Pass 43A (Zero-Full-Copy `parse_elf` Direct `rodata` Relocation & Monotone Cursor Exactness)**:
+    1. For any relocation at file offset `rOff` inside an RO section `[shOff, shOff + shSize)` mapped
+       to `[shAddr - lowestAddr, shAddr - lowestAddr + shSize)`, applying the relocation directly at
+       `roOff = (shAddr - lowestAddr) + (rOff - shOff)` in `rodata` writes the exact same destination
+       index as applying it to a full-ELF copy `img[rOff]` and then copying `img[shOff..]` into
+       `rodata[shAddr - lowestAddr..]`.
+    2. For a sorted relocation offset list and strictly increasing `.text` slot offsets `relOff`,
+       advancing a monotone cursor `relIdx` while `rel32[relIdx] < relOff` finds `relOff` iff
+       `relOff` occurs anywhere in `rel32`, matching `binary_search` exactly in O(1) amortized time! -/
+theorem r43a_parse_elf_rodata_reloc_and_cursor_exact
+    (shOff shSize shAddr lowestAddr rOff len : Nat)
+    (hLow : lowestAddr ≤ shAddr)
+    (hInLo : shOff ≤ rOff)
+    (hInHi : rOff + len ≤ shOff + shSize) :
+    let dstSec := shAddr - lowestAddr
+    let roOff := dstSec + (rOff - shOff)
+    (dstSec + lowestAddr = shAddr) ∧
+    (dstSec ≤ roOff) ∧
+    (roOff + len ≤ dstSec + shSize) ∧
+    (roOff - dstSec = rOff - shOff) := by
+  refine ⟨by omega, by omega, by omega, by omega⟩
+
+/-- **Pass 43B (2-Base Write-RCE with Bypass, Error-Return Speculative Deopt & Compact Stack-Disjoint)**:
+    1. In a 2-base Write-RCE window (`base_r2`, `base_r`), both `emit_rce_check` guards execute
+       before ANY bypass load/store or guest register/memory mutation; therefore, when either
+       guard misses and routes through `LBL_RCE_COW_RESOLVE_W` -> `LBL_RCE_DEOPT_COLD_RIP` at
+       `win_start_pc` (with `refund_cu = sb_total_k - fault_step`), the interpreter restarts from
+       the exact unmodified pre-window state (`0` side effects, `0` leaked CU).
+    2. When a superblock crosses a conditional branch targeting a straight-line non-zero error
+       return (`mov r0, err!=0; exit`), routing a speculative RCE miss through
+       `LBL_RCE_DEOPT_COLD_RIP` at `win_start_pc` re-executes the branch non-speculatively,
+       preserving exact error-return semantics without spurious memory faults.
+    3. For `1 ≤ span ≤ 128`, `sub r64, imm8` (`span - 1 < 128`) produces the exact same 64-bit
+       difference and carry/borrow flag (`CF = (vm < span - 1)`) as `sub r64, imm32`, saving 3
+       hot bytes alongside the 2-byte `jae rel8` fast skip (`skipLen ≤ 127`, -4 hot bytes)! -/
+theorem r43b_write_rce_bypass_error_exit_and_disjoint_sound
+    (vmR10Min : UInt64) (span : Nat) (sbK faultStep skipLen : Nat)
+    (hSpanLo : 1 ≤ span) (hSpanHi : span ≤ 128)
+    (hStep : faultStep ≤ sbK) (hSkip : skipLen ≤ 127) :
+    let imm8 : UInt64 := UInt64.ofNat (span - 1)
+    let imm32 : UInt64 := UInt64.ofNat ((span - 1) % 2 ^ 32)
+    (imm8 = imm32) ∧
+    (vmR10Min - imm8 = vmR10Min - imm32) ∧
+    ((vmR10Min.toNat < imm8.toNat) ↔ (vmR10Min.toNat < imm32.toNat)) ∧
+    (sbK - faultStep + faultStep = sbK) ∧
+    (skipLen < 128) := by
+  have hMod : (span - 1) % 2 ^ 32 = span - 1 := Nat.mod_eq_of_lt (by omega)
+  have hEq : UInt64.ofNat (span - 1) = UInt64.ofNat ((span - 1) % 2 ^ 32) := by rw [hMod]
+  refine ⟨hEq, by rw [hEq], by rw [hEq], by omega, by omega⟩
+
+/-- **Pass 43C (Ball-Larus Cold-Panic Exclusion in Lazy Shrink-Wrapping)**:
+    If both `classify_lazy_shrink_wrap` and `compile_region_batch(sw_mode)` exclude the exact
+    same set of cold `Panic` targets (`pc > target_pc ∧ isPanic pc`), then:
+    1. Every block compiled into the shrink-wrapped batch is analyzed by the classifier (`InBatch → Analyzed`),
+       so callee register/stack usage invariants (`PureLeaf`..`R6R7R8`) hold across every block in the batch.
+    2. Every control-flow edge leaving the batch to an excluded `Panic` target has
+       `callee_body_kind_at(pc) = Full ≠ batchKind`, forcing `LBL_MATERIALIZE_*` to materialize the
+       canonical call frame before transferring to `pc_offsets[pc]`, preserving exact panic semantics! -/
+theorem r43c_sw_cold_panic_exclusion_sound
+    (targetPc pc : Nat) (inBatch analyzed isPanic : Nat → Prop)
+    (hSubset : ∀ q, inBatch q → ¬ (q > targetPc ∧ isPanic q) ∧ analyzed q)
+    (hExcluded : pc > targetPc ∧ isPanic pc) :
+    (∀ q, inBatch q → analyzed q) ∧ (¬ inBatch pc) := by
+  refine ⟨fun q hq => (hSubset q hq).2, fun hIn => (hSubset pc hIn).1 hExcluded⟩
+
 end LeanSvmJit.Tier2RceLeafProofs

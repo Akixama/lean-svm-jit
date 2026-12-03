@@ -822,48 +822,120 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
             return Err(VerifyError::InvalidElf("invalid .text section size".into()));
         }
 
-        let mut img = elf.to_vec();
+        // Pass 43A: Build contiguous `rodata` directly from `elf` (eliminates the full-ELF
+        // `elf.to_vec()` clone AND full-buffer `vec![0u8; ro_len]` pre-zeroing!), apply all
+        // `.rel.dyn` relocations directly in-place on `rodata`, and slice `.text` out once.
+        ro_sections.sort_by_key(|sh| sh.sh_addr);
+        let mut lowest_addr = usize::MAX;
+        let mut highest_addr = 0usize;
+        for sh in &ro_sections {
+            let a = sh.sh_addr as usize;
+            lowest_addr = lowest_addr.min(a);
+            highest_addr = highest_addr.max(a.saturating_add(sh.sh_size));
+        }
+        let ro_len = highest_addr.saturating_sub(lowest_addr);
+        let mut rodata = Vec::with_capacity(ro_len);
+        for sh in &ro_sections {
+            if sh.sh_size == 0 {
+                continue;
+            }
+            let dst = (sh.sh_addr as usize) - lowest_addr;
+            if dst > rodata.len() {
+                rodata.resize(dst, 0);
+            }
+            if dst == rodata.len() {
+                rodata.extend_from_slice(&elf[sh.sh_offset..sh.sh_offset + sh.sh_size]);
+            } else {
+                let end = dst + sh.sh_size;
+                if end > rodata.len() {
+                    rodata.resize(end, 0);
+                }
+                rodata[dst..end]
+                    .copy_from_slice(&elf[sh.sh_offset..sh.sh_offset + sh.sh_size]);
+            }
+        }
+        if rodata.len() < ro_len {
+            rodata.resize(ro_len, 0);
+        }
+
         let text_off = text_sh.sh_offset;
         let text_end = text_off + text_sh.sh_size;
+        let text_ro_off = (text_sh.sh_addr as usize) - lowest_addr;
         let num_slots = text_sh.sh_size / 8;
 
-        // Collect all offsets patched by R_BPF_64_32 so we don't treat relocated syscall slots as PC-relative calls
+        let map_file_off_to_ro = |r_offset: usize, len: usize| -> Option<usize> {
+            if r_offset >= text_off && r_offset.saturating_add(len) <= text_end {
+                return Some(text_ro_off + (r_offset - text_off));
+            }
+            for sh in &ro_sections {
+                if r_offset >= sh.sh_offset
+                    && r_offset.saturating_add(len) <= sh.sh_offset.saturating_add(sh.sh_size)
+                {
+                    return Some((sh.sh_addr as usize - lowest_addr) + (r_offset - sh.sh_offset));
+                }
+            }
+            None
+        };
+
+        // Collect `.text` offsets patched by R_BPF_64_32 so we don't treat relocated syscall slots as PC-relative calls.
         let mut rel32_offsets: Vec<usize> = Vec::new();
         if let Some(rel) = reldyn_sh {
             let n_rel = rel.sh_size / 16;
             for i in 0..n_rel {
                 let p = rel.sh_offset + i * 16;
-                let r_offset = read_u64_le(elf, p) as usize;
                 let r_info = read_u64_le(elf, p + 8);
                 if (r_info as u32) == 10 {
-                    rel32_offsets.push(r_offset);
+                    let r_offset = read_u64_le(elf, p) as usize;
+                    if r_offset >= text_off && r_offset < text_end {
+                        rel32_offsets.push(r_offset - text_off);
+                    }
                 }
             }
         }
-        rel32_offsets.sort_unstable();
+        if !rel32_offsets.is_sorted() {
+            rel32_offsets.sort_unstable();
+        }
 
         // 1. Pre-pass: resolve v0..v2 PC-relative internal calls (`opc == 0x85, src == 0, imm != -1`,
         //    not an R_BPF_64_32 syscall reloc) by tagging `src = 1` so our decoder produces `CallImm`!
+        //    Uses O(1) amortized monotone cursor over `rel32_offsets` + fast `opc == 0x85` filter.
         if !ver.static_syscalls() {
+            let text_mut = &mut rodata[text_ro_off..text_ro_off + text_sh.sh_size];
+            let mut rel_idx = 0usize;
+            let rel_len = rel32_offsets.len();
             for pc in 0..num_slots {
-                let off = text_off + pc * 8;
-                let opc = img[off];
-                let regs = img[off + 1];
-                let src = (regs >> 4) & 0x0F;
-                let imm = read_u32_le(&img, off + 4) as i32;
-                if opc == 0x85 && src == 0 && imm != -1 && rel32_offsets.binary_search(&off).is_err() {
-                    let tgt = (pc as isize) + 1 + (imm as isize);
-                    if tgt < 0 || (tgt as usize) >= num_slots {
-                        return Err(VerifyError::CallOutOfBounds(pc, tgt));
-                    }
-                    img[off + 1] = (regs & 0x0F) | 0x10; // tag as resolved internal CallImm
+                let rel_off = pc * 8;
+                if text_mut[rel_off] != 0x85 {
+                    continue;
                 }
+                let regs = text_mut[rel_off + 1];
+                if (regs & 0xF0) != 0 {
+                    continue;
+                }
+                let imm = read_u32_le(text_mut, rel_off + 4) as i32;
+                if imm == -1 {
+                    continue;
+                }
+                while rel_idx < rel_len && rel32_offsets[rel_idx] < rel_off {
+                    rel_idx += 1;
+                }
+                if rel_idx < rel_len && rel32_offsets[rel_idx] == rel_off {
+                    continue;
+                }
+                let tgt = (pc as isize) + 1 + (imm as isize);
+                if tgt < 0 || (tgt as usize) >= num_slots {
+                    return Err(VerifyError::CallOutOfBounds(pc, tgt));
+                }
+                text_mut[rel_off + 1] = (regs & 0x0F) | 0x10; // tag as resolved internal CallImm
             }
         }
 
-        // 2. Apply all `.rel.dyn` dynamic relocations (exact `solana-sbpf 0.26.0` semantics!)
+        // 2. Apply all `.rel.dyn` dynamic relocations directly in-place on `rodata`
+        //    (exact `solana-sbpf 0.26.0` semantics + 64-entry direct-mapped `r_sym` cache!).
         if let Some(rel) = reldyn_sh {
             let n_rel = rel.sh_size / 16;
+            let mut sym_cache = [(u32::MAX, 0u32, false); 64];
+            let dynstr_bytes = dynstr_sh.map(|dstr| &elf[dstr.sh_offset..dstr.sh_offset + dstr.sh_size]);
             for i in 0..n_rel {
                 let p = rel.sh_offset + i * 16;
                 let r_offset = read_u64_le(elf, p) as usize;
@@ -879,75 +951,94 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
                             return Err(VerifyError::InvalidElf("R_BPF_64_64 without .dynsym".into()));
                         };
                         let sym_off = ds.sh_offset + r_sym * 24;
-                        if sym_off + 24 > elf.len() || r_offset + 16 > img.len() {
+                        if sym_off + 24 > elf.len() || r_offset.saturating_add(16) > elf.len() {
                             return Err(VerifyError::InvalidElf("R_BPF_64_64 out of bounds".into()));
                         }
-                        let st_value = read_u64_le(elf, sym_off + 8);
-                        let refd_addr = read_u32_le(&img, r_offset + 4) as u64;
-                        let mut addr = st_value.saturating_add(refd_addr);
-                        if addr < 0x1_0000_0000 {
-                            addr = addr.saturating_add(0x1_0000_0000);
+                        if let Some(ro_off) = map_file_off_to_ro(r_offset, 16) {
+                            let st_value = read_u64_le(elf, sym_off + 8);
+                            let refd_addr = read_u32_le(&rodata, ro_off + 4) as u64;
+                            let mut addr = st_value.saturating_add(refd_addr);
+                            if addr < 0x1_0000_0000 {
+                                addr = addr.saturating_add(0x1_0000_0000);
+                            }
+                            rodata[ro_off + 4..ro_off + 8]
+                                .copy_from_slice(&((addr & 0xFFFF_FFFF) as u32).to_le_bytes());
+                            rodata[ro_off + 12..ro_off + 16]
+                                .copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
                         }
-                        img[r_offset + 4..r_offset + 8]
-                            .copy_from_slice(&((addr & 0xFFFF_FFFF) as u32).to_le_bytes());
-                        img[r_offset + 12..r_offset + 16]
-                            .copy_from_slice(&((addr >> 32) as u32).to_le_bytes());
                     }
                     8 => {
                         // R_BPF_64_RELATIVE: inside `.text` (split LDDW) or `.rodata`/`.data.rel.ro` (64-bit ptr)
                         if r_offset >= text_off && r_offset < text_end {
-                            if r_offset + 16 > img.len() {
+                            if r_offset.saturating_add(16) > elf.len() {
                                 return Err(VerifyError::InvalidElf("R_BPF_64_RELATIVE text OOB".into()));
                             }
-                            let va_low = read_u32_le(&img, r_offset + 4) as u64;
-                            let va_high = read_u32_le(&img, r_offset + 12) as u64;
-                            let mut refd = (va_high << 32) | va_low;
-                            if refd < 0x1_0000_0000 {
-                                refd = refd.saturating_add(0x1_0000_0000);
+                            if let Some(ro_off) = map_file_off_to_ro(r_offset, 16) {
+                                let va_low = read_u32_le(&rodata, ro_off + 4) as u64;
+                                let va_high = read_u32_le(&rodata, ro_off + 12) as u64;
+                                let mut refd = (va_high << 32) | va_low;
+                                if refd < 0x1_0000_0000 {
+                                    refd = refd.saturating_add(0x1_0000_0000);
+                                }
+                                rodata[ro_off + 4..ro_off + 8]
+                                    .copy_from_slice(&((refd & 0xFFFF_FFFF) as u32).to_le_bytes());
+                                rodata[ro_off + 12..ro_off + 16]
+                                    .copy_from_slice(&((refd >> 32) as u32).to_le_bytes());
                             }
-                            img[r_offset + 4..r_offset + 8]
-                                .copy_from_slice(&((refd & 0xFFFF_FFFF) as u32).to_le_bytes());
-                            img[r_offset + 12..r_offset + 16]
-                                .copy_from_slice(&((refd >> 32) as u32).to_le_bytes());
                         } else {
-                            if r_offset + 8 > img.len() {
+                            if r_offset.saturating_add(8) > elf.len() {
                                 return Err(VerifyError::InvalidElf("R_BPF_64_RELATIVE data OOB".into()));
                             }
-                            let refd_lo = read_u32_le(&img, r_offset + 4) as u64;
-                            let addr = 0x1_0000_0000u64.saturating_add(refd_lo);
-                            img[r_offset..r_offset + 8].copy_from_slice(&addr.to_le_bytes());
+                            if let Some(ro_off) = map_file_off_to_ro(r_offset, 8) {
+                                let refd_lo = read_u32_le(&rodata, ro_off + 4) as u64;
+                                let addr = 0x1_0000_0000u64.saturating_add(refd_lo);
+                                rodata[ro_off..ro_off + 8].copy_from_slice(&addr.to_le_bytes());
+                            }
                         }
                     }
                     10 => {
                         // R_BPF_64_32: call target (defined function in `.text` OR external syscall hash)
-                        let (Some(ds), Some(dstr)) = (dynsym_sh, dynstr_sh) else {
+                        let (Some(ds), Some(dstr_bytes)) = (dynsym_sh, dynstr_bytes) else {
                             return Err(VerifyError::InvalidElf("R_BPF_64_32 without .dynsym/.dynstr".into()));
                         };
                         let sym_off = ds.sh_offset + r_sym * 24;
-                        if sym_off + 24 > elf.len() || r_offset + 8 > img.len() {
+                        if sym_off + 24 > elf.len() || r_offset.saturating_add(8) > elf.len() {
                             return Err(VerifyError::InvalidElf("R_BPF_64_32 out of bounds".into()));
                         }
-                        let st_name = read_u32_le(elf, sym_off) as usize;
-                        let st_info = elf[sym_off + 4];
-                        let st_value = read_u64_le(elf, sym_off + 8);
-                        let dynstr_bytes = &elf[dstr.sh_offset..dstr.sh_offset + dstr.sh_size];
-                        let name = read_cstr(dynstr_bytes, st_name).unwrap_or(b"");
-
-                        let is_func = (st_info & 0x0F) == 2;
-                        if is_func && st_value != 0 && st_value >= text_sh.sh_addr
-                            && st_value < text_sh.sh_addr + text_sh.sh_size as u64
-                        {
-                            // Defined internal BPF-to-BPF function call
-                            let target_pc = ((st_value - text_sh.sh_addr) as usize) / 8;
-                            let pc = (r_offset - text_off) / 8;
-                            let rel_imm = (target_pc as isize - pc as isize - 1) as i32;
-                            img[r_offset + 1] = (img[r_offset + 1] & 0x0F) | 0x10; // src = 1 -> CallImm
-                            img[r_offset + 4..r_offset + 8].copy_from_slice(&rel_imm.to_le_bytes());
+                        let slot = r_sym & 63;
+                        let (val, is_internal) = if r_sym < u32::MAX as usize && sym_cache[slot].0 == r_sym as u32 {
+                            (sym_cache[slot].1, sym_cache[slot].2)
                         } else {
-                            // External Solana syscall: write Murmur3-32(name)
-                            let hash = crate::crypto::murmur3_32(name);
-                            img[r_offset + 1] &= 0x0F; // src = 0 -> CallSyscall
-                            img[r_offset + 4..r_offset + 8].copy_from_slice(&hash.to_le_bytes());
+                            let st_name = read_u32_le(elf, sym_off) as usize;
+                            let st_info = elf[sym_off + 4];
+                            let st_value = read_u64_le(elf, sym_off + 8);
+                            let is_func = (st_info & 0x0F) == 2;
+                            let res = if is_func
+                                && st_value != 0
+                                && st_value >= text_sh.sh_addr
+                                && st_value < text_sh.sh_addr + text_sh.sh_size as u64
+                            {
+                                let target_pc = ((st_value - text_sh.sh_addr) as usize) / 8;
+                                (target_pc as u32, true)
+                            } else {
+                                let name = read_cstr(dstr_bytes, st_name).unwrap_or(b"");
+                                (crate::crypto::murmur3_32(name), false)
+                            };
+                            if r_sym < u32::MAX as usize {
+                                sym_cache[slot] = (r_sym as u32, res.0, res.1);
+                            }
+                            res
+                        };
+                        if let Some(ro_off) = map_file_off_to_ro(r_offset, 8) {
+                            if is_internal {
+                                let pc = (r_offset - text_off) / 8;
+                                let rel_imm = (val as isize - pc as isize - 1) as i32;
+                                rodata[ro_off + 1] = (rodata[ro_off + 1] & 0x0F) | 0x10; // src = 1 -> CallImm
+                                rodata[ro_off + 4..ro_off + 8].copy_from_slice(&rel_imm.to_le_bytes());
+                            } else {
+                                rodata[ro_off + 1] &= 0x0F; // src = 0 -> CallSyscall
+                                rodata[ro_off + 4..ro_off + 8].copy_from_slice(&val.to_le_bytes());
+                            }
                         }
                     }
                     other => {
@@ -959,29 +1050,13 @@ pub fn parse_elf(elf: &[u8]) -> Result<LoadedElf, VerifyError> {
             }
         }
 
-        // 3. Build contiguous read-only image spanning `.text`, `.rodata`, `.data.rel.ro`, `.eh_frame`
-        let mut lowest_addr = usize::MAX;
-        let mut highest_addr = 0usize;
-        for sh in &ro_sections {
-            let a = sh.sh_addr as usize;
-            lowest_addr = lowest_addr.min(a);
-            highest_addr = highest_addr.max(a.saturating_add(sh.sh_size));
-        }
-        let ro_len = highest_addr.saturating_sub(lowest_addr);
-        let mut rodata = vec![0u8; ro_len];
-        for sh in &ro_sections {
-            if sh.sh_size > 0 {
-                let dst = (sh.sh_addr as usize) - lowest_addr;
-                rodata[dst..dst + sh.sh_size]
-                    .copy_from_slice(&img[sh.sh_offset..sh.sh_offset + sh.sh_size]);
-            }
-        }
+        // 3. Extract relocated `.text` slice from `rodata` (single copy instead of 3!).
         let rodata_vaddr = if (lowest_addr as u64) >= 0x1_0000_0000 {
             lowest_addr as u64
         } else {
             0x1_0000_0000u64.saturating_add(lowest_addr as u64)
         };
-        let text = img[text_off..text_end].to_vec();
+        let text = rodata[text_ro_off..text_ro_off + text_sh.sh_size].to_vec();
         let text_vaddr = if text_sh.sh_addr >= 0x1_0000_0000 {
             text_sh.sh_addr
         } else {

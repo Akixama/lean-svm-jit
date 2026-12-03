@@ -62,6 +62,20 @@ pub const CTX_FIXED_FAST_HPTR8_OFF: i32 = 7808;
 pub const CTX_FIXED_FAST_RLEN16_OFF: i32 = 7840;
 pub const CTX_FIXED_FAST_WLEN16_OFF: i32 = 7872;
 pub const CTX_FIXED_FAST_HPTR16_OFF: i32 = 7904;
+/// Pass 32A: Pre-shifted flat SIB-`*8` fast-path tables for `span_m1 ∈ {3, 23, 31, 39}`
+/// (`LBL_MEM_{R,W}_4` and `LBL_RCE_{R,W}_{3,23,31,39}`, dropping 10 → 9 insns on fixed hits!).
+pub const CTX_FIXED_FAST_RLEN4_OFF: i32 = 7936;
+pub const CTX_FIXED_FAST_WLEN4_OFF: i32 = 7968;
+pub const CTX_FIXED_FAST_HPTR4_OFF: i32 = 8000;
+pub const CTX_FIXED_FAST_RLEN24_OFF: i32 = 8032;
+pub const CTX_FIXED_FAST_WLEN24_OFF: i32 = 8064;
+pub const CTX_FIXED_FAST_HPTR24_OFF: i32 = 8096;
+pub const CTX_FIXED_FAST_RLEN32_OFF: i32 = 8128;
+pub const CTX_FIXED_FAST_WLEN32_OFF: i32 = 8160;
+pub const CTX_FIXED_FAST_HPTR32_OFF: i32 = 8192;
+pub const CTX_FIXED_FAST_RLEN40_OFF: i32 = 8224;
+pub const CTX_FIXED_FAST_WLEN40_OFF: i32 = 8256;
+pub const CTX_FIXED_FAST_HPTR40_OFF: i32 = 8288;
 
 pub const TLB_SIZE: usize = 64;
 pub const TLB_MASK: i32 = (TLB_SIZE as i32) - 1;
@@ -196,6 +210,19 @@ pub struct SbpfJitContext {
     pub fixed_fast_rlen16: [u64; 4],      // offset 7840..7872 (read_len.saturating_sub(15))
     pub fixed_fast_wlen16: [u64; 4],      // offset 7872..7904 (write_len.saturating_sub(15))
     pub fixed_fast_hptr16: [u64; 4],      // offset 7904..7936 (host_ptr.wrapping_add(15))
+    /// Pass 32A: Pre-shifted flat SIB-`*8` fast-path tables for `span_m1 ∈ {3, 23, 31, 39}`.
+    pub fixed_fast_rlen4: [u64; 4],       // offset 7936..7968 (read_len.saturating_sub(3))
+    pub fixed_fast_wlen4: [u64; 4],       // offset 7968..8000 (write_len.saturating_sub(3))
+    pub fixed_fast_hptr4: [u64; 4],       // offset 8000..8032 (host_ptr.wrapping_add(3))
+    pub fixed_fast_rlen24: [u64; 4],      // offset 8032..8064 (read_len.saturating_sub(23))
+    pub fixed_fast_wlen24: [u64; 4],      // offset 8064..8096 (write_len.saturating_sub(23))
+    pub fixed_fast_hptr24: [u64; 4],      // offset 8096..8128 (host_ptr.wrapping_add(23))
+    pub fixed_fast_rlen32: [u64; 4],      // offset 8128..8160 (read_len.saturating_sub(31))
+    pub fixed_fast_wlen32: [u64; 4],      // offset 8160..8192 (write_len.saturating_sub(31))
+    pub fixed_fast_hptr32: [u64; 4],      // offset 8192..8224 (host_ptr.wrapping_add(31))
+    pub fixed_fast_rlen40: [u64; 4],      // offset 8224..8256 (read_len.saturating_sub(39))
+    pub fixed_fast_wlen40: [u64; 4],      // offset 8256..8288 (write_len.saturating_sub(39))
+    pub fixed_fast_hptr40: [u64; 4],      // offset 8288..8320 (host_ptr.wrapping_add(39))
 }
 
 impl SbpfJitContext {
@@ -229,6 +256,18 @@ impl SbpfJitContext {
                 self.fixed_fast_rlen16[s] = e.read_len.saturating_sub(15);
                 self.fixed_fast_wlen16[s] = e.write_len.saturating_sub(15);
                 self.fixed_fast_hptr16[s] = e.host_ptr.wrapping_add(15);
+                self.fixed_fast_rlen4[s] = e.read_len.saturating_sub(3);
+                self.fixed_fast_wlen4[s] = e.write_len.saturating_sub(3);
+                self.fixed_fast_hptr4[s] = e.host_ptr.wrapping_add(3);
+                self.fixed_fast_rlen24[s] = e.read_len.saturating_sub(23);
+                self.fixed_fast_wlen24[s] = e.write_len.saturating_sub(23);
+                self.fixed_fast_hptr24[s] = e.host_ptr.wrapping_add(23);
+                self.fixed_fast_rlen32[s] = e.read_len.saturating_sub(31);
+                self.fixed_fast_wlen32[s] = e.write_len.saturating_sub(31);
+                self.fixed_fast_hptr32[s] = e.host_ptr.wrapping_add(31);
+                self.fixed_fast_rlen40[s] = e.read_len.saturating_sub(39);
+                self.fixed_fast_wlen40[s] = e.write_len.saturating_sub(39);
+                self.fixed_fast_hptr40[s] = e.host_ptr.wrapping_add(39);
             } else {
                 self.fixed_fast_rlen[s] = 0;
                 self.fixed_fast_wlen[s] = 0;
@@ -239,6 +278,18 @@ impl SbpfJitContext {
                 self.fixed_fast_rlen16[s] = 0;
                 self.fixed_fast_wlen16[s] = 0;
                 self.fixed_fast_hptr16[s] = 0;
+                self.fixed_fast_rlen4[s] = 0;
+                self.fixed_fast_wlen4[s] = 0;
+                self.fixed_fast_hptr4[s] = 0;
+                self.fixed_fast_rlen24[s] = 0;
+                self.fixed_fast_wlen24[s] = 0;
+                self.fixed_fast_hptr24[s] = 0;
+                self.fixed_fast_rlen32[s] = 0;
+                self.fixed_fast_wlen32[s] = 0;
+                self.fixed_fast_hptr32[s] = 0;
+                self.fixed_fast_rlen40[s] = 0;
+                self.fixed_fast_wlen40[s] = 0;
+                self.fixed_fast_hptr40[s] = 0;
             }
         }
     }
@@ -281,6 +332,18 @@ impl Default for SbpfJitContext {
             fixed_fast_rlen16: [0; 4],
             fixed_fast_wlen16: [0; 4],
             fixed_fast_hptr16: [0; 4],
+            fixed_fast_rlen4: [0; 4],
+            fixed_fast_wlen4: [0; 4],
+            fixed_fast_hptr4: [0; 4],
+            fixed_fast_rlen24: [0; 4],
+            fixed_fast_wlen24: [0; 4],
+            fixed_fast_hptr24: [0; 4],
+            fixed_fast_rlen32: [0; 4],
+            fixed_fast_wlen32: [0; 4],
+            fixed_fast_hptr32: [0; 4],
+            fixed_fast_rlen40: [0; 4],
+            fixed_fast_wlen40: [0; 4],
+            fixed_fast_hptr40: [0; 4],
         }
     }
 }
@@ -448,14 +511,17 @@ const LBL_RCE_RESOLVE_CONST_R: u32 = 82;
 const LBL_RCE_RESOLVE_CONST_W: u32 = 83;
 const NUM_GLOBAL_LBLS: usize = 84;
 
-/// Pass 29B: Lazy shrink-wrap code packed into bits `[24..32)` of `Rax` on `LBL_DISPATCH_SW`
-/// (`0` = canonical `Full`, `1..=6` = `CalleeFrameKind`, `7` = `FullInternal` guaranteed `depth >= 1`).
+/// Pass 29B/32C: Lazy shrink-wrap code packed into bits `[24..32)` of `Rdx` on `LBL_DISPATCH_SW`
+/// (`0` = canonical `Full`, `1..=6` = `CalleeFrameKind`, `7` = `FullInternal` guaranteed `depth >= 1`,
+/// `8` = `PureLeafSuperblock` 0-push hot entry with `ret_pc` in `Rax`!).
 const SW_CODE_FULL_INTERNAL: u8 = 7;
+const SW_CODE_PURE_LEAF_SB: u8 = 8;
 
 #[inline(always)]
 fn sw_code_to_body_kind(sw: u8) -> CalleeFrameKind {
     match sw {
         1..=6 => CalleeFrameKind::from_u8(sw),
+        SW_CODE_PURE_LEAF_SB => CalleeFrameKind::PureLeaf,
         _ => CalleeFrameKind::Full,
     }
 }
@@ -1869,6 +1935,7 @@ impl FastEmitter {
             // `LBL_MATERIALIZE_*` before leaving!). Outside `cold_emit_mode`, any non-absorbed
             // leader in this shrink-wrapped batch shares `self.callee_body_kind`.
             if !self.cold_emit_mode
+                && !self.pure_leaf_zero_push
                 && pc < self.num_slots
                 && !self.lazy_seen_gen.is_null()
                 && unsafe {
@@ -4895,17 +4962,22 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     e.define_hot(lbl);
     let width_i32 = w.bytes() as i32;
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
-    let fixed_fast_len_off = if width_i32 == 8 {
-        if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF }
-    } else if is_store {
-        CTX_FIXED_FAST_WLEN_OFF
-    } else {
-        CTX_FIXED_FAST_RLEN_OFF
-    };
-    let fixed_fast_hptr_off = if width_i32 == 8 {
-        CTX_FIXED_FAST_HPTR8_OFF
-    } else {
-        CTX_FIXED_FAST_HPTR_OFF
+    let (fixed_fast_len_off, fixed_fast_hptr_off, need_width_add) = match width_i32 {
+        8 => (
+            if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF },
+            CTX_FIXED_FAST_HPTR8_OFF,
+            false,
+        ),
+        4 => (
+            if is_store { CTX_FIXED_FAST_WLEN4_OFF } else { CTX_FIXED_FAST_RLEN4_OFF },
+            CTX_FIXED_FAST_HPTR4_OFF,
+            false,
+        ),
+        _ => (
+            if is_store { CTX_FIXED_FAST_WLEN_OFF } else { CTX_FIXED_FAST_RLEN_OFF },
+            CTX_FIXED_FAST_HPTR_OFF,
+            width_i32 == 2,
+        ),
     };
     let l1_len_off = if is_store { CTX_TLB_OFF + 16 } else { CTX_TLB_OFF + 8 };
     let l2_len_off = if is_store { CTX_SMALL_TLB_OFF + 16 } else { CTX_SMALL_TLB_OFF + 8 };
@@ -4928,7 +5000,7 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     ]);
     e.jcc_hot(Cond::Ae, acct_tlb_lbl);
     e.emit_hot(X64Insn::MovRR32(Reg::Rax, Reg::Rax));
-    if width_i32 == 2 || width_i32 == 4 {
+    if need_width_add {
         e.emit_hot(X64Insn::AddImm64(Reg::Rax, width_i32 - 1));
     }
     e.emit_hot(X64Insn::CmpMemSib8RR64(Reg::R15, Reg::Rdx, fixed_fast_len_off, Reg::Rax));
@@ -4941,7 +5013,7 @@ fn emit_mem_resolve_fast_hot(e: &mut FastEmitter, w: MemWidth, is_store: bool) {
     // Cold restore + exact `fixed_regions[slot]` fallback (handles custom `vaddr != slot << 32`,
     // direct helper unit tests without `sync_fixed_fast`, and OOB/RO faults cleanly).
     e.define_hot(fixed_slow_restore);
-    if width_i32 == 2 || width_i32 == 4 {
+    if need_width_add {
         e.emit_hot(X64Insn::SubImm64(Reg::Rax, width_i32 - 1));
     }
     e.emit_hot_all(&[
@@ -5294,6 +5366,11 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
     e.define_hot(lbl);
     let fixed_len_off = if is_store { CTX_FIXED_REGIONS_OFF + 16 } else { CTX_FIXED_REGIONS_OFF + 8 };
     let (fixed_fast_len_off, fixed_fast_hptr_off, need_span_add) = match span_m1 {
+        3 => (
+            if is_store { CTX_FIXED_FAST_WLEN4_OFF } else { CTX_FIXED_FAST_RLEN4_OFF },
+            CTX_FIXED_FAST_HPTR4_OFF,
+            false,
+        ),
         7 => (
             if is_store { CTX_FIXED_FAST_WLEN8_OFF } else { CTX_FIXED_FAST_RLEN8_OFF },
             CTX_FIXED_FAST_HPTR8_OFF,
@@ -5302,6 +5379,21 @@ fn emit_rce_resolve_span_fast_hot(e: &mut FastEmitter, is_store: bool, span_m1: 
         15 => (
             if is_store { CTX_FIXED_FAST_WLEN16_OFF } else { CTX_FIXED_FAST_RLEN16_OFF },
             CTX_FIXED_FAST_HPTR16_OFF,
+            false,
+        ),
+        23 => (
+            if is_store { CTX_FIXED_FAST_WLEN24_OFF } else { CTX_FIXED_FAST_RLEN24_OFF },
+            CTX_FIXED_FAST_HPTR24_OFF,
+            false,
+        ),
+        31 => (
+            if is_store { CTX_FIXED_FAST_WLEN32_OFF } else { CTX_FIXED_FAST_RLEN32_OFF },
+            CTX_FIXED_FAST_HPTR32_OFF,
+            false,
+        ),
+        39 => (
+            if is_store { CTX_FIXED_FAST_WLEN40_OFF } else { CTX_FIXED_FAST_RLEN40_OFF },
+            CTX_FIXED_FAST_HPTR40_OFF,
             false,
         ),
         _ => (
@@ -6125,10 +6217,79 @@ fn emit_all_helpers_hot(cfg: SbpfCompileConfig, e: &mut FastEmitter, direct_disp
         } else {
             e.jmp_hot(miss);
         }
+        // Pass 29B/32C: `LBL_DISPATCH_SW` receives `enc = target_pc | (sw_code << 24)` in `Rdx`
+        // so `Rax` (`ret_pc` for 0-push `SW_CODE_PURE_LEAF_SB`) stays 100% intact across cold
+        // on-demand compilation AND arena-wrap fallback!
+        let sw_fallback = e.fresh_local();
+        let sw_no_push = e.fresh_local();
         e.define_hot(LBL_DISPATCH_SW);
         if host_r10 {
             e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
         }
+        if direct_dispatch {
+            e.emit_hot_all(&[
+                X64Insn::Load64(Reg::Rcx, Reg::R15, CTX_COMPILE_CB_OFF),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, sw_fallback);
+            // Save caller-saved guest regs (`r0..r5`) + `Rax` (`ret_pc`) + `Rdx` (`enc`).
+            e.emit_hot_all(&[
+                X64Insn::PushReg(Reg::R8),
+                X64Insn::PushReg(Reg::Rdi),
+                X64Insn::PushReg(Reg::Rsi),
+                X64Insn::PushReg(Reg::R9),
+                X64Insn::PushReg(Reg::R10),
+                X64Insn::PushReg(Reg::R11),
+                X64Insn::PushReg(Reg::Rax),
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rsi, Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rdx, Reg::Rsp),
+                X64Insn::AndImm64(Reg::Rsp, -16),
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::PushReg(Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rdi, Reg::R15),
+                X64Insn::CallReg(Reg::Rcx),
+                X64Insn::PopReg(Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rsp, Reg::Rdx),
+                X64Insn::MovRR64(Reg::Rcx, Reg::Rax), // target_entry_ptr (0 on wrap)
+                X64Insn::PopReg(Reg::Rdx),            // enc
+                X64Insn::PopReg(Reg::Rax),            // ret_pc (preserved!)
+                X64Insn::PopReg(Reg::R11),
+                X64Insn::PopReg(Reg::R10),
+                X64Insn::PopReg(Reg::R9),
+                X64Insn::PopReg(Reg::Rsi),
+                X64Insn::PopReg(Reg::Rdi),
+                X64Insn::PopReg(Reg::R8),
+                X64Insn::TestRR64(Reg::Rcx, Reg::Rcx),
+            ]);
+            e.jcc_hot(Cond::E, sw_fallback);
+            e.emit_hot(X64Insn::MovRR64(Reg::Rdx, Reg::Rcx));
+            if host_r10 {
+                e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
+            }
+            e.emit_hot(X64Insn::JmpReg(Reg::Rdx));
+        }
+        e.define_hot(sw_fallback);
+        // If `sw_code == SW_CODE_PURE_LEAF_SB (8)`, materialize the unpushed leaf frame before
+        // returning `EXIT_CODE_CONTINUE` to canonical `pc_offsets[target_pc]`!
+        e.emit_hot_all(&[
+            X64Insn::MovRR64(Reg::Rcx, Reg::Rdx),
+            X64Insn::AndImm64(Reg::Rcx, 0x00FF_FFFF),
+            X64Insn::Store64(Reg::R15, Reg::Rcx, CTX_NEXT_PC_OFF),
+            X64Insn::ShrImm64(Reg::Rdx, 24),
+            X64Insn::CmpImm64(Reg::Rdx, SW_CODE_PURE_LEAF_SB as i32),
+        ]);
+        e.jcc_hot(Cond::Ne, sw_no_push);
+        if host_r10 {
+            e.emit_hot(X64Insn::Load64(Reg::Rcx, Reg::Rbp, HOST_R10_RBP_OFF));
+        }
+        e.call_hot(LBL_PUSH_FRAME_HELPER);
+        if host_r10 {
+            e.emit_hot(X64Insn::Store64(Reg::Rbp, Reg::Rcx, HOST_R10_RBP_OFF));
+        }
+        e.define_hot(sw_no_push);
+        e.jmp_hot(fallback_continue);
+
         e.define_hot(miss);
         // Pass 29B: `CTX_NEXT_PC_OFF` always stores clean 24-bit `target_pc` so `fallback_continue`
         // resumes canonically after `sync_live_frames_after_exec` materializes tagged frames,
@@ -7361,7 +7522,7 @@ fn emit_lazy_sw_call_hot(e: &mut FastEmitter, t: usize, sw_code: u8) {
         e.reserve_hot(16);
         let enc = (t as u32) | ((sw_code as u32) << 24);
         unsafe {
-            e.fast_mov_imm32(Reg::Rax, enc);
+            e.fast_mov_imm32(Reg::Rdx, enc);
         }
         e.call_hot(LBL_DISPATCH_SW);
         return;
@@ -7385,7 +7546,8 @@ fn emit_lazy_sw_call_hot(e: &mut FastEmitter, t: usize, sw_code: u8) {
     let cold_off = e.cold.len() as u32;
     let enc = (t as u32) | ((sw_code as u32) << 24);
     let b = enc.to_le_bytes();
-    e.cold.extend_from_slice(&[0x40, 0xB8, b[0], b[1], b[2], b[3]]);
+    // `mov edx, enc; jmp LBL_DISPATCH_SW` (preserves `Rax` = `ret_pc` for `SW_CODE_PURE_LEAF_SB`!)
+    e.cold.extend_from_slice(&[0xBA, b[0], b[1], b[2], b[3]]);
     e.jmp_cold(LBL_DISPATCH_SW);
     e.reserve_hot(8);
     let patch_off = (e.hot.len() + 1) as u32;
@@ -8015,6 +8177,12 @@ fn classify_lazy_shrink_wrap(
     {
         return None;
     }
+    // Pass 32C: Check straight-line 0-push `PureLeafSuperblock` FIRST (before BFS walks cold panic
+    // side-exits like `BumpAllocator::alloc`'s OOM `sol_panic_`!) because every side-exit from a
+    // `PureLeafSuperblock` materializes a canonical `Full` frame before transferring to `pc_offsets`.
+    if scan_lazy_pure_leaf_sb(cfg, text, num_slots, target_pc).is_some() {
+        return Some(SW_CODE_PURE_LEAF_SB);
+    }
     const SW_WIN: usize = 256;
     const MAX_SW_BLOCKS: usize = 48;
     const MAX_SW_INSNS: usize = 384;
@@ -8292,6 +8460,155 @@ fn classify_lazy_shrink_wrap(
     } else {
         Some(SW_CODE_FULL_INTERNAL) // FullInternal (guaranteed depth >= 1 -> LBL_EXIT_INTERNAL_HELPER)
     }
+}
+
+/// Pass 32C: Zero-alloc straight-line `PureLeafSuperblock` scanner for Lazy `SW_CODE_PURE_LEAF_SB`
+/// (matches Eager's 0-push `PureLeafSuperblock`: e.g., `BumpAllocator::alloc` in Pump.fun / Jup6 / pAMM!).
+/// Returns `Some((sb_end, sb_k, fallthrough_exit))` when `[f_start .. exit_pc]` is a single-entry
+/// straight-line `PureLeaf` superblock (`2 <= sb_k <= 127`, zero `div/mod`, all mem ops constant-fixed
+/// `slot 1..=3`, all non-diamond branches forward side exits `>= sb_end`).
+fn scan_lazy_pure_leaf_sb(
+    cfg: SbpfCompileConfig,
+    text: &[u8],
+    num_slots: usize,
+    f_start: usize,
+) -> Option<(usize, u8, bool)> {
+    let ver = cfg.version;
+    let disable_lddw = ver.disable_lddw();
+    let static_syscalls = ver.static_syscalls();
+    let enable_jmp32 = ver.enable_jmp32();
+    let enable_pqr = ver.enable_pqr();
+    let swap_sub = ver.swap_sub_imm();
+    let rax_lut = if ver.move_mem_classes() {
+        &MEM_RAX_PRESERVE_V2_LUT
+    } else {
+        &MEM_RAX_PRESERVE_V0_LUT
+    };
+
+    let win_end = num_slots.min(f_start + 256);
+    let mut cvals = [None::<u64>; 10];
+    let mut side_targets = [0usize; 32];
+    let mut num_side = 0usize;
+    let mut sp = f_start;
+    let mut body_k = 0usize;
+    let mut has_const_mem = false;
+    let mut exit_pc: Option<usize> = None;
+
+    while sp < win_end && body_k < 127 {
+        let (op, d, s, o16, imu, ims) = read_raw_insn(text, sp);
+        if op == 0x95 || (static_syscalls && op == 0x9d) {
+            exit_pc = Some(sp);
+            break;
+        }
+        if op == 0x18 {
+            if disable_lddw || sp + 1 >= win_end || d >= 6 {
+                return None;
+            }
+            let hi = u32::from_le_bytes(text[(sp + 1) * 8 + 4..(sp + 1) * 8 + 8].try_into().unwrap());
+            cvals[d as usize] = Some((imu as u64) | ((hi as u64) << 32));
+            sp += 2;
+            body_k += 1;
+            continue;
+        }
+        let is_div = if !enable_pqr {
+            matches!(op, 0x34 | 0x3c | 0x37 | 0x3f | 0x94 | 0x9c | 0x97 | 0x9f)
+        } else {
+            matches!(op, 0x46 | 0x4e | 0x56 | 0x5e | 0x66 | 0x6e | 0x76 | 0x7e | 0xc6 | 0xce | 0xd6 | 0xde | 0xe6 | 0xee | 0xf6 | 0xfe)
+        };
+        if is_div {
+            return None;
+        }
+        if let Some((is_ld, _is_st, br, ld_dst, mo, _w)) = decode_mem_meta(ver, op, d, s, o16) {
+            if br >= 6 || (is_ld && ld_dst >= 6) {
+                return None;
+            }
+            let cv = cvals[br as usize]?;
+            let va = cv.wrapping_add(mo as i64 as u64);
+            if !(1..=3).contains(&(va >> 32)) {
+                return None;
+            }
+            has_const_mem = true;
+            if is_ld {
+                cvals[ld_dst as usize] = None;
+            }
+            sp += 1;
+            body_k += 1;
+            continue;
+        }
+        let cls = op & 0x07;
+        if cls == 0x05 || (cls == 0x06 && enable_jmp32) {
+            if op == 0x05 || op == 0x85 || op == 0x8d {
+                return None;
+            }
+            if d >= 10 || ((op & 0x08) != 0 && s >= 10) {
+                return None;
+            }
+            if o16 <= 0 {
+                return None;
+            }
+            if o16 == 1 && sp + 1 < win_end {
+                let (so, sd, ss, _, _, _) = read_raw_insn(text, sp + 1);
+                let skip_pure = so != 0x18
+                    && rax_lut[so as usize] == 1
+                    && sd < 6
+                    && (!(swap_sub && (so == 0x17 || so == 0x14)))
+                    && ((so & 0x08) == 0 || ss < 10);
+                if skip_pure {
+                    cvals[sd as usize] = None;
+                    sp += 2;
+                    body_k += 2;
+                    continue;
+                }
+            }
+            let tgt = sp + 1 + (o16 as usize);
+            if num_side >= side_targets.len() {
+                return None;
+            }
+            side_targets[num_side] = tgt;
+            num_side += 1;
+            sp += 1;
+            body_k += 1;
+            continue;
+        }
+        if ((op & 0x08) != 0 && s >= 10) || (op == 0x84 || op == 0x87) && ver.disable_neg() {
+            return None;
+        }
+        if op == 0xb7 && d < 6 {
+            cvals[d as usize] = Some(sext32_to_64(ims));
+        } else if op == 0xb4 && d < 6 {
+            cvals[d as usize] = Some(imu as u64);
+        } else if d < 6 {
+            cvals[d as usize] = None;
+        } else {
+            return None;
+        }
+        sp += 1;
+        body_k += 1;
+    }
+
+    let epc = exit_pc?;
+    let total_k = body_k + 1;
+    if total_k < 2 || total_k > 127 || epc <= f_start || !has_const_mem {
+        return None;
+    }
+    let mut jumps_to_exit = false;
+    for &t in &side_targets[..num_side] {
+        if t < epc {
+            return None;
+        }
+        if t == epc {
+            jumps_to_exit = true;
+        }
+    }
+    let (sb_end, fallthrough_exit) = if jumps_to_exit {
+        (epc, true)
+    } else {
+        (epc + 1, false)
+    };
+    if sb_end <= f_start + 1 {
+        return None;
+    }
+    Some((sb_end, total_k as u8, fallthrough_exit))
 }
 
 /// Returns `(slots_consumed, is_terminator)`.
@@ -10163,9 +10480,17 @@ fn emit_sbpf_insn(
                         lookup_internal,
                         &mut sym_cache,
                     ) {
-                        // Pass 29B: On-demand shrink-wrapped Lazy callee (`PureLeaf`, `R6Only`,
-                        // `NoR69`, `R6Stack`, `R6R7`, `R6R7R8`, `FullInternal`), dispatched to
-                        // dedicated `sw_entries` (0 `callx`/`ja` aliasing, live-backpatched!).
+                        // Pass 29B/32C: On-demand shrink-wrapped Lazy callee (`PureLeaf`, `R6Only`,
+                        // `NoR69`, `R6Stack`, `R6R7`, `R6R7R8`, `FullInternal`, `PureLeafSuperblock`),
+                        // dispatched to dedicated `sw_entries` (0 `callx`/`ja` aliasing, live-backpatched!).
+                        if sw_code == SW_CODE_PURE_LEAF_SB {
+                            unsafe {
+                                e.fast_mov_imm32(Reg::Rax, (pc + 1) as u32);
+                            }
+                            emit_lazy_sw_call_hot(e, target_pc, SW_CODE_PURE_LEAF_SB);
+                            emit_transfer(e, (pc + 1) as isize, fallthrough_pc);
+                            return (1, true);
+                        }
                         let (push_lbl, frame_tag) = sw_code_push_and_tag(sw_code);
                         if frame_tag != 0 {
                             e.emit_hot(X64Insn::MovImm64(Reg::Rax, ((pc + 1) as u64) | frame_tag));
@@ -14644,6 +14969,9 @@ fn emit_block_body(
                             }
                             let check_write = is_st || upgrade_write;
                             let f_len_off = f_off + if check_write { 16 } else { 8 };
+                            let off_u64 = vm_addr & 0xFFFF_FFFF;
+                            let end_off_u64 = off_u64 + (w_bytes as u64);
+                            let use_fixed_fast = end_off_u64 <= (i32::MAX as u64);
                             let saved_stack_off = e.stack_reg_off;
                             let saved_const_val = e.const_reg_val;
                             let saved_const_fixed = e.const_fixed_checked;
@@ -14655,34 +14983,45 @@ fn emit_block_body(
                             let mut slow_patches = [0u32; 2];
                             let mut slow_cnt = 0usize;
 
-                            e.reserve_hot(64);
-                            unsafe {
-                                if let Some((_, full_u64)) = fused_lddw {
-                                    e.fast_mov_imm64(Reg::Rax, full_u64);
+                            let access_disp: i32;
+                            if use_fixed_fast {
+                                // Pass 32B: 3-insn, 1-branch `fixed_fast` constant-address check!
+                                // `fixed_fast_{r,w}len[slot] == 0` whenever `vaddr != slot << 32`,
+                                // so `len >= off + w_bytes` (`>= 1`) proves BOTH canonical base AND bounds!
+                                let fast_len_off = (if check_write {
+                                    CTX_FIXED_FAST_WLEN_OFF
                                 } else {
-                                    let base_xr = map_reg(base_r);
-                                    if mo != 0 {
-                                        e.fast_lea_disp64(Reg::Rax, base_xr, mo as i32);
-                                    } else {
-                                        e.fast_mov64_rr(Reg::Rax, base_xr);
-                                    }
-                                }
-                            }
-                            if is_slot_base {
-                                e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, f_off, Reg::Rax));
+                                    CTX_FIXED_FAST_RLEN_OFF
+                                }) + (slot as i32) * 8;
+                                let fast_hptr_off = CTX_FIXED_FAST_HPTR_OFF + (slot as i32) * 8;
+                                e.emit_hot(X64Insn::CmpMemImm64(
+                                    Reg::R15,
+                                    fast_len_off,
+                                    end_off_u64 as i32,
+                                ));
                                 e.reserve_hot(8);
                                 let po1 = (e.hot.len() + 2) as u32;
-                                unsafe { e.put2_u32(0x0F, Cond::Ne.opcode(), 0); }
+                                unsafe {
+                                    e.put2_u32(0x0F, Cond::B.opcode(), 0);
+                                }
                                 slow_patches[slow_cnt] = po1;
                                 slow_cnt += 1;
-                                e.emit_hot(X64Insn::CmpMemImm64(Reg::R15, f_len_off, w_bytes));
-                                e.reserve_hot(8);
-                                let po2 = (e.hot.len() + 2) as u32;
-                                unsafe { e.put2_u32(0x0F, Cond::B.opcode(), 0); }
-                                slow_patches[slow_cnt] = po2;
-                                slow_cnt += 1;
-                                e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, f_host_off));
+                                e.emit_hot(X64Insn::Load64(Reg::Rax, Reg::R15, fast_hptr_off));
+                                access_disp = off_u64 as i32;
                             } else {
+                                e.reserve_hot(64);
+                                unsafe {
+                                    if let Some((_, full_u64)) = fused_lddw {
+                                        e.fast_mov_imm64(Reg::Rax, full_u64);
+                                    } else {
+                                        let base_xr = map_reg(base_r);
+                                        if mo != 0 {
+                                            e.fast_lea_disp64(Reg::Rax, base_xr, mo as i32);
+                                        } else {
+                                            e.fast_mov64_rr(Reg::Rax, base_xr);
+                                        }
+                                    }
+                                }
                                 e.emit_hot(X64Insn::SubRegMem64(Reg::Rax, Reg::R15, f_off));
                                 if w_bytes == 1 {
                                     e.emit_hot(X64Insn::CmpMemRR64(Reg::R15, f_len_off, Reg::Rax));
@@ -14708,15 +15047,16 @@ fn emit_block_body(
                                     slow_cnt += 1;
                                 }
                                 e.emit_hot(X64Insn::AddRegMem64(Reg::Rax, Reg::R15, f_host_off));
+                                access_disp = 0;
                             }
                             e.reserve_hot(16);
                             unsafe {
                                 if is_ld {
-                                    e.fast_load_rax(w, map_reg(ld_dst), 0);
+                                    e.fast_load_rax(w, map_reg(ld_dst), access_disp);
                                 } else if is_stx {
-                                    e.fast_store_rax(w, map_reg(src), 0);
+                                    e.fast_store_rax(w, map_reg(src), access_disp);
                                 } else {
-                                    e.fast_store_imm_rax(w, 0, imm_s);
+                                    e.fast_store_imm_rax(w, access_disp, imm_s);
                                 }
                             }
                             let done_hot_off = e.hot.len() as u32;
@@ -14840,10 +15180,7 @@ fn emit_block_body(
                             if is_st {
                                 e.vn_stack_mark_dirty();
                             }
-                            if is_slot_base {
-                                e.const_fixed_checked[slot as usize] =
-                                    (vm_addr, w_bytes as u32, check_write);
-                            }
+                            e.rax_fixed_slot = 0xFF;
                             e.rcx_is_host_r10 = saved_rcx;
                             e.zf_reg = None;
                             if is_ld && (ld_dst as usize) < 10 {
@@ -14851,12 +15188,7 @@ fn emit_block_body(
                                 e.const_reg_val[ld_dst as usize] = None;
                                 e.vn_kill(ld_dst);
                             }
-                            e.last_mem_rax = if is_ld && ld_dst == base_r {
-                                None
-                            } else {
-                                e.last_mem_rax_disp = 0;
-                                Some((base_r, mo, w.bytes() as u8, is_st))
-                            };
+                            e.last_mem_rax = None;
                             cur += if fused_lddw.is_some() { 3 } else { 1 };
                             step_idx += if fused_lddw.is_some() { 2 } else { 1 };
                             continue;
@@ -19841,7 +20173,118 @@ impl LazySbpfArena {
                 Self::emit_preamble_into(cfg, e);
                 pre_len = e.hot.len();
             }
+            if cfg.max_call_depth >= 2 && cfg.max_call_depth <= 64 {
+                e.frames_limit_off = CTX_FRAMES_OFF + ((cfg.max_call_depth - 1) as i32) * 48;
+            }
 
+            // Pass 32C: 0-push `PureLeafSuperblock` entry in Lazy mode (`sw_code == SW_CODE_PURE_LEAF_SB`)!
+            let emitted_lazy_pure_leaf_sb = if sw_code == SW_CODE_PURE_LEAF_SB {
+                if let Some((sb_end, sb_k, fallthrough_exit)) =
+                    scan_lazy_pure_leaf_sb(cfg, text, n, start_pc)
+                {
+                    let limit_off = e.frames_limit_off;
+                    let wrap_hot_off = e.hot.len() as u32;
+                    for idx in 0..num_leaders {
+                        block_hot_offs.push(if idx == start_idx { wrap_hot_off } else { OFF_UNSET });
+                    }
+                    e.emit_hot_all(&[
+                        X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                        X64Insn::TestRR64(Reg::Rdx, Reg::Rdx),
+                    ]);
+                    e.reserve_hot(32);
+                    let depth_po = (e.hot.len() + 2) as u32;
+                    unsafe {
+                        e.put2_u32(0x0F, Cond::Ns.opcode(), 0);
+                        e.put4(0x49, 0x83, 0x2F, sb_k); // sub qword [r15], sb_k
+                    }
+                    let ooc_po = (e.hot.len() + 2) as u32;
+                    unsafe {
+                        e.put2_u32(0x0F, Cond::S.opcode(), 0);
+                    }
+                    // Save `ret_pc` into `[r15 + frames_off + limit_off + 40]` for lazy cold materialization!
+                    e.emit_hot(X64Insn::StoreSib32(Reg::R15, Reg::Rdx, limit_off + 40, Reg::Rax));
+
+                    e.stack_reg_off = [STACK_OFF_UNKNOWN; 11];
+                    e.stack_reg_off[10] = 0;
+                    e.const_reg_val = [None; 10];
+                    e.const_fixed_checked = [(0, 0, false); 4];
+                    e.vn_reset();
+                    e.last_mem_rax = None;
+                    e.rax_fixed_slot = 0xFF;
+                    e.rcx_is_host_r10 = e.global_rcx_r10;
+                    e.zf_reg = None;
+                    e.callee_body_kind = CalleeFrameKind::PureLeaf;
+                    e.pure_leaf_zero_push = true;
+                    e.superblock_end_pc = sb_end + usize::from(fallthrough_exit);
+                    e.superblock_total_k = sb_k as u32;
+                    e.begin_fault_block();
+                    let (_, step_h, _) = emit_block_body(
+                        cfg,
+                        text,
+                        n,
+                        start_pc,
+                        sb_end,
+                        usize::MAX,
+                        None,
+                        resolve_syscall,
+                        lookup_internal,
+                        Some(&mut self.sym_cache),
+                        e,
+                        None,
+                    );
+                    if fallthrough_exit {
+                        debug_assert_eq!(step_h + 1, sb_k as u32);
+                        e.emit_hot(X64Insn::Ret);
+                    } else {
+                        debug_assert_eq!(step_h, sb_k as u32);
+                    }
+                    e.flush_pending_side_exits();
+                    e.pure_leaf_zero_push = false;
+                    e.superblock_end_pc = 0;
+                    e.superblock_total_k = 0;
+                    e.finish_fault_block(sb_k as u32);
+                    e.block_entries.push((wrap_hot_off, start_pc as u32, sb_k as u32));
+
+                    // Cold fallback: materialize leaf frame and transfer to canonical `pc_offsets[start_pc]`!
+                    e.begin_cold_emit();
+                    let heap_cold_off = e.hot.len() as u32;
+                    if !e.pure_leaf_ooc_patches.is_empty() {
+                        e.emit_hot_all(&[
+                            X64Insn::Load64(Reg::Rdx, Reg::R15, CTX_FRAMES_PTR_OFF),
+                            X64Insn::LoadSib32(Reg::Rax, Reg::R15, Reg::Rdx, limit_off + 40),
+                        ]);
+                    }
+                    let ooc_cold_off = e.hot.len() as u32;
+                    e.reserve_hot(8);
+                    unsafe {
+                        e.put4(0x49, 0x83, 0x07, sb_k); // restore sb_k CU
+                    }
+                    let depth_cold_off = e.hot.len() as u32;
+                    e.call_hot(LBL_PUSH_FRAME_HELPER);
+                    let pc32 = start_pc as u32;
+                    if pc32 == 0 {
+                        e.hot.extend_from_slice(&[0x40, 0x31, 0xC0]);
+                    } else {
+                        let b = pc32.to_le_bytes();
+                        e.hot.extend_from_slice(&[0x40, 0xB8, b[0], b[1], b[2], b[3]]);
+                    }
+                    e.jmp_hot(LBL_DISPATCH_PC);
+                    e.end_cold_emit();
+
+                    for po in e.pure_leaf_ooc_patches.drain(..) {
+                        e.fixups_hot_to_cold.push((po, heap_cold_off));
+                    }
+                    e.fixups_hot_to_cold.push((depth_po, depth_cold_off));
+                    e.fixups_hot_to_cold.push((ooc_po, ooc_cold_off));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !emitted_lazy_pure_leaf_sb {
             for idx in 0..num_leaders {
                 if absorbed[idx] {
                     block_hot_offs.push(OFF_UNSET);
@@ -19960,6 +20403,7 @@ impl LazySbpfArena {
             }
             e.lazy_cur_leader_idx = num_leaders.saturating_sub(1);
             e.flush_pending_side_exits();
+            } // end if !emitted_lazy_pure_leaf_sb
 
             // Pass 3a: Resolve ALL local & helper forward fixups inside `e.hot` (e.g. `ByteCopyPlan`'s
             // `skip_qword` / `qword_bail` branches — previously unresolved in `--release`!).
@@ -20453,7 +20897,7 @@ unsafe extern "C" fn lazy_compile_cb(ctx_ptr: u64, target_pc: u64) -> u64 {
     let env = &*(ctx.compile_data as *const LazyCompileEnv<'_>);
     let sw_code = ((target_pc >> 24) & 0xFF) as u8;
     let pc = (target_pc & 0x00FF_FFFF) as usize;
-    if pc >= env.prog.num_slots || sw_code > SW_CODE_FULL_INTERNAL {
+    if pc >= env.prog.num_slots || sw_code > SW_CODE_PURE_LEAF_SB {
         return 0;
     }
     if env.prog.is_lddw_second_slot_fast(pc, env.text) {

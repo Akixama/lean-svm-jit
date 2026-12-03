@@ -1703,7 +1703,7 @@ theorem r31a_global_rcx_host_r10_push_exit_exact
 theorem r31b_rce_const_rbp48_shifted_ptr_bounds_exact
     (off len spanM1 hostPtr delta w : Nat)
     (hOff : off < 4294967296) (hSpan : spanM1 ≤ 1073741822)
-    (hDelta : delta + w ≤ spanM1 + 1) (hw : 1 ≤ w) :
+    (hDelta : delta + w ≤ spanM1 + 1) (_hw : 1 ≤ w) :
     let endOff : Nat := off + spanM1
     let shiftedPtr : Int := (hostPtr + endOff : Nat)
     let disp : Int := (delta : Int) - (spanM1 : Int)
@@ -1711,6 +1711,80 @@ theorem r31b_rce_const_rbp48_shifted_ptr_bounds_exact
     (endOff < len ↔ off + (spanM1 + 1) ≤ len) ∧
     (shiftedPtr + disp = ((hostPtr + off + delta : Nat) : Int)) ∧
     (endOff < len → off + delta + w ≤ len) := by
+  dsimp only
+  omega
+
+-- ============================================================================
+-- Round 32 Proofs: Pre-Shifted `fixed_fast` `{4,24,32,40}`, 3-Insn `const_fixed`
+-- Fast Path, & Lazy 0-Push `PureLeafSuperblock` (`SW_CODE_PURE_LEAF_SB = 8`)
+-- ============================================================================
+
+/-- **Round 32 Theorem 1 (`r32a_fixed_fast_preshifted_4_24_32_40_exact`):**
+    Soundness of Pass 32A pre-shifted flat SIB*8 `fixed_fast` tables for
+    `spanM1 ∈ {3, 23, 31, 39}` (`LBL_MEM_{R,W}_4` and `LBL_RCE_{R,W}_{3,23,31,39}`):
+    - `off < len - spanM1 ↔ off + (spanM1 + 1) ≤ len` for ALL `off, len : Nat`
+    - `off + (hostPtr + spanM1) = (hostPtr + off) + spanM1`
+    - When `isCanonical = false` (`fastLen = 0`), `¬(off < fastLen)` forces cold fallback. -/
+theorem r32a_fixed_fast_preshifted_4_24_32_40_exact
+    (off len spanM1 hostPtr : Nat)
+    (_hSpan : spanM1 = 3 ∨ spanM1 = 23 ∨ spanM1 = 31 ∨ spanM1 = 39) :
+    (off < len - spanM1 ↔ off + (spanM1 + 1) ≤ len) ∧
+    (off + (hostPtr + spanM1) = (hostPtr + off) + spanM1) ∧
+    (len = 0 → ¬(off < len - spanM1)) := by
+  omega
+
+/-- **Round 32 Theorem 2 (`r32b_const_fixed_fast_single_cmp_bounds_exact`):**
+    Soundness of Pass 32B 3-insn `const_fixed_checked` single-compare fast path:
+    For `slot ∈ {1, 2, 3}`, `off = va % 2^32`, `1 ≤ w`, `endOff = off + w ≤ 2^31 - 1`:
+    Let `fastLen = if vaddr = slot * 2^32 then regionLen else 0`.
+    Then `endOff ≤ fastLen` holds iff BOTH `vaddr = slot * 2^32` (canonical base)
+    AND `off + w ≤ regionLen` (exact access bounds), with zero false hits on
+    non-canonical `vaddr ≠ slot * 2^32` (since `0 < endOff`). -/
+theorem r32b_const_fixed_fast_single_cmp_bounds_exact
+    (slot vaddr regionLen off w : Nat)
+    (hw : 1 ≤ w) (hEnd : off + w ≤ 2147483647) :
+    let fastLen : Nat := if vaddr = slot * 4294967296 then regionLen else 0
+    let endOff : Nat := off + w
+    (endOff ≤ fastLen ↔ (vaddr = slot * 4294967296 ∧ off + w ≤ regionLen)) ∧
+    (vaddr ≠ slot * 4294967296 → ¬(endOff ≤ fastLen)) ∧
+    (endOff ≤ fastLen → endOff ≤ 2147483647) := by
+  dsimp only
+  split
+  · rename_i hEq
+    refine ⟨?_, ?_, ?_⟩
+    · constructor
+      · intro h; exact ⟨hEq, h⟩
+      · intro h; exact h.2
+    · intro hNe; exact absurd hEq hNe
+    · intro _; exact hEnd
+  · rename_i hNe
+    refine ⟨?_, ?_, ?_⟩
+    · constructor
+      · intro h; omega
+      · intro h; exact absurd h.1 hNe
+    · intro _; omega
+    · intro h; omega
+
+/-- **Round 32 Theorem 3 (`r32c_lazy_pure_leaf_sb_cu_and_materialize_exact`):**
+    Soundness of Pass 32C Lazy 0-push `PureLeafSuperblock` (`SW_CODE_PURE_LEAF_SB = 8`):
+    1. Depth guard `framesOff < 0` (`framesOff = (depth - (maxCallDepth - 1)) * 48`) holds iff
+       `depth + 1 < maxCallDepth`, matching `LBL_PUSH_FRAME_HELPER`.
+    2. Hot return deducts exact `sbK` (`cuAfterHot = cuBefore - sbK`).
+    3. Side exit at step `s < sbK` refunds `remK = sbK - (s + 1)` leaving exact
+       `cuBefore - (s + 1)` before materializing a canonical `Full` frame.
+    4. Cold OOC / RO-heap bailout restores exact `sbK` (`cuAfterHot + sbK = cuBefore`)
+       before calling `LBL_PUSH_FRAME_HELPER` and jumping to canonical `pc_offsets[startPc]`. -/
+theorem r32c_lazy_pure_leaf_sb_cu_and_materialize_exact
+    (maxCallDepth depth sbK stepIdx : Nat) (cuBefore : Int)
+    (hMax : 2 ≤ maxCallDepth ∧ maxCallDepth ≤ 64)
+    (hK : 2 ≤ sbK ∧ sbK ≤ 127) (hStep : stepIdx < sbK) :
+    let framesOff : Int := ((depth : Int) - ((maxCallDepth : Int) - 1)) * 48
+    let cuAfterHot : Int := cuBefore - (sbK : Int)
+    let remK : Nat := sbK - (stepIdx + 1)
+    (framesOff < 0 ↔ depth + 1 < maxCallDepth) ∧
+    (cuAfterHot + (sbK : Int) = cuBefore) ∧
+    (cuAfterHot + (remK : Int) = cuBefore - ((stepIdx + 1 : Nat) : Int)) ∧
+    (remK ≤ 126) := by
   dsimp only
   omega
 

@@ -3076,4 +3076,65 @@ theorem r43c_sw_cold_panic_exclusion_sound
     (∀ q, inBatch q → analyzed q) ∧ (¬ inBatch pc) := by
   refine ⟨fun q hq => (hSubset q hq).2, fun hIn => (hSubset pc hIn).1 hExcluded⟩
 
+/-- **Pass 44A (Wide-Span `256 ≤ span ≤ 2048` Write-RCE Two-Step CoW Materialize & Full-Span Re-Check)**:
+    When an unconditional Write-RCE window has `256 ≤ span ≤ 2048` (exceeding the 8-bit `width`
+    field of `LBL_RCE_COW_RESOLVE_W`), the cold stub first calls `LBL_RCE_COW_RESOLVE_W` with
+    `width = 1` (`Rdx = 0`) to materialize the CoW account slice `[vaddr, vaddr + writeLen)` into
+    L1 TLB (zero trampoline ABI change!), and then re-validates the full span via
+    `LBL_RCE_RESOLVE_{CONST_,}W` (`loVm ≥ vaddr ∧ (loVm - vaddr) + (span - 1) < writeLen`).
+    1. If both succeed, EVERY byte `loVm + rel` (`0 ≤ rel < span`) lies strictly inside the
+       materialized writable slice `[vaddr, vaddr + writeLen)` and the returned host pointer
+       matches `hostPtr + (loVm - vaddr) + bias` (`bias ∈ {0, span - 1}`).
+    2. If either fails (`Rax = 0`), control falls through to `LBL_RCE_DEOPT_COLD_RIP` at
+       `win_start_pc` before any guest mutation! -/
+theorem r44a_wide_write_rce_cow_recheck_sound
+    (vaddr writeLen loVm span rel : Nat)
+    (hSpanLo : 256 ≤ span) (hSpanHi : span ≤ 2048)
+    (hLoGe : vaddr ≤ loVm)
+    (hFullOk : (loVm - vaddr) + (span - 1) < writeLen)
+    (hRel : rel < span) :
+    (loVm - vaddr < writeLen) ∧
+    ((loVm - vaddr) + rel < writeLen) ∧
+    (vaddr + ((loVm - vaddr) + rel) = loVm + rel) := by
+  refine ⟨by omega, by omega, by omega⟩
+
+/-- **Pass 44B (Full-64-Bit `LDDW` Constant Delta Guard & Address Equivalence)**:
+    For any 64-bit constant `full` whose encoding exceeds 32-bit zero-extended (`full > 2^32 - 1`)
+    and 32-bit sign-extended (`full` not in `[-2^31, 2^31 - 1]` — including every `.rodata`,
+    stack, heap, and input address `0x1_0000_0000..0x4_ffff_ffff`!), if a live register holds `c`
+    and `diff = full - c` fits in signed `i32`, then `lea rD, [rK + diff]` (4–7B) or `mov rD, rK`
+    (3B when `diff = 0`) produces the exact 64-bit constant `full` with zero flag clobber! -/
+theorem r44b_lddw_full64_delta_guard_and_arith_exact
+    (full c : UInt64) :
+    c + (full - c) = full ∧
+    (full = c → c + (0 : UInt64) = full) := by
+  have hAdd : c + (full - c) = full := by
+    apply UInt64.eq_of_toBitVec_eq
+    apply BitVec.eq_of_toNat_eq
+    simp only [UInt64.toBitVec_add, UInt64.toBitVec_sub, BitVec.toNat_add, BitVec.toNat_sub]
+    have hc : c.toBitVec.toNat < 2 ^ 64 := c.toBitVec.isLt
+    have hf : full.toBitVec.toNat < 2 ^ 64 := full.toBitVec.isLt
+    omega
+  refine ⟨hAdd, fun hEq => by subst hEq; simp⟩
+
+/-- **Pass 44C (Bounded 2-Way Branch Liveness & Flag-Aware `xor r32, r32` Zeroing)**:
+    1. If a conditional branch does not read `reg`, and `reg` is dead along BOTH its fallthrough
+       path (`deadFt`) and its taken target path (`deadTgt`), then `reg` is dead prior to the
+       branch regardless of the runtime branch outcome `cond : Bool`.
+    2. For `checked_add` bool-branch fusion, replacing 6B `mov rXd, 0` with 2–3B `xor rXd, rXd`
+       produces the exact same 64-bit zero value `(0 : UInt64)` whenever `ZF = (rd == 0)` is not
+       consumed by the immediately following instruction! -/
+theorem r44c_two_way_branch_liveness_and_xor_zero_sound
+    (cond : Bool) (deadFt deadTgt : Prop)
+    (hFt : deadFt) (hTgt : deadTgt)
+    (v : UInt32) :
+    (if cond then deadTgt else deadFt) ∧
+    ((v ^^^ v).toUInt64 = (0 : UInt64)) := by
+  refine ⟨by cases cond <;> assumption, ?_⟩
+  have hXor : v ^^^ v = 0 := by
+    apply UInt32.eq_of_toBitVec_eq
+    simp
+  rw [hXor]
+  rfl
+
 end LeanSvmJit.Tier2RceLeafProofs

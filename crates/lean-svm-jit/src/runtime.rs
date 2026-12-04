@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    execute_builtin_with_context, is_builtin_program, BPF_LOADER_UPGRADEABLE_ID,
-    COMPUTE_BUDGET_PROGRAM_ID, INCINERATOR_ID, PINOCCHIO_TOKEN_PROGRAM_ELF,
-    SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
-    SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
+    execute_builtin_with_full_context, is_builtin_program, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+    BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
+    PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID,
+    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -552,6 +552,12 @@ impl SvmEngine {
             };
             let pre_cost = if *program_id == SYSTEM_PROGRAM_ID || *program_id == COMPUTE_BUDGET_PROGRAM_ID {
                 150u64
+            } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                750u64
+            } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
+                2_370u64
+            } else if *program_id == ED25519_PROGRAM_ID {
+                0u64
             } else {
                 0u64
             };
@@ -561,12 +567,14 @@ impl SvmEngine {
                     return Err(ExecError::OutOfCompute);
                 }
             }
-            let cost = execute_builtin_with_context(
+            let cost = execute_builtin_with_full_context(
                 program_id,
                 accounts,
                 ix_data,
                 &self.blockhash,
+                self.clock.slot,
                 &self.rent,
+                &[],
             )
             .map_err(ExecError::from_program_return)?;
             if let Some(pre) = pre_snap {
@@ -650,6 +658,16 @@ impl SvmEngine {
         return_data: &mut ([u8; 32], Vec<u8>),
         stack_height: usize,
     ) -> Result<(), ExecError> {
+        // Exact Agave 4.4.1 `DEFAULT_HEAP_COST = 8` CU per additional 32 KiB heap page above 32 KiB
+        if self.heap_size > DEFAULT_HEAP_SIZE {
+            let extra_pages = (self.heap_size - DEFAULT_HEAP_SIZE).div_ceil(DEFAULT_HEAP_SIZE);
+            let heap_cu = (extra_pages as i64) * 8;
+            *cu_remaining -= heap_cu;
+            if *cu_remaining < 0 {
+                return Err(ExecError::OutOfCompute);
+            }
+        }
+
         let pooled_in = self.input_pool.pop().unwrap_or_default();
         let mut ser = serialize_parameters_into(pooled_in, program_id, accounts, ix_data);
 

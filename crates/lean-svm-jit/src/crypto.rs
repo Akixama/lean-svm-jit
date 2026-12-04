@@ -87,7 +87,87 @@ impl Sha256 {
         }
     }
 
+    #[inline]
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                // SAFETY: Runtime feature check confirmed ARMv8 SHA-256 (`sha2`) support.
+                unsafe {
+                    Self::compress_aarch64_sha2(state, block);
+                }
+                return;
+            }
+        }
+        Self::compress_scalar(state, block);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_aarch64_sha2(state: &mut [u32; 8], block: &[u8; 64]) {
+        use core::arch::aarch64::{
+            vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+            vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+        let orig_s0 = vld1q_u32(state.as_ptr());
+        let orig_s1 = vld1q_u32(state.as_ptr().add(4));
+        let mut s0 = orig_s0;
+        let mut s1 = orig_s1;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+        let k_ptr = SHA256_K.as_ptr();
+
+        macro_rules! rounds4 {
+            ($r:expr, $m:expr) => {{
+                let wk = vaddq_u32($m, vld1q_u32(k_ptr.add($r)));
+                let t = s0;
+                s0 = vsha256hq_u32(s0, s1, wk);
+                s1 = vsha256h2q_u32(s1, t, wk);
+            }};
+        }
+
+        rounds4!(0, m0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        rounds4!(4, m1);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        rounds4!(8, m2);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        rounds4!(12, m3);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        rounds4!(16, m0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        rounds4!(20, m1);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        rounds4!(24, m2);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        rounds4!(28, m3);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        rounds4!(32, m0);
+        m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+        rounds4!(36, m1);
+        m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+        rounds4!(40, m2);
+        m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+        rounds4!(44, m3);
+        m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+
+        rounds4!(48, m0);
+        rounds4!(52, m1);
+        rounds4!(56, m2);
+        rounds4!(60, m3);
+
+        s0 = vaddq_u32(s0, orig_s0);
+        s1 = vaddq_u32(s1, orig_s1);
+        vst1q_u32(state.as_mut_ptr(), s0);
+        vst1q_u32(state.as_mut_ptr().add(4), s1);
+    }
+
+    fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -280,25 +360,39 @@ impl Fe {
 
     #[inline(always)]
     fn add(self, o: Self) -> Self {
-        Self::reduce([
-            self.0[0] as u128 + o.0[0] as u128,
-            self.0[1] as u128 + o.0[1] as u128,
-            self.0[2] as u128 + o.0[2] as u128,
-            self.0[3] as u128 + o.0[3] as u128,
-            self.0[4] as u128 + o.0[4] as u128,
-        ])
+        let mut a0 = self.0[0] + o.0[0];
+        let mut a1 = self.0[1] + o.0[1] + (a0 >> 51);
+        a0 &= MASK51;
+        let mut a2 = self.0[2] + o.0[2] + (a1 >> 51);
+        a1 &= MASK51;
+        let mut a3 = self.0[3] + o.0[3] + (a2 >> 51);
+        a2 &= MASK51;
+        let mut a4 = self.0[4] + o.0[4] + (a3 >> 51);
+        a3 &= MASK51;
+        a0 += (a4 >> 51) * 19;
+        a4 &= MASK51;
+        a1 += a0 >> 51;
+        a0 &= MASK51;
+        Fe([a0, a1, a2, a3, a4])
     }
 
     #[inline(always)]
     fn sub(self, o: Self) -> Self {
         // Add 2*p to avoid underflow: 2*p = [2*(2^51 - 19), 2*(2^51 - 1), ...]
-        Self::reduce([
-            (self.0[0] + 0x000f_ffff_ffff_ffda) as u128 - o.0[0] as u128,
-            (self.0[1] + 0x000f_ffff_ffff_fffe) as u128 - o.0[1] as u128,
-            (self.0[2] + 0x000f_ffff_ffff_fffe) as u128 - o.0[2] as u128,
-            (self.0[3] + 0x000f_ffff_ffff_fffe) as u128 - o.0[3] as u128,
-            (self.0[4] + 0x000f_ffff_ffff_fffe) as u128 - o.0[4] as u128,
-        ])
+        let mut a0 = (self.0[0] + 0x000f_ffff_ffff_ffda) - o.0[0];
+        let mut a1 = (self.0[1] + 0x000f_ffff_ffff_fffe) - o.0[1] + (a0 >> 51);
+        a0 &= MASK51;
+        let mut a2 = (self.0[2] + 0x000f_ffff_ffff_fffe) - o.0[2] + (a1 >> 51);
+        a1 &= MASK51;
+        let mut a3 = (self.0[3] + 0x000f_ffff_ffff_fffe) - o.0[3] + (a2 >> 51);
+        a2 &= MASK51;
+        let mut a4 = (self.0[4] + 0x000f_ffff_ffff_fffe) - o.0[4] + (a3 >> 51);
+        a3 &= MASK51;
+        a0 += (a4 >> 51) * 19;
+        a4 &= MASK51;
+        a1 += a0 >> 51;
+        a0 &= MASK51;
+        Fe([a0, a1, a2, a3, a4])
     }
 
     #[inline(always)]
@@ -403,15 +497,27 @@ impl Fe {
         t10.pow2k(5).mul(t2)
     }
 
-    fn to_canonical_bytes(self) -> [u8; 32] {
-        let mut h = Self::reduce([
-            self.0[0] as u128,
-            self.0[1] as u128,
-            self.0[2] as u128,
-            self.0[3] as u128,
-            self.0[4] as u128,
-        ])
-        .0;
+    #[inline(always)]
+    fn to_canonical_u64x4(self) -> [u64; 4] {
+        let mut h = self.0;
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
+        let c1 = h[1] >> 51;
+        h[1] &= MASK51;
+        h[2] += c1;
+        let c2 = h[2] >> 51;
+        h[2] &= MASK51;
+        h[3] += c2;
+        let c3 = h[3] >> 51;
+        h[3] &= MASK51;
+        h[4] += c3;
+        let c4 = h[4] >> 51;
+        h[4] &= MASK51;
+        h[0] += c4 * 19;
+        let c0 = h[0] >> 51;
+        h[0] &= MASK51;
+        h[1] += c0;
         // Subtract p if h >= p
         let mut q = (h[0] + 19) >> 51;
         q = (h[1] + q) >> 51;
@@ -432,12 +538,17 @@ impl Fe {
         h[3] &= MASK51;
         h[4] = (h[4] + c3) & MASK51;
 
+        [
+            h[0] | (h[1] << 51),
+            (h[1] >> 13) | (h[2] << 38),
+            (h[2] >> 26) | (h[3] << 25),
+            (h[3] >> 39) | (h[4] << 12),
+        ]
+    }
+
+    fn to_canonical_bytes(self) -> [u8; 32] {
+        let bits = self.to_canonical_u64x4();
         let mut out = [0u8; 32];
-        let mut bits = [0u64; 4];
-        bits[0] = h[0] | (h[1] << 51);
-        bits[1] = (h[1] >> 13) | (h[2] << 38);
-        bits[2] = (h[2] >> 26) | (h[3] << 25);
-        bits[3] = (h[3] >> 39) | (h[4] << 12);
         for i in 0..4 {
             out[i * 8..i * 8 + 8].copy_from_slice(&bits[i].to_le_bytes());
         }
@@ -639,19 +750,112 @@ fn is_canonical_ed25519_scalar(s: &[u8; 32]) -> bool {
     false // equal to L -> not canonical
 }
 
+/// Fast binary Jacobi symbol `(a | p)` for `0 < a < p` where `p = 2^255 - 19` is prime.
+/// Zero multiplications — ~6x faster than `pow_p58` and mathematically identical to Legendre `(a/p)`!
+#[inline]
+fn jacobi_mod_ed25519_p(mut a: [u64; 4]) -> bool {
+    // p = 2^255 - 19
+    let mut n: [u64; 4] = [
+        0xffff_ffff_ffff_ffed,
+        0xffff_ffff_ffff_ffff,
+        0xffff_ffff_ffff_ffff,
+        0x7fff_ffff_ffff_ffff,
+    ];
+    let mut neg = false;
+
+    loop {
+        // 1. Strip all trailing zeros from `a`
+        let tz = if a[0] != 0 {
+            a[0].trailing_zeros()
+        } else if a[1] != 0 {
+            64 + a[1].trailing_zeros()
+        } else if a[2] != 0 {
+            128 + a[2].trailing_zeros()
+        } else {
+            192 + a[3].trailing_zeros()
+        };
+        if tz > 0 {
+            if (tz & 1) != 0 {
+                let n8 = n[0] & 7;
+                if n8 == 3 || n8 == 5 {
+                    neg = !neg;
+                }
+            }
+            let word_sh = (tz / 64) as usize;
+            let bit_sh = tz & 63;
+            if word_sh > 0 {
+                let mut tmp = [0u64; 4];
+                let mut i = 0;
+                while i + word_sh < 4 {
+                    tmp[i] = a[i + word_sh];
+                    i += 1;
+                }
+                a = tmp;
+            }
+            if bit_sh > 0 {
+                let rsh = bit_sh;
+                let lsh = 64 - bit_sh;
+                a[0] = (a[0] >> rsh) | (a[1] << lsh);
+                a[1] = (a[1] >> rsh) | (a[2] << lsh);
+                a[2] = (a[2] >> rsh) | (a[3] << lsh);
+                a[3] >>= rsh;
+            }
+        }
+
+        // 2. If a == 1, done!
+        if (a[0] ^ 1) | a[1] | a[2] | a[3] == 0 {
+            return !neg;
+        }
+
+        // 3. Compare a vs n; if a < n, swap and apply quadratic reciprocity
+        let a_lt_n = if a[3] != n[3] {
+            a[3] < n[3]
+        } else if a[2] != n[2] {
+            a[2] < n[2]
+        } else if a[1] != n[1] {
+            a[1] < n[1]
+        } else {
+            a[0] < n[0]
+        };
+        if a_lt_n {
+            if (a[0] & n[0] & 3) == 3 {
+                neg = !neg;
+            }
+            core::mem::swap(&mut a, &mut n);
+        }
+
+        // 4. Both a and n are odd with a >= n; subtract `a -= n` (result is even!)
+        let (d0, b0) = a[0].overflowing_sub(n[0]);
+        let (d1, b1a) = a[1].overflowing_sub(n[1]);
+        let (d1, b1b) = d1.overflowing_sub(b0 as u64);
+        let b1 = b1a | b1b;
+        let (d2, b2a) = a[2].overflowing_sub(n[2]);
+        let (d2, b2b) = d2.overflowing_sub(b1 as u64);
+        let b2 = b2a | b2b;
+        let d3 = a[3].wrapping_sub(n[3]).wrapping_sub(b2 as u64);
+        a = [d0, d1, d2, d3];
+        if (a[0] | a[1] | a[2] | a[3]) == 0 {
+            return false;
+        }
+    }
+}
+
 /// Exact Ed25519 GF(2^255 - 19) on-curve check for Solana PDA derivation (`bytes_are_curve_point`)
 /// and `sol_curve_validate_point(CURVE25519_EDWARDS)`.
+///
+/// Since `p = 2^255 - 19` is prime and `-1/d` is a non-square mod `p`, `v = d*y^2 + 1 != 0 (mod p)`
+/// for all `y`. Thus `x^2 = u/v` has a solution in GF(p) iff `u == 0 (mod p)` or `(u*v | p) == +1`.
 #[inline]
 pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
     let y = Fe::from_bytes(bytes);
     let y2 = y.sq();
     let u = y2.sub(Fe::one());
     let v = y2.mul(EDWARDS_D).add(Fe::one());
-    let v3 = v.sq().mul(v);
-    let v7 = v3.sq().mul(v);
-    let r = u.mul(v3).mul(u.mul(v7).pow_p58());
-    let check_b = v.mul(r.sq()).to_canonical_bytes();
-    check_b == u.to_canonical_bytes() || check_b == u.neg().to_canonical_bytes()
+    let uv = u.mul(v).to_canonical_u64x4();
+    if (uv[0] | uv[1] | uv[2] | uv[3]) == 0 {
+        return true;
+    }
+    jacobi_mod_ed25519_p(uv)
 }
 
 pub fn edwards25519_add(left: &[u8; 32], right: &[u8; 32]) -> Option<[u8; 32]> {
@@ -696,6 +900,244 @@ pub fn ristretto255_mul(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]>
     }
     let p = EdwardsPoint::decompress_ristretto(point)?;
     Some(p.scalar_mul(scalar).compress_ristretto())
+}
+
+pub fn edwards25519_multiscalar_mul(scalars: &[[u8; 32]], points: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if scalars.len() != points.len() || scalars.len() > 512 {
+        return None;
+    }
+    let mut acc = EdwardsPoint::identity();
+    for (s, pt_bytes) in scalars.iter().zip(points.iter()) {
+        if !is_canonical_ed25519_scalar(s) {
+            return None;
+        }
+        let p = EdwardsPoint::decompress(pt_bytes)?;
+        acc = acc.add(p.scalar_mul(s));
+    }
+    Some(acc.compress())
+}
+
+pub fn ristretto255_multiscalar_mul(scalars: &[[u8; 32]], points: &[[u8; 32]]) -> Option<[u8; 32]> {
+    if scalars.len() != points.len() || scalars.len() > 512 {
+        return None;
+    }
+    let mut acc = EdwardsPoint::identity();
+    for (s, pt_bytes) in scalars.iter().zip(points.iter()) {
+        if !is_canonical_ed25519_scalar(s) {
+            return None;
+        }
+        let p = EdwardsPoint::decompress_ristretto(pt_bytes)?;
+        acc = acc.add(p.scalar_mul(s));
+    }
+    Some(acc.compress_ristretto())
+}
+
+/// Pure-Rust zero-dependency SHA-512 (FIPS 180-4) for Ed25519 signature verification.
+pub struct Sha512 {
+    state: [u64; 8],
+    buf: [u8; 128],
+    buf_len: usize,
+    total_len: u128,
+}
+
+const SHA512_K: [u64; 80] = [
+    0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+    0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+    0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+    0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+    0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+    0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+    0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+    0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+    0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+    0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+    0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+    0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+    0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+    0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+    0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+    0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+    0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+    0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+    0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+    0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+];
+
+impl Sha512 {
+    pub fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+                0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+            ],
+            buf: [0u8; 128],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(block[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA512_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u128;
+        if self.buf_len > 0 {
+            let take = (128 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 128 {
+                let blk = self.buf;
+                Self::compress(&mut self.state, &blk);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 128 {
+            let blk: [u8; 128] = data[..128].try_into().unwrap();
+            Self::compress(&mut self.state, &blk);
+            data = &data[128..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 64] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 112 {
+            self.buf[self.buf_len..128].fill(0);
+            let blk = self.buf;
+            Self::compress(&mut self.state, &blk);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..112].fill(0);
+        self.buf[112..128].copy_from_slice(&bit_len.to_be_bytes());
+        let blk = self.buf;
+        Self::compress(&mut self.state, &blk);
+        let mut out = [0u8; 64];
+        for (i, &w) in self.state.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn hash_slices(slices: &[&[u8]]) -> [u8; 64] {
+        let mut h = Self::new();
+        for s in slices {
+            h.update(s);
+        }
+        h.finalize()
+    }
+}
+
+/// Reduce a 512-bit little-endian integer modulo Ed25519 group order `L`.
+fn ed25519_scalar_reduce_512(input: &[u8; 64]) -> [u8; 32] {
+    // Bit-by-bit modular reduction (`rem = (rem * 2 + bit) mod L`), 512 steps, zero allocations, 100% exact.
+    let l = [
+        u64::from_le_bytes(ED25519_L_LE[0..8].try_into().unwrap()),
+        u64::from_le_bytes(ED25519_L_LE[8..16].try_into().unwrap()),
+        u64::from_le_bytes(ED25519_L_LE[16..24].try_into().unwrap()),
+        u64::from_le_bytes(ED25519_L_LE[24..32].try_into().unwrap()),
+    ];
+    let mut rem = [0u64; 4];
+    for byte_idx in (0..64).rev() {
+        let byte = input[byte_idx];
+        for bit_idx in (0..8).rev() {
+            let bit = ((byte >> bit_idx) & 1) as u64;
+            let mut carry = bit;
+            for limb in &mut rem {
+                let next_carry = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next_carry;
+            }
+            let ge = carry != 0
+                || rem[3] > l[3]
+                || (rem[3] == l[3]
+                    && (rem[2] > l[2]
+                        || (rem[2] == l[2]
+                            && (rem[1] > l[1] || (rem[1] == l[1] && rem[0] >= l[0])))));
+            if ge {
+                let mut borrow = 0u64;
+                for i in 0..4 {
+                    let (d1, b1) = rem[i].overflowing_sub(l[i]);
+                    let (d2, b2) = d1.overflowing_sub(borrow);
+                    rem[i] = d2;
+                    borrow = (b1 || b2) as u64;
+                }
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 8..i * 8 + 8].copy_from_slice(&rem[i].to_le_bytes());
+    }
+    out
+}
+
+const ED25519_BASEPOINT_COMPRESSED: [u8; 32] = [
+    0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+    0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+];
+
+/// Pure-Rust zero-dependency Ed25519 signature verification (RFC 8032 / Solana `Ed25519SigVerify`).
+pub fn ed25519_verify(pubkey: &[u8; 32], signature: &[u8; 64], message: &[u8]) -> bool {
+    let r_bytes: [u8; 32] = signature[0..32].try_into().unwrap();
+    let s_bytes: [u8; 32] = signature[32..64].try_into().unwrap();
+    if !is_canonical_ed25519_scalar(&s_bytes) {
+        return false;
+    }
+    let Some(a_pt) = EdwardsPoint::decompress(pubkey) else {
+        return false;
+    };
+    let Some(r_pt) = EdwardsPoint::decompress(&r_bytes) else {
+        return false;
+    };
+    let Some(base) = EdwardsPoint::decompress(&ED25519_BASEPOINT_COMPRESSED) else {
+        return false;
+    };
+    let h = Sha512::hash_slices(&[&r_bytes, pubkey, message]);
+    let k = ed25519_scalar_reduce_512(&h);
+    // Check `[s]B == R + [k]A`
+    let lhs = base.scalar_mul(&s_bytes);
+    let rhs = r_pt.add(a_pt.scalar_mul(&k));
+    lhs.compress() == rhs.compress()
 }
 
 /// Solana `create_program_address`: returns `Some(pda)` iff the SHA-256 hash is NOT on Ed25519 curve.
@@ -1291,4 +1733,112 @@ pub fn secp256k1_recover(
     signature: &[u8; 64],
 ) -> Result<[u8; 64], u64> {
     secp256k1_impl::recover(hash, recovery_id, signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sha256_hw_matches_scalar() {
+        let mut s_hw = [
+            0x6a09e667u32, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut s_sc = s_hw;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..500 {
+            let mut blk = [0u8; 64];
+            for chunk in blk.chunks_exact_mut(8) {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&x.to_le_bytes());
+            }
+            Sha256::compress(&mut s_hw, &blk);
+            Sha256::compress_scalar(&mut s_sc, &blk);
+            assert_eq!(s_hw, s_sc);
+        }
+        // NIST "abc" vector
+        let h = Sha256::hash_slices(&[b"abc"]);
+        assert_eq!(
+            h,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d,
+                0xae, 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10,
+                0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_ed25519_jacobi_matches_sqrt_ratio_20k() {
+        let edge_cases: [[u8; 32]; 10] = [
+            [0u8; 32],
+            {
+                let mut b = [0u8; 32];
+                b[0] = 1;
+                b
+            },
+            {
+                let mut b = [0u8; 32];
+                b[0] = 1;
+                b[31] = 0x80;
+                b
+            },
+            {
+                let mut b = [0xffu8; 32];
+                b[0] = 0xec; // p - 1
+                b[31] = 0x7f;
+                b
+            },
+            {
+                let mut b = [0xffu8; 32];
+                b[0] = 0xed; // p
+                b[31] = 0x7f;
+                b
+            },
+            {
+                let mut b = [0xffu8; 32];
+                b[0] = 0xee; // p + 1
+                b[31] = 0x7f;
+                b
+            },
+            [0xffu8; 32],
+            {
+                let mut b = [0xffu8; 32];
+                b[31] = 0x7f;
+                b
+            },
+            {
+                let mut b = [0u8; 32];
+                b[31] = 0x80;
+                b
+            },
+            {
+                let mut b = [0u8; 32];
+                b[0] = 2;
+                b
+            },
+        ];
+        for b in edge_cases {
+            let fast = is_on_ed25519_curve(&b);
+            let ref_ok = EdwardsPoint::decompress(&b).is_some();
+            assert_eq!(fast, ref_ok, "edge case mismatch for {b:02x?}");
+        }
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut on_cnt = 0usize;
+        for i in 0..20_000 {
+            let mut b = [0u8; 32];
+            for chunk in b.chunks_exact_mut(8) {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                chunk.copy_from_slice(&x.to_le_bytes());
+            }
+            let fast = is_on_ed25519_curve(&b);
+            let ref_ok = EdwardsPoint::decompress(&b).is_some();
+            assert_eq!(fast, ref_ok, "mismatch at iter {i}");
+            if fast {
+                on_cnt += 1;
+            }
+        }
+        assert!(on_cnt > 9000 && on_cnt < 11000, "unexpected on-curve ratio: {on_cnt}/20000");
+    }
 }

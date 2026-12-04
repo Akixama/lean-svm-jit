@@ -67,6 +67,8 @@ pub struct SerializedAccountMeta {
 #[derive(Debug, Clone)]
 pub struct SerializedInput {
     pub buffer: Vec<u8>,
+    /// Active byte length of the serialized ABI payload within `buffer` (`<= buffer.len()`).
+    pub used_len: usize,
     pub metas: Vec<SerializedAccountMeta>,
     /// Guest virtual address of the instruction data bytes (`MM_INPUT_START + ix_data_off`),
     /// passed in `r2` on VM entry per SIMD-0321 (`provide_instruction_data_offset_in_vm_r2`).
@@ -145,8 +147,8 @@ pub fn serialize_parameters_into(
         buf.push(acc.is_signer as u8);
         buf.push(acc.is_writable as u8);
         buf.push(acc.account.executable as u8);
-        // original_data_len (u32 LE, 4 bytes) — Agave ABI uses these 4 padding bytes for original_data_len
-        buf.extend_from_slice(&(acc.account.data.len() as u32).to_le_bytes());
+        // 4 zero padding bytes (matches Agave 4.x `serialization.rs:565`)
+        buf.extend_from_slice(&[0u8; 4]);
         // key (32 bytes)
         buf.extend_from_slice(&acc.key);
         // owner (32 bytes)
@@ -164,8 +166,8 @@ pub fn serialize_parameters_into(
         buf.extend_from_slice(&acc.account.data);
         let aligned = align_up(buf.len() + MAX_PERMITTED_DATA_INCREASE, BPF_ALIGN_OF_U128);
         buf.resize(aligned, 0);
-        // rent_epoch (u64 LE)
-        buf.extend_from_slice(&acc.account.rent_epoch.to_le_bytes());
+        // rent_epoch (u64 LE — Agave 4.x always serializes `u64::MAX`, SIMD-0084)
+        buf.extend_from_slice(&u64::MAX.to_le_bytes());
 
         metas.push(SerializedAccountMeta {
             original_index: idx,
@@ -187,11 +189,163 @@ pub fn serialize_parameters_into(
     // Program ID (32 bytes)
     buf.extend_from_slice(program_id);
 
+    let used_len = buf.len();
     SerializedInput {
         buffer: buf,
+        used_len,
         metas,
         instruction_data_vaddr: MM_INPUT_START + ix_data_off as u64,
     }
+}
+
+/// Zero-slack-memset serializer operating on a pre-zeroed reusable buffer (`buf[0..buf.len()]`
+/// MUST be all `0x00` on entry — restored by `scrub_serialized_input_for_reuse` on return!).
+///
+/// Produces a 100% bit-identical Solana BPF input ABI to `serialize_parameters_into`, while
+/// skipping the `10,240`-byte realloc-slack `memset(0)` on every account (cutting per-invoke
+/// serialization memory traffic by ~10–15x!).
+pub fn serialize_parameters_zeroed_buf(
+    mut buf: Vec<u8>,
+    program_id: &[u8; 32],
+    accounts: &[InvokeAccount],
+    ix_data: &[u8],
+) -> SerializedInput {
+    let mut metas: Vec<SerializedAccountMeta> = Vec::with_capacity(accounts.len());
+    // Pass 1: compute exact `used_len` and deduplicate accounts so we resize `buf` at most once.
+    let mut total = 8usize;
+    let mut dup_of: Vec<Option<usize>> = Vec::with_capacity(accounts.len());
+    for (idx, acc) in accounts.iter().enumerate() {
+        let d = accounts[..idx].iter().position(|prev| prev.key == acc.key);
+        dup_of.push(d);
+        if d.is_some() {
+            total += 8;
+        } else {
+            let data_end = total + 88 + acc.account.data.len();
+            let aligned = align_up(data_end + MAX_PERMITTED_DATA_INCREASE, BPF_ALIGN_OF_U128);
+            total = aligned + 8; // rent_epoch
+        }
+    }
+    total += 8 + ix_data.len() + 32;
+    if buf.len() < total {
+        buf.resize(total, 0);
+    }
+
+    // Pass 2: write ONLY non-zero fields; 4-byte header pad, 7-byte dup pad, and 10 KiB slack are ALREADY 0x00!
+    buf[0..8].copy_from_slice(&(accounts.len() as u64).to_le_bytes());
+    let mut pos = 8usize;
+
+    for (idx, acc) in accounts.iter().enumerate() {
+        if let Some(first_idx) = dup_of[idx] {
+            if acc.is_signer {
+                metas[first_idx].is_signer = true;
+                buf[metas[first_idx].owner_off - 32 - 4 - 3] = 1;
+            }
+            if acc.is_writable {
+                metas[first_idx].is_writable = true;
+                buf[metas[first_idx].owner_off - 32 - 4 - 2] = 1;
+            }
+            buf[pos] = first_idx as u8;
+            pos += 8;
+            metas.push(SerializedAccountMeta {
+                original_index: idx,
+                duplicate_of: Some(first_idx),
+                lamports_off: 0,
+                data_len_off: 0,
+                data_off: 0,
+                original_data_len: 0,
+                owner_off: 0,
+                is_writable: acc.is_writable,
+                is_signer: acc.is_signer,
+            });
+            continue;
+        }
+
+        buf[pos] = 0xFF;
+        buf[pos + 1] = acc.is_signer as u8;
+        buf[pos + 2] = acc.is_writable as u8;
+        buf[pos + 3] = acc.account.executable as u8;
+        // buf[pos + 4 .. pos + 8] already 0x00
+        buf[pos + 8..pos + 40].copy_from_slice(&acc.key);
+        let owner_off = pos + 40;
+        buf[owner_off..owner_off + 32].copy_from_slice(&acc.account.owner);
+        let lamports_off = pos + 72;
+        buf[lamports_off..lamports_off + 8].copy_from_slice(&acc.account.lamports.to_le_bytes());
+        let data_len_off = pos + 80;
+        let data_len = acc.account.data.len();
+        buf[data_len_off..data_len_off + 8].copy_from_slice(&(data_len as u64).to_le_bytes());
+        let data_off = pos + 88;
+        if data_len > 0 {
+            buf[data_off..data_off + data_len].copy_from_slice(&acc.account.data);
+        }
+        // Skip `MAX_PERMITTED_DATA_INCREASE` + alignment pad (ALREADY 0x00!)
+        let rent_off = align_up(data_off + data_len + MAX_PERMITTED_DATA_INCREASE, BPF_ALIGN_OF_U128);
+        buf[rent_off..rent_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        pos = rent_off + 8;
+
+        metas.push(SerializedAccountMeta {
+            original_index: idx,
+            duplicate_of: None,
+            lamports_off,
+            data_len_off,
+            data_off,
+            original_data_len: data_len,
+            owner_off,
+            is_writable: acc.is_writable,
+            is_signer: acc.is_signer,
+        });
+    }
+
+    buf[pos..pos + 8].copy_from_slice(&(ix_data.len() as u64).to_le_bytes());
+    let ix_data_off = pos + 8;
+    if !ix_data.is_empty() {
+        buf[ix_data_off..ix_data_off + ix_data.len()].copy_from_slice(ix_data);
+    }
+    let pid_off = ix_data_off + ix_data.len();
+    buf[pid_off..pid_off + 32].copy_from_slice(program_id);
+    debug_assert_eq!(pid_off + 32, total);
+
+    SerializedInput {
+        buffer: buf,
+        used_len: total,
+        metas,
+        instruction_data_vaddr: MM_INPUT_START + ix_data_off as u64,
+    }
+}
+
+/// Restore the all-zeros invariant of a `SerializedInput` buffer produced by
+/// `serialize_parameters_zeroed_buf`, scrubbing ONLY the written headers/data/rent_epoch/ix_data
+/// and any CoW-materialized account's 10 KiB slack (skipping untouched 10 KiB slack!).
+pub fn scrub_serialized_input_for_reuse(
+    ser: &mut SerializedInput,
+    materialized_account_starts: &[usize],
+    full_scrub: bool,
+) {
+    if full_scrub {
+        ser.buffer[..ser.used_len].fill(0);
+        return;
+    }
+    let buf = &mut ser.buffer;
+    buf[0..8].fill(0);
+    let mut pos = 8usize;
+    for meta in &ser.metas {
+        if meta.duplicate_of.is_some() {
+            buf[pos] = 0;
+            pos += 8;
+            continue;
+        }
+        let data_end = meta.data_off + meta.original_data_len;
+        let rent_off = align_up(data_end + MAX_PERMITTED_DATA_INCREASE, BPF_ALIGN_OF_U128);
+        if materialized_account_starts.contains(&meta.lamports_off) {
+            // Account was written via CoW -> scrub entire header + data + 10 KiB slack + rent_epoch!
+            buf[pos..rent_off + 8].fill(0);
+        } else {
+            // Untouched account -> scrub ONLY header + data + 8B rent_epoch (skip 10 KiB slack!)
+            buf[pos..data_end].fill(0);
+            buf[rent_off..rent_off + 8].fill(0);
+        }
+        pos = rent_off + 8;
+    }
+    buf[pos..ser.used_len].fill(0);
 }
 
 /// Deserialize account mutations back from the BPF input buffer with **atomic** two-pass

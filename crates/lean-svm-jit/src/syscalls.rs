@@ -4,9 +4,15 @@
 //! (`extern "C" fn(*mut JitContext) -> u32`, returning `0` to continue or `1` to halt).
 
 use crate::crypto::{
-    create_program_address, edwards25519_add, edwards25519_mul, edwards25519_sub,
-    is_on_ed25519_curve, murmur3_32, ristretto255_add, ristretto255_mul, ristretto255_sub,
-    ristretto255_validate, secp256k1_recover, Keccak256, Sha256,
+    create_program_address, edwards25519_add, edwards25519_mul, edwards25519_multiscalar_mul,
+    edwards25519_sub, is_on_ed25519_curve, murmur3_32, ristretto255_add, ristretto255_mul,
+    ristretto255_multiscalar_mul, ristretto255_sub, ristretto255_validate, secp256k1_recover,
+    Keccak256, Sha256, Sha512,
+};
+use crate::crypto_ext::{
+    alt_bn128_g1_add, alt_bn128_g1_compress, alt_bn128_g1_decompress, alt_bn128_g1_mul,
+    alt_bn128_g2_add, alt_bn128_g2_compress, alt_bn128_g2_decompress, alt_bn128_g2_mul,
+    alt_bn128_pairing, big_mod_exp_cu_cost, big_mod_exp_le, poseidon_bn254_x5, Blake3,
 };
 use crate::jit::{ExitCode, JitContext};
 use crate::memory::{
@@ -141,9 +147,16 @@ pub struct SyscallHashes {
     pub sol_memcmp: u32,
     pub sol_sha256: u32,
     pub sol_keccak256: u32,
+    pub sol_blake3: u32,
+    pub sol_sha512: u32,
     pub sol_secp256k1_recover: u32,
     pub sol_curve_validate_point: u32,
     pub sol_curve_group_op: u32,
+    pub sol_curve_multiscalar_mul: u32,
+    pub sol_big_mod_exp: u32,
+    pub sol_poseidon: u32,
+    pub sol_alt_bn128_group_op: u32,
+    pub sol_alt_bn128_compression: u32,
     pub sol_get_clock: u32,
     pub sol_get_rent: u32,
     pub sol_get_epoch_schedule: u32,
@@ -178,9 +191,16 @@ impl SyscallHashes {
             sol_memcmp: murmur3_32(b"sol_memcmp_"),
             sol_sha256: murmur3_32(b"sol_sha256"),
             sol_keccak256: murmur3_32(b"sol_keccak256"),
+            sol_blake3: murmur3_32(b"sol_blake3"),
+            sol_sha512: murmur3_32(b"sol_sha512"),
             sol_secp256k1_recover: murmur3_32(b"sol_secp256k1_recover"),
             sol_curve_validate_point: murmur3_32(b"sol_curve_validate_point"),
             sol_curve_group_op: murmur3_32(b"sol_curve_group_op"),
+            sol_curve_multiscalar_mul: murmur3_32(b"sol_curve_multiscalar_mul"),
+            sol_big_mod_exp: murmur3_32(b"sol_big_mod_exp"),
+            sol_poseidon: murmur3_32(b"sol_poseidon"),
+            sol_alt_bn128_group_op: murmur3_32(b"sol_alt_bn128_group_op"),
+            sol_alt_bn128_compression: murmur3_32(b"sol_alt_bn128_compression"),
             sol_get_clock: murmur3_32(b"sol_get_clock_sysvar"),
             sol_get_rent: murmur3_32(b"sol_get_rent_sysvar"),
             sol_get_epoch_schedule: murmur3_32(b"sol_get_epoch_schedule_sysvar"),
@@ -214,9 +234,16 @@ impl SyscallHashes {
             || hash == self.sol_memcmp
             || hash == self.sol_sha256
             || hash == self.sol_keccak256
+            || hash == self.sol_blake3
+            || hash == self.sol_sha512
             || hash == self.sol_secp256k1_recover
             || hash == self.sol_curve_validate_point
             || hash == self.sol_curve_group_op
+            || hash == self.sol_curve_multiscalar_mul
+            || hash == self.sol_big_mod_exp
+            || hash == self.sol_poseidon
+            || hash == self.sol_alt_bn128_group_op
+            || hash == self.sol_alt_bn128_compression
             || hash == self.sol_get_clock
             || hash == self.sol_get_rent
             || hash == self.sol_get_epoch_schedule
@@ -384,12 +411,17 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let copy = src_bytes.to_vec();
+        let src_ptr = src_bytes.as_ptr();
         let Some(dst_bytes) = translate_guest_slice_mut(&ctx.regions, r1, len) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        dst_bytes.copy_from_slice(&copy);
+        let dst_ptr = dst_bytes.as_mut_ptr();
+        if len > 0 {
+            // `ptr::copy` handles both overlapping (`memmove`) and non-overlapping (`memcpy`)
+            // with zero heap allocation and full hardware SIMD vectorization!
+            core::ptr::copy(src_ptr, dst_ptr, len);
+        }
         ctx.regs[0] = 0;
         return 0;
     }
@@ -421,13 +453,18 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let mut diff: i32 = 0;
-        for i in 0..len {
-            if s1[i] != s2[i] {
-                diff = (s1[i] as i32) - (s2[i] as i32);
-                break;
+        let diff: i32 = if s1 == s2 {
+            0
+        } else {
+            let mut d = 0i32;
+            for i in 0..len {
+                if s1[i] != s2[i] {
+                    d = (s1[i] as i32) - (s2[i] as i32);
+                    break;
+                }
             }
-        }
+            d
+        };
         let Some(res_out) = translate_guest_slice_mut(&ctx.regions, r4, 4) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -437,7 +474,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         return 0;
     }
 
-    if hash == h.sol_sha256 || hash == h.sol_keccak256 {
+    if hash == h.sol_sha256 || hash == h.sol_keccak256 || hash == h.sol_blake3 || hash == h.sol_sha512 {
         let count = r2 as usize;
         if count > 20_000 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
@@ -451,9 +488,21 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let mut sha = Sha256::new();
-        let mut kec = Keccak256::new();
-        let is_keccak = hash == h.sol_keccak256;
+        enum ActiveHasher {
+            Sha256(Sha256),
+            Keccak256(Keccak256),
+            Blake3(Box<Blake3>),
+            Sha512(Sha512),
+        }
+        let mut hasher = if hash == h.sol_sha256 {
+            ActiveHasher::Sha256(Sha256::new())
+        } else if hash == h.sol_keccak256 {
+            ActiveHasher::Keccak256(Keccak256::new())
+        } else if hash == h.sol_blake3 {
+            ActiveHasher::Blake3(Box::new(Blake3::new()))
+        } else {
+            ActiveHasher::Sha512(Sha512::new())
+        };
         for i in 0..count {
             let ptr = u64::from_le_bytes(vecs[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
@@ -464,18 +513,36 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             if !consume_cu(ctx, 10i64.max((len as i64) / 2)) {
                 return 1;
             }
-            if is_keccak {
-                kec.update(chunk);
-            } else {
-                sha.update(chunk);
+            match &mut hasher {
+                ActiveHasher::Sha256(s) => s.update(chunk),
+                ActiveHasher::Keccak256(k) => k.update(chunk),
+                ActiveHasher::Blake3(b) => b.update(chunk),
+                ActiveHasher::Sha512(s) => s.update(chunk),
             }
         }
-        let digest = if is_keccak { kec.finalize() } else { sha.finalize() };
-        let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
-            ctx.exit_code = ExitCode::AccessViolation as u32;
-            return 1;
-        };
-        out.copy_from_slice(&digest);
+        match hasher {
+            ActiveHasher::Sha512(s) => {
+                let digest = s.finalize();
+                let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 64) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                out.copy_from_slice(&digest);
+            }
+            other => {
+                let digest = match other {
+                    ActiveHasher::Sha256(s) => s.finalize(),
+                    ActiveHasher::Keccak256(k) => k.finalize(),
+                    ActiveHasher::Blake3(b) => b.finalize(),
+                    ActiveHasher::Sha512(_) => unreachable!(),
+                };
+                let Some(out) = translate_guest_slice_mut(&ctx.regions, r3, 32) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                out.copy_from_slice(&digest);
+            }
+        }
         ctx.regs[0] = 0;
         return 0;
     }
@@ -586,6 +653,271 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                     return 1;
                 };
                 dst.copy_from_slice(&out_pt);
+                ctx.regs[0] = 0;
+            }
+            None => {
+                ctx.regs[0] = 1;
+            }
+        }
+        return 0;
+    }
+
+    if hash == h.sol_curve_multiscalar_mul {
+        // r1 = curve_id (0=Edwards, 1=Ristretto), r2 = scalars_addr, r3 = points_addr,
+        // r4 = points_len (<= 512), r5 = result_point_addr
+        if r4 > 512 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let (base_cost, inc_cost, is_ristretto) = match r1 {
+            0 => (2_273u64, 758u64, false),
+            1 => (2_303u64, 788u64, true),
+            _ => {
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+        };
+        let cost = base_cost.saturating_add(inc_cost.saturating_mul(r4.saturating_sub(1)));
+        if !consume_cu(ctx, cost as i64) {
+            return 1;
+        }
+        let n = r4 as usize;
+        let byte_len = n * 32;
+        let Some(scalars_bytes) = translate_guest_slice(&ctx.regions, r2, byte_len, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(points_bytes) = translate_guest_slice(&ctx.regions, r3, byte_len, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let mut scalars = Vec::with_capacity(n);
+        let mut points = Vec::with_capacity(n);
+        for i in 0..n {
+            scalars.push(scalars_bytes[i * 32..(i + 1) * 32].try_into().unwrap());
+            points.push(points_bytes[i * 32..(i + 1) * 32].try_into().unwrap());
+        }
+        let res = if is_ristretto {
+            ristretto255_multiscalar_mul(&scalars, &points)
+        } else {
+            edwards25519_multiscalar_mul(&scalars, &points)
+        };
+        match res {
+            Some(out_pt) => {
+                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r5, 32) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                dst.copy_from_slice(&out_pt);
+                ctx.regs[0] = 0;
+            }
+            None => {
+                ctx.regs[0] = 1;
+            }
+        }
+        return 0;
+    }
+
+    if hash == h.sol_big_mod_exp {
+        // Exact Agave 4.3.2 / SIMD-0529 `SyscallBigModExp`:
+        // r1 = params_addr (BigModExpParams: 6 * u64 = 48 bytes), r2 = result_addr
+        if !consume_cu(ctx, 422) {
+            return 1;
+        }
+        let Some(pbytes) = translate_guest_slice(&ctx.regions, r1, 48, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let base_addr = u64::from_le_bytes(pbytes[0..8].try_into().unwrap());
+        let base_len = u64::from_le_bytes(pbytes[8..16].try_into().unwrap());
+        let exp_addr = u64::from_le_bytes(pbytes[16..24].try_into().unwrap());
+        let exp_len = u64::from_le_bytes(pbytes[24..32].try_into().unwrap());
+        let mod_addr = u64::from_le_bytes(pbytes[32..40].try_into().unwrap());
+        let mod_len = u64::from_le_bytes(pbytes[40..48].try_into().unwrap());
+        if base_len > 512 || exp_len > 512 || mod_len > 512 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Some(exp_slice) = translate_guest_slice(&ctx.regions, exp_addr, exp_len as usize, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(op_cost) = big_mod_exp_cu_cost(base_len, mod_len, exp_slice) else {
+            ctx.cu_remaining = -1;
+            ctx.exit_code = ExitCode::OutOfCompute as u32;
+            return 1;
+        };
+        if !consume_cu(ctx, op_cost as i64) {
+            return 1;
+        }
+        let Some(base_slice) = translate_guest_slice(&ctx.regions, base_addr, base_len as usize, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(mod_slice) = translate_guest_slice(&ctx.regions, mod_addr, mod_len as usize, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(val) = big_mod_exp_le(base_slice, exp_slice, mod_slice) else {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        };
+        let Some(dst) = translate_guest_slice_mut(&ctx.regions, r2, mod_len as usize) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        dst.copy_from_slice(&val);
+        ctx.regs[0] = 0;
+        return 0;
+    }
+
+    if hash == h.sol_poseidon {
+        // Exact Agave 4.3.2 `SyscallPoseidon`:
+        // r1 = parameters (0 = Bn254X5), r2 = endianness (0 = BE, 1 = LE),
+        // r3 = vals_addr (&[&[u8]]), r4 = vals_len (<= 12), r5 = result_addr (32 bytes)
+        if r1 != 0 || (r2 != 0 && r2 != 1) || r4 > 12 {
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let cost = 61u64.saturating_mul(r4.saturating_mul(r4)).saturating_add(542);
+        if !consume_cu(ctx, cost as i64) {
+            return 1;
+        }
+        if translate_guest_slice_mut(&ctx.regions, r5, 32).is_none() {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        }
+        let count = r4 as usize;
+        let Some(vecs) = translate_guest_slice(&ctx.regions, r3, count * 16, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let mut inputs: Vec<Vec<u8>> = Vec::with_capacity(count);
+        for i in 0..count {
+            let ptr = u64::from_le_bytes(vecs[i * 16..i * 16 + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
+            let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            inputs.push(chunk.to_vec());
+        }
+        let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+        match poseidon_bn254_x5(r2 == 0, &refs) {
+            Ok(out) => {
+                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r5, 32) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                dst.copy_from_slice(&out);
+                ctx.regs[0] = 0;
+            }
+            Err(_) => {
+                ctx.regs[0] = 1;
+            }
+        }
+        return 0;
+    }
+
+    if hash == h.sol_alt_bn128_group_op {
+        // Exact Agave 4.3.2 `SyscallAltBn128`:
+        // r1 = group_op (0/0x80=G1_ADD, 4/0x84=G2_ADD, 2/0x82=G1_MUL, 6/0x86=G2_MUL, 3/0x83=PAIRING)
+        // r2 = input_addr, r3 = input_size, r4 = result_addr
+        let (cost, out_len): (u64, usize) = match r1 {
+            0 | 0x80 => (334, 64),
+            4 | 0x84 => (535, 128),
+            2 | 0x82 => (3_840, 64),
+            6 | 0x86 => (15_670, 128),
+            3 | 0x83 => {
+                let ele_len = r3 / 192;
+                let cost = 36_364u64
+                    .saturating_add(12_121u64.saturating_mul(ele_len.saturating_sub(1)))
+                    .saturating_add(85)
+                    .saturating_add(r3)
+                    .saturating_add(32);
+                (cost, 32)
+            }
+            _ => {
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+        };
+        if !consume_cu(ctx, cost as i64) {
+            return 1;
+        }
+        if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        }
+        let Some(input) = translate_guest_slice(&ctx.regions, r2, r3 as usize, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let be = (r1 & 0x80) == 0;
+        let res: Option<Vec<u8>> = match r1 & 0x7f {
+            0 => alt_bn128_g1_add(input, be).map(|a| a.to_vec()),
+            4 => alt_bn128_g2_add(input, be).map(|a| a.to_vec()),
+            2 => alt_bn128_g1_mul(input, be).map(|a| a.to_vec()),
+            6 => alt_bn128_g2_mul(input, be).map(|a| a.to_vec()),
+            3 => alt_bn128_pairing(input, be).map(|a| a.to_vec()),
+            _ => None,
+        };
+        match res {
+            Some(bytes) => {
+                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r4, out_len) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                dst.copy_from_slice(&bytes);
+                ctx.regs[0] = 0;
+            }
+            None => {
+                ctx.regs[0] = 1;
+            }
+        }
+        return 0;
+    }
+
+    if hash == h.sol_alt_bn128_compression {
+        // Exact Agave 4.3.2 `SyscallAltBn128Compression`:
+        // r1 = op (0/0x80=G1_COMP, 1/0x81=G1_DECOMP, 2/0x82=G2_COMP, 3/0x83=G2_DECOMP)
+        // r2 = input_addr, r3 = input_size, r4 = result_addr
+        let (cost, out_len): (u64, usize) = match r1 {
+            0 | 0x80 => (100 + 30, 32),
+            1 | 0x81 => (100 + 398, 64),
+            2 | 0x82 => (100 + 86, 64),
+            3 | 0x83 => (100 + 13_610, 128),
+            _ => {
+                ctx.exit_code = ExitCode::SyscallAbort as u32;
+                return 1;
+            }
+        };
+        if !consume_cu(ctx, cost as i64) {
+            return 1;
+        }
+        if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        }
+        let Some(input) = translate_guest_slice(&ctx.regions, r2, r3 as usize, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let be = (r1 & 0x80) == 0;
+        let res: Option<Vec<u8>> = match r1 & 0x7f {
+            0 => alt_bn128_g1_compress(input, be).map(|a| a.to_vec()),
+            1 => alt_bn128_g1_decompress(input, be).map(|a| a.to_vec()),
+            2 => alt_bn128_g2_compress(input, be).map(|a| a.to_vec()),
+            3 => alt_bn128_g2_decompress(input, be).map(|a| a.to_vec()),
+            _ => None,
+        };
+        match res {
+            Some(bytes) => {
+                let Some(dst) = translate_guest_slice_mut(&ctx.regions, r4, out_len) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                dst.copy_from_slice(&bytes);
                 ctx.regs[0] = 0;
             }
             None => {
@@ -789,11 +1121,16 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.regs[0] = 1;
             return 0;
         }
+        if hash == h.sol_try_find_pda && seeds_len > 15 {
+            ctx.regs[0] = 1;
+            return 0;
+        }
         let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, r1, seeds_len * 16, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        let mut owned_seeds: Vec<Vec<u8>> = Vec::with_capacity(seeds_len);
+        // Zero-allocation pre-hashing of all seed slices once!
+        let mut base_sha = Sha256::new();
         for i in 0..seeds_len {
             let ptr = u64::from_le_bytes(seed_hdrs[i * 16..i * 16 + 8].try_into().unwrap());
             let len = u64::from_le_bytes(seed_hdrs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
@@ -805,7 +1142,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            owned_seeds.push(s.to_vec());
+            base_sha.update(s);
         }
         let Some(prog_bytes) = translate_guest_slice(&ctx.regions, r3, 32, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
@@ -813,30 +1150,33 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         let mut prog_id = [0u8; 32];
         prog_id.copy_from_slice(prog_bytes);
-        let refs: Vec<&[u8]> = owned_seeds.iter().map(|v| v.as_slice()).collect();
 
         if hash == h.sol_create_pda {
-            match create_program_address(&refs, &prog_id) {
-                Some(pda) => {
-                    let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 32) else {
-                        ctx.exit_code = ExitCode::AccessViolation as u32;
-                        return 1;
-                    };
-                    out.copy_from_slice(&pda);
-                    ctx.regs[0] = 0;
-                }
-                None => ctx.regs[0] = 1,
+            base_sha.update(&prog_id);
+            base_sha.update(b"ProgramDerivedAddress");
+            let candidate = base_sha.finalize();
+            if !is_on_ed25519_curve(&candidate) {
+                let Some(out) = translate_guest_slice_mut(&ctx.regions, r4, 32) else {
+                    ctx.exit_code = ExitCode::AccessViolation as u32;
+                    return 1;
+                };
+                out.copy_from_slice(&candidate);
+                ctx.regs[0] = 0;
+            } else {
+                ctx.regs[0] = 1;
             }
         } else {
             // Exact Agave 4.x: charges `1500` CUs per bump iteration tried (255 down to `bump`)!
             let mut bump = 255u8;
             let mut found = None;
             loop {
-                let bump_slice = [bump];
-                let mut all_refs = refs.clone();
-                all_refs.push(&bump_slice);
-                if let Some(pda) = create_program_address(&all_refs, &prog_id) {
-                    found = Some((pda, bump));
+                let mut h_try = base_sha.clone();
+                h_try.update(&[bump]);
+                h_try.update(&prog_id);
+                h_try.update(b"ProgramDerivedAddress");
+                let candidate = h_try.finalize();
+                if !is_on_ed25519_curve(&candidate) {
+                    found = Some((candidate, bump));
                     break;
                 }
                 if bump == 0 {

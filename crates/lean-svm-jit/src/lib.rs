@@ -22,8 +22,11 @@
 
 #[cfg(all(target_arch = "aarch64", unix))]
 pub mod aarch64_jit;
+#[cfg(all(target_arch = "aarch64", unix))]
+pub mod aarch64_validator;
 pub mod builtins;
 pub mod crypto;
+pub mod crypto_ext;
 pub mod elf_so;
 pub mod jit;
 pub mod memory;
@@ -32,6 +35,7 @@ pub mod runtime;
 pub mod runtime_validator;
 pub mod sbpf;
 pub mod sbpf_jit;
+pub mod sealevel;
 pub mod syscalls;
 pub mod x64;
 

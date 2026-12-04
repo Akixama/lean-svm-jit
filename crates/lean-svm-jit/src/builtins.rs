@@ -7,7 +7,7 @@
 //! - SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`): `pinocchio_token_program.so`
 //! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
 
-use crate::crypto::{find_program_address, Sha256};
+use crate::crypto::{create_program_address, ed25519_verify, find_program_address, Sha256};
 use crate::memory::InvokeAccount;
 use crate::syscalls::RentData;
 
@@ -51,6 +51,18 @@ pub const ATA_PROGRAM_ID: [u8; 32] = [
 pub const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] = [
     2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22,
     193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
+];
+
+/// `Ed25519SigVerify111111111111111111111111111`
+pub const ED25519_PROGRAM_ID: [u8; 32] = [
+    3, 125, 70, 214, 124, 147, 251, 190, 18, 249, 66, 143, 131, 141, 64, 255, 5, 112, 116, 73, 39,
+    244, 138, 100, 252, 202, 112, 68, 128, 0, 0, 0,
+];
+
+/// `AddressLookupTab1e1111111111111111111111111`
+pub const ADDRESS_LOOKUP_TABLE_PROGRAM_ID: [u8; 32] = [
+    2, 119, 166, 175, 151, 51, 155, 122, 200, 141, 24, 146, 201, 4, 70, 245, 0, 2, 48, 146, 102,
+    246, 46, 83, 193, 24, 36, 73, 130, 0, 0, 0,
 ];
 
 /// `SysvarC1ock11111111111111111111111111111111`
@@ -129,6 +141,9 @@ pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
         || *program_id == COMPUTE_BUDGET_PROGRAM_ID
         || *program_id == ATA_PROGRAM_ID
+        || *program_id == ED25519_PROGRAM_ID
+        || *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID
+        || *program_id == BPF_LOADER_UPGRADEABLE_ID
 }
 
 /// Execute a built-in program instruction in-place. Returns `Ok(cu_cost)` or `Err(error_code)`.
@@ -137,7 +152,15 @@ pub fn execute_builtin(
     accounts: &mut [InvokeAccount],
     data: &[u8],
 ) -> Result<u64, u64> {
-    execute_builtin_with_context(program_id, accounts, data, &[0u8; 32], &RentData::default())
+    execute_builtin_with_full_context(
+        program_id,
+        accounts,
+        data,
+        &[0u8; 32],
+        0,
+        &RentData::default(),
+        &[],
+    )
 }
 
 /// Execute a built-in program instruction with explicit blockhash and rent context
@@ -149,10 +172,31 @@ pub fn execute_builtin_with_context(
     blockhash: &[u8; 32],
     rent: &RentData,
 ) -> Result<u64, u64> {
+    execute_builtin_with_full_context(program_id, accounts, data, blockhash, 0, rent, &[])
+}
+
+/// Execute a built-in / precompile program instruction with full transaction context
+/// (`blockhash`, `slot`, `rent`, and all top-level transaction instruction data slices for
+/// cross-instruction `Ed25519SigVerify` references).
+pub fn execute_builtin_with_full_context(
+    program_id: &[u8; 32],
+    accounts: &mut [InvokeAccount],
+    data: &[u8],
+    blockhash: &[u8; 32],
+    slot: u64,
+    rent: &RentData,
+    tx_ix_datas: &[&[u8]],
+) -> Result<u64, u64> {
     if *program_id == SYSTEM_PROGRAM_ID {
         exec_system_program(accounts, data, blockhash, rent).map(|()| 150)
     } else if *program_id == COMPUTE_BUDGET_PROGRAM_ID {
         Ok(150)
+    } else if *program_id == ED25519_PROGRAM_ID {
+        verify_ed25519_precompile(data, tx_ix_datas).map(|()| 0)
+    } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+        exec_address_lookup_table_program(accounts, data, slot, rent).map(|()| 750)
+    } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
+        exec_bpf_loader_upgradeable(accounts, data, slot, rent).map(|()| 2_370)
     } else if *program_id == ATA_PROGRAM_ID {
         exec_ata_program(accounts, data).map(|()| 5_000)
     } else {
@@ -684,4 +728,1066 @@ fn exec_ata_program(accounts: &mut [InvokeAccount], data: &[u8]) -> Result<(), u
     accounts[1].account.data[32..64].copy_from_slice(&owner);
     accounts[1].account.data[108] = 1; // Initialized
     Ok(())
+}
+
+// ============================================================================
+// Ed25519SigVerify Precompile (`Ed25519SigVerify111111111111111111111111111`)
+// ============================================================================
+
+/// Exact Agave `solana_sdk::ed25519_instruction::verify` (0 CU precompile).
+/// Supports cross-instruction signature/pubkey/message references via `tx_ix_datas`.
+pub fn verify_ed25519_precompile(data: &[u8], tx_ix_datas: &[&[u8]]) -> Result<(), u64> {
+    const OFFSETS_START: usize = 2;
+    const OFFSETS_SIZE: usize = 14;
+    if data.len() < OFFSETS_START {
+        return Err(1); // InvalidInstructionDataSize
+    }
+    let num_sigs = data[0] as usize;
+    if num_sigs == 0 && data.len() > OFFSETS_START {
+        return Err(1);
+    }
+    let expected = num_sigs
+        .saturating_mul(OFFSETS_SIZE)
+        .saturating_add(OFFSETS_START);
+    if data.len() < expected {
+        return Err(1);
+    }
+    let get_slice = |ix_idx: u16, offset: u16, size: usize| -> Result<&[u8], u64> {
+        let src = if ix_idx == u16::MAX {
+            data
+        } else {
+            tx_ix_datas.get(ix_idx as usize).copied().ok_or(2u64)?
+        };
+        let start = offset as usize;
+        let end = start.saturating_add(size);
+        src.get(start..end).ok_or(2u64)
+    };
+    for i in 0..num_sigs {
+        let off = OFFSETS_START + i * OFFSETS_SIZE;
+        let sig_offset = u16::from_le_bytes([data[off], data[off + 1]]);
+        let sig_ix = u16::from_le_bytes([data[off + 2], data[off + 3]]);
+        let pk_offset = u16::from_le_bytes([data[off + 4], data[off + 5]]);
+        let pk_ix = u16::from_le_bytes([data[off + 6], data[off + 7]]);
+        let msg_offset = u16::from_le_bytes([data[off + 8], data[off + 9]]);
+        let msg_size = u16::from_le_bytes([data[off + 10], data[off + 11]]) as usize;
+        let msg_ix = u16::from_le_bytes([data[off + 12], data[off + 13]]);
+
+        let sig_bytes = get_slice(sig_ix, sig_offset, 64)?;
+        let pk_bytes = get_slice(pk_ix, pk_offset, 32)?;
+        let msg_bytes = get_slice(msg_ix, msg_offset, msg_size)?;
+
+        let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| 3u64)?;
+        let pk: [u8; 32] = pk_bytes.try_into().map_err(|_| 4u64)?;
+        if !ed25519_verify(&pk, &sig, msg_bytes) {
+            return Err(3); // InvalidSignature
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Address Lookup Table Builtin (`AddressLookupTab1e1111111111111111111111111`)
+// ============================================================================
+
+const LOOKUP_TABLE_META_SIZE: usize = 56;
+const LOOKUP_TABLE_MAX_ADDRESSES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct AltMeta {
+    deactivation_slot: u64,
+    last_extended_slot: u64,
+    last_extended_slot_start_index: u8,
+    authority: Option<[u8; 32]>,
+}
+
+fn parse_alt_meta(data: &[u8]) -> Result<AltMeta, u64> {
+    if data.len() < LOOKUP_TABLE_META_SIZE || (data.len() - LOOKUP_TABLE_META_SIZE) % 32 != 0 {
+        return Err(4u64 << 32); // InvalidAccountData
+    }
+    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if disc != 1 {
+        return Err(4u64 << 32);
+    }
+    let deactivation_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
+    let last_extended_slot = u64::from_le_bytes(data[12..20].try_into().unwrap());
+    let last_extended_slot_start_index = data[20];
+    let authority = match data[21] {
+        0 => None,
+        1 => {
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&data[22..54]);
+            Some(k)
+        }
+        _ => return Err(4u64 << 32),
+    };
+    Ok(AltMeta {
+        deactivation_slot,
+        last_extended_slot,
+        last_extended_slot_start_index,
+        authority,
+    })
+}
+
+fn write_alt_meta(data: &mut [u8], meta: AltMeta) -> Result<(), u64> {
+    if data.len() < LOOKUP_TABLE_META_SIZE {
+        return Err(4u64 << 32);
+    }
+    data[..LOOKUP_TABLE_META_SIZE].fill(0);
+    data[0..4].copy_from_slice(&1u32.to_le_bytes());
+    data[4..12].copy_from_slice(&meta.deactivation_slot.to_le_bytes());
+    data[12..20].copy_from_slice(&meta.last_extended_slot.to_le_bytes());
+    data[20] = meta.last_extended_slot_start_index;
+    if let Some(auth) = meta.authority {
+        data[21] = 1;
+        data[22..54].copy_from_slice(&auth);
+    } else {
+        data[21] = 0;
+    }
+    Ok(())
+}
+
+fn exec_address_lookup_table_program(
+    accounts: &mut [InvokeAccount],
+    data: &[u8],
+    slot: u64,
+    rent: &RentData,
+) -> Result<(), u64> {
+    if data.len() < 4 {
+        return Err(3u64 << 32);
+    }
+    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    match disc {
+        // 0: CreateLookupTable { recent_slot: u64, bump_seed: u8 }
+        0 => {
+            if data.len() < 4 + 8 + 1 || accounts.len() < 3 {
+                return Err(3u64 << 32);
+            }
+            let recent_slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
+            let bump_seed = data[12];
+            if !accounts[2].is_signer {
+                return Err(8u64 << 32); // MissingRequiredSignature
+            }
+            let authority_key = accounts[1].key;
+            let table_key = accounts[0].key;
+            let derived = create_program_address(
+                &[&authority_key, &recent_slot.to_le_bytes(), &[bump_seed]],
+                &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            )
+            .ok_or(2u64 << 32)?;
+            if table_key != derived {
+                return Err(2u64 << 32); // InvalidArgument
+            }
+            // Mainnet `relax_authority_signer_check_for_lookup_table_creation`: idempotent if already owned by ALT
+            if accounts[0].account.owner == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Ok(());
+            }
+            if !accounts[0].is_writable {
+                return Err(5);
+            }
+            let required = rent
+                .minimum_balance(LOOKUP_TABLE_META_SIZE)
+                .max(1)
+                .saturating_sub(accounts[0].account.lamports);
+            if required > 0 {
+                sys_transfer_verified(accounts, 2, 0, required)?;
+            }
+            if !accounts[0].account.data.is_empty() || accounts[0].account.owner != SYSTEM_PROGRAM_ID {
+                return Err(1u64 << 32);
+            }
+            accounts[0].account.data = vec![0u8; LOOKUP_TABLE_META_SIZE];
+            accounts[0].account.owner = ADDRESS_LOOKUP_TABLE_PROGRAM_ID;
+            write_alt_meta(
+                &mut accounts[0].account.data,
+                AltMeta {
+                    deactivation_slot: u64::MAX,
+                    last_extended_slot: 0,
+                    last_extended_slot_start_index: 0,
+                    authority: Some(authority_key),
+                },
+            )
+        }
+        // 1: FreezeLookupTable
+        1 => {
+            if accounts.len() < 2 {
+                return Err(11u64 << 32);
+            }
+            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Err(23u64 << 32);
+            }
+            if !accounts[1].is_signer {
+                return Err(8u64 << 32);
+            }
+            let authority_key = accounts[1].key;
+            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
+            if meta.authority.is_none() {
+                return Err(14u64 << 32); // Immutable
+            }
+            if meta.authority != Some(authority_key) {
+                return Err(15u64 << 32); // IncorrectAuthority
+            }
+            if meta.deactivation_slot != u64::MAX {
+                return Err(2u64 << 32);
+            }
+            let num_addrs = (accounts[0].account.data.len() - LOOKUP_TABLE_META_SIZE) / 32;
+            if num_addrs == 0 {
+                return Err(3u64 << 32);
+            }
+            if !accounts[0].is_writable {
+                return Err(5);
+            }
+            meta.authority = None;
+            write_alt_meta(&mut accounts[0].account.data, meta)
+        }
+        // 2: ExtendLookupTable { new_addresses: Vec<Pubkey> }
+        2 => {
+            if data.len() < 12 || accounts.len() < 2 {
+                return Err(3u64 << 32);
+            }
+            let count = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
+            if count == 0 || data.len() < 12 + count.saturating_mul(32) {
+                return Err(3u64 << 32);
+            }
+            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Err(23u64 << 32);
+            }
+            if !accounts[1].is_signer {
+                return Err(8u64 << 32);
+            }
+            if !accounts[0].is_writable {
+                return Err(5);
+            }
+            let authority_key = accounts[1].key;
+            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
+            if meta.authority.is_none() {
+                return Err(14u64 << 32);
+            }
+            if meta.authority != Some(authority_key) {
+                return Err(15u64 << 32);
+            }
+            if meta.deactivation_slot != u64::MAX {
+                return Err(2u64 << 32);
+            }
+            let cur_addrs = (accounts[0].account.data.len() - LOOKUP_TABLE_META_SIZE) / 32;
+            if cur_addrs >= LOOKUP_TABLE_MAX_ADDRESSES {
+                return Err(2u64 << 32);
+            }
+            let new_addrs = cur_addrs.saturating_add(count);
+            if new_addrs > LOOKUP_TABLE_MAX_ADDRESSES {
+                return Err(3u64 << 32);
+            }
+            if slot != meta.last_extended_slot {
+                meta.last_extended_slot = slot;
+                meta.last_extended_slot_start_index = cur_addrs as u8;
+            }
+            write_alt_meta(&mut accounts[0].account.data, meta)?;
+            accounts[0]
+                .account
+                .data
+                .extend_from_slice(&data[12..12 + count * 32]);
+            let new_len = accounts[0].account.data.len();
+            let required = rent
+                .minimum_balance(new_len)
+                .max(1)
+                .saturating_sub(accounts[0].account.lamports);
+            if required > 0 {
+                if accounts.len() < 3 || !accounts[2].is_signer {
+                    return Err(8u64 << 32);
+                }
+                sys_transfer_verified(accounts, 2, 0, required)?;
+            }
+            Ok(())
+        }
+        // 3: DeactivateLookupTable
+        3 => {
+            if accounts.len() < 2 {
+                return Err(11u64 << 32);
+            }
+            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Err(23u64 << 32);
+            }
+            if !accounts[1].is_signer {
+                return Err(8u64 << 32);
+            }
+            if !accounts[0].is_writable {
+                return Err(5);
+            }
+            let authority_key = accounts[1].key;
+            let mut meta = parse_alt_meta(&accounts[0].account.data)?;
+            if meta.authority.is_none() {
+                return Err(14u64 << 32);
+            }
+            if meta.authority != Some(authority_key) {
+                return Err(15u64 << 32);
+            }
+            if meta.deactivation_slot != u64::MAX {
+                return Err(2u64 << 32);
+            }
+            meta.deactivation_slot = slot;
+            write_alt_meta(&mut accounts[0].account.data, meta)
+        }
+        // 4: CloseLookupTable
+        4 => {
+            if accounts.len() < 3 {
+                return Err(11u64 << 32);
+            }
+            if accounts[0].account.owner != ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+                return Err(23u64 << 32);
+            }
+            if !accounts[1].is_signer {
+                return Err(8u64 << 32);
+            }
+            if accounts[0].key == accounts[2].key || !accounts[0].is_writable || !accounts[2].is_writable {
+                return Err(2u64 << 32);
+            }
+            let authority_key = accounts[1].key;
+            let meta = parse_alt_meta(&accounts[0].account.data)?;
+            if meta.authority.is_none() {
+                return Err(14u64 << 32);
+            }
+            if meta.authority != Some(authority_key) {
+                return Err(15u64 << 32);
+            }
+            if meta.deactivation_slot == u64::MAX
+                || slot <= meta.deactivation_slot.saturating_add(512)
+            {
+                return Err(2u64 << 32);
+            }
+            let lamports = accounts[0].account.lamports;
+            accounts[2].account.lamports = accounts[2]
+                .account
+                .lamports
+                .checked_add(lamports)
+                .ok_or(1u64)?;
+            accounts[0].account.lamports = 0;
+            accounts[0].account.data.clear();
+            Ok(())
+        }
+        _ => Err(3u64 << 32),
+    }
+}
+
+// ============================================================================
+// BPF Loader Upgradeable Builtin (`BPFLoaderUpgradeab1e11111111111111111111111`)
+// ============================================================================
+
+const LOADER_V3_UNINIT_SIZE: usize = 4;
+const LOADER_V3_BUFFER_META_SIZE: usize = 37;
+const LOADER_V3_PROGRAM_SIZE: usize = 36;
+const LOADER_V3_PROGRAMDATA_META_SIZE: usize = 45;
+
+enum LoaderV3State {
+    Uninitialized,
+    Buffer { authority: Option<[u8; 32]> },
+    Program { programdata_address: [u8; 32] },
+    ProgramData { slot: u64, authority: Option<[u8; 32]> },
+}
+
+fn parse_loader_v3_state(data: &[u8]) -> Result<LoaderV3State, u64> {
+    if data.len() < 4 {
+        return Err(4u64 << 32);
+    }
+    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    match disc {
+        0 => Ok(LoaderV3State::Uninitialized),
+        1 => {
+            if data.len() < 5 {
+                return Err(4u64 << 32);
+            }
+            let auth = match data[4] {
+                0 => None,
+                1 => {
+                    if data.len() < LOADER_V3_BUFFER_META_SIZE {
+                        return Err(4u64 << 32);
+                    }
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(&data[5..37]);
+                    Some(k)
+                }
+                _ => return Err(4u64 << 32),
+            };
+            Ok(LoaderV3State::Buffer { authority: auth })
+        }
+        2 => {
+            if data.len() < LOADER_V3_PROGRAM_SIZE {
+                return Err(4u64 << 32);
+            }
+            let mut k = [0u8; 32];
+            k.copy_from_slice(&data[4..36]);
+            Ok(LoaderV3State::Program {
+                programdata_address: k,
+            })
+        }
+        3 => {
+            if data.len() < 13 {
+                return Err(4u64 << 32);
+            }
+            let slot = u64::from_le_bytes(data[4..12].try_into().unwrap());
+            let auth = match data[12] {
+                0 => None,
+                1 => {
+                    if data.len() < LOADER_V3_PROGRAMDATA_META_SIZE {
+                        return Err(4u64 << 32);
+                    }
+                    let mut k = [0u8; 32];
+                    k.copy_from_slice(&data[13..45]);
+                    Some(k)
+                }
+                _ => return Err(4u64 << 32),
+            };
+            Ok(LoaderV3State::ProgramData {
+                slot,
+                authority: auth,
+            })
+        }
+        _ => Err(4u64 << 32),
+    }
+}
+
+fn write_loader_v3_state(data: &mut [u8], st: &LoaderV3State) -> Result<(), u64> {
+    match st {
+        LoaderV3State::Uninitialized => {
+            if data.len() < LOADER_V3_UNINIT_SIZE {
+                return Err(10u64 << 32);
+            }
+            data[0..4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        LoaderV3State::Buffer { authority } => {
+            let need = if authority.is_some() { LOADER_V3_BUFFER_META_SIZE } else { 5 };
+            if data.len() < need {
+                return Err(10u64 << 32);
+            }
+            data[0..4].copy_from_slice(&1u32.to_le_bytes());
+            if let Some(k) = authority {
+                data[4] = 1;
+                data[5..37].copy_from_slice(k);
+            } else {
+                data[4] = 0;
+            }
+        }
+        LoaderV3State::Program { programdata_address } => {
+            if data.len() < LOADER_V3_PROGRAM_SIZE {
+                return Err(10u64 << 32);
+            }
+            data[0..4].copy_from_slice(&2u32.to_le_bytes());
+            data[4..36].copy_from_slice(programdata_address);
+        }
+        LoaderV3State::ProgramData { slot, authority } => {
+            let need = if authority.is_some() { LOADER_V3_PROGRAMDATA_META_SIZE } else { 13 };
+            if data.len() < need {
+                return Err(10u64 << 32);
+            }
+            data[0..4].copy_from_slice(&3u32.to_le_bytes());
+            data[4..12].copy_from_slice(&slot.to_le_bytes());
+            if let Some(k) = authority {
+                data[12] = 1;
+                data[13..45].copy_from_slice(k);
+            } else {
+                data[12] = 0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn exec_bpf_loader_upgradeable(
+    accounts: &mut [InvokeAccount],
+    data: &[u8],
+    slot: u64,
+    rent: &RentData,
+) -> Result<(), u64> {
+    if data.len() < 4 {
+        return Err(3u64 << 32);
+    }
+    let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    match disc {
+        // 0: InitializeBuffer
+        0 => {
+            if accounts.len() < 2 || !accounts[0].is_writable {
+                return Err(11u64 << 32);
+            }
+            if !matches!(parse_loader_v3_state(&accounts[0].account.data)?, LoaderV3State::Uninitialized) {
+                return Err(6u64 << 32); // AccountAlreadyInitialized
+            }
+            let auth = accounts[1].key;
+            write_loader_v3_state(
+                &mut accounts[0].account.data,
+                &LoaderV3State::Buffer { authority: Some(auth) },
+            )
+        }
+        // 1: Write { offset: u32, bytes: Vec<u8> }
+        1 => {
+            if data.len() < 16 || accounts.len() < 2 || !accounts[0].is_writable {
+                return Err(3u64 << 32);
+            }
+            let offset = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            let len = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
+            if 16usize.saturating_add(len) > data.len() {
+                return Err(3u64 << 32);
+            }
+            let bytes = &data[16..16 + len];
+            match parse_loader_v3_state(&accounts[0].account.data)? {
+                LoaderV3State::Buffer { authority } => {
+                    let Some(auth) = authority else {
+                        return Err(14u64 << 32);
+                    };
+                    if auth != accounts[1].key {
+                        return Err(15u64 << 32);
+                    }
+                    if !accounts[1].is_signer {
+                        return Err(8u64 << 32);
+                    }
+                }
+                _ => return Err(4u64 << 32),
+            }
+            let start = LOADER_V3_BUFFER_META_SIZE.saturating_add(offset);
+            let end = start.saturating_add(bytes.len());
+            if end > accounts[0].account.data.len() {
+                return Err(10u64 << 32); // AccountDataTooSmall
+            }
+            accounts[0].account.data[start..end].copy_from_slice(bytes);
+            Ok(())
+        }
+        // 2: DeployWithMaxDataLen { max_data_len: u64 }
+        2 => {
+            if data.len() < 12 || accounts.len() < 8 {
+                return Err(3u64 << 32);
+            }
+            let max_data_len = u64::from_le_bytes(data[4..12].try_into().unwrap()) as usize;
+            let authority_key = accounts[7].key;
+            if !accounts[7].is_signer || !accounts[0].is_signer {
+                return Err(8u64 << 32);
+            }
+            if !matches!(parse_loader_v3_state(&accounts[2].account.data)?, LoaderV3State::Uninitialized) {
+                return Err(6u64 << 32);
+            }
+            if accounts[2].account.data.len() < LOADER_V3_PROGRAM_SIZE {
+                return Err(10u64 << 32);
+            }
+            if accounts[2].account.lamports < rent.minimum_balance(accounts[2].account.data.len()) {
+                return Err(24u64 << 32);
+            }
+            if !accounts[3].is_writable || accounts[3].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return Err(2u64 << 32);
+            }
+            match parse_loader_v3_state(&accounts[3].account.data)? {
+                LoaderV3State::Buffer { authority } if authority == Some(authority_key) => {}
+                _ => return Err(15u64 << 32),
+            }
+            let buf_data_len = accounts[3]
+                .account
+                .data
+                .len()
+                .saturating_sub(LOADER_V3_BUFFER_META_SIZE);
+            if accounts[3].account.data.len() < LOADER_V3_BUFFER_META_SIZE || buf_data_len == 0 {
+                return Err(4u64 << 32);
+            }
+            if max_data_len < buf_data_len {
+                return Err(10u64 << 32);
+            }
+            let pd_len = LOADER_V3_PROGRAMDATA_META_SIZE.saturating_add(max_data_len);
+            if (pd_len as u64) > MAX_PERMITTED_DATA_LENGTH {
+                return Err(2u64 << 32);
+            }
+            let new_program_id = accounts[2].key;
+            let (derived_pd, _) =
+                find_program_address(&[&new_program_id], &BPF_LOADER_UPGRADEABLE_ID)
+                    .ok_or(2u64 << 32)?;
+            if derived_pd != accounts[1].key {
+                return Err(2u64 << 32);
+            }
+            // Drain buffer lamports to payer
+            let buf_lamports = accounts[3].account.lamports;
+            accounts[0].account.lamports = accounts[0]
+                .account
+                .lamports
+                .checked_add(buf_lamports)
+                .ok_or(1u64)?;
+            accounts[3].account.lamports = 0;
+            // Create ProgramData account
+            let pd_lamports = rent.minimum_balance(pd_len).max(1);
+            sys_transfer_verified(accounts, 0, 1, pd_lamports)?;
+            accounts[1].account.owner = BPF_LOADER_UPGRADEABLE_ID;
+            accounts[1].account.data = vec![0u8; pd_len];
+            write_loader_v3_state(
+                &mut accounts[1].account.data,
+                &LoaderV3State::ProgramData {
+                    slot,
+                    authority: Some(authority_key),
+                },
+            )?;
+            let elf_bytes = accounts[3].account.data[LOADER_V3_BUFFER_META_SIZE..].to_vec();
+            accounts[1].account.data
+                [LOADER_V3_PROGRAMDATA_META_SIZE..LOADER_V3_PROGRAMDATA_META_SIZE + buf_data_len]
+                .copy_from_slice(&elf_bytes);
+            accounts[3].account.data.truncate(LOADER_V3_BUFFER_META_SIZE);
+            // Initialize Program account
+            write_loader_v3_state(
+                &mut accounts[2].account.data,
+                &LoaderV3State::Program {
+                    programdata_address: derived_pd,
+                },
+            )?;
+            accounts[2].account.executable = true;
+            Ok(())
+        }
+        // 3: Upgrade
+        3 => {
+            if accounts.len() < 7 {
+                return Err(11u64 << 32);
+            }
+            let pd_key = accounts[0].key;
+            let authority_key = accounts[6].key;
+            if !accounts[1].is_writable || accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return Err(2u64 << 32);
+            }
+            match parse_loader_v3_state(&accounts[1].account.data)? {
+                LoaderV3State::Program { programdata_address } if programdata_address == pd_key => {}
+                _ => return Err(2u64 << 32),
+            }
+            if !accounts[2].is_writable || accounts[2].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                return Err(2u64 << 32);
+            }
+            match parse_loader_v3_state(&accounts[2].account.data)? {
+                LoaderV3State::Buffer { authority } => {
+                    if authority != Some(authority_key) {
+                        return Err(15u64 << 32);
+                    }
+                    if !accounts[6].is_signer {
+                        return Err(8u64 << 32);
+                    }
+                }
+                _ => return Err(2u64 << 32),
+            }
+            let buf_data_len = accounts[2]
+                .account
+                .data
+                .len()
+                .saturating_sub(LOADER_V3_BUFFER_META_SIZE);
+            if accounts[2].account.data.len() < LOADER_V3_BUFFER_META_SIZE || buf_data_len == 0 {
+                return Err(4u64 << 32);
+            }
+            let pd_required = rent.minimum_balance(accounts[0].account.data.len()).max(1);
+            if accounts[0].account.data.len()
+                < LOADER_V3_PROGRAMDATA_META_SIZE.saturating_add(buf_data_len)
+            {
+                return Err(10u64 << 32);
+            }
+            let total_lamports = accounts[0]
+                .account
+                .lamports
+                .saturating_add(accounts[2].account.lamports);
+            if total_lamports < pd_required {
+                return Err(1);
+            }
+            match parse_loader_v3_state(&accounts[0].account.data)? {
+                LoaderV3State::ProgramData {
+                    slot: prev_slot,
+                    authority,
+                } => {
+                    if prev_slot == slot {
+                        return Err(2u64 << 32);
+                    }
+                    if authority.is_none() {
+                        return Err(14u64 << 32);
+                    }
+                    if authority != Some(authority_key) {
+                        return Err(15u64 << 32);
+                    }
+                }
+                _ => return Err(4u64 << 32),
+            }
+            let elf_bytes = accounts[2].account.data[LOADER_V3_BUFFER_META_SIZE..].to_vec();
+            write_loader_v3_state(
+                &mut accounts[0].account.data,
+                &LoaderV3State::ProgramData {
+                    slot,
+                    authority: Some(authority_key),
+                },
+            )?;
+            let end = LOADER_V3_PROGRAMDATA_META_SIZE + buf_data_len;
+            accounts[0].account.data[LOADER_V3_PROGRAMDATA_META_SIZE..end]
+                .copy_from_slice(&elf_bytes);
+            accounts[0].account.data[end..].fill(0);
+            let spill = total_lamports - pd_required;
+            accounts[3].account.lamports = accounts[3]
+                .account
+                .lamports
+                .checked_add(spill)
+                .ok_or(1u64)?;
+            accounts[2].account.lamports = 0;
+            accounts[0].account.lamports = pd_required;
+            accounts[2].account.data.truncate(LOADER_V3_BUFFER_META_SIZE);
+            Ok(())
+        }
+        // 4: SetAuthority / 7: SetAuthorityChecked
+        4 | 7 => {
+            let checked = disc == 7;
+            if accounts.len() < if checked { 3 } else { 2 } || !accounts[0].is_writable {
+                return Err(11u64 << 32);
+            }
+            let cur_auth = accounts[1].key;
+            let new_auth = accounts.get(2).map(|a| a.key);
+            if !accounts[1].is_signer {
+                return Err(8u64 << 32);
+            }
+            if checked && !accounts[2].is_signer {
+                return Err(8u64 << 32);
+            }
+            match parse_loader_v3_state(&accounts[0].account.data)? {
+                LoaderV3State::Buffer { authority } => {
+                    if new_auth.is_none() {
+                        return Err(15u64 << 32);
+                    }
+                    if authority.is_none() {
+                        return Err(14u64 << 32);
+                    }
+                    if authority != Some(cur_auth) {
+                        return Err(15u64 << 32);
+                    }
+                    write_loader_v3_state(
+                        &mut accounts[0].account.data,
+                        &LoaderV3State::Buffer { authority: new_auth },
+                    )
+                }
+                LoaderV3State::ProgramData {
+                    slot: pd_slot,
+                    authority,
+                } => {
+                    if authority.is_none() {
+                        return Err(14u64 << 32);
+                    }
+                    if authority != Some(cur_auth) {
+                        return Err(15u64 << 32);
+                    }
+                    write_loader_v3_state(
+                        &mut accounts[0].account.data,
+                        &LoaderV3State::ProgramData {
+                            slot: pd_slot,
+                            authority: new_auth,
+                        },
+                    )
+                }
+                _ => Err(2u64 << 32),
+            }
+        }
+        // 5: Close
+        5 => {
+            if accounts.len() < 2 || accounts[0].key == accounts[1].key || !accounts[0].is_writable {
+                return Err(2u64 << 32);
+            }
+            let st = parse_loader_v3_state(&accounts[0].account.data)?;
+            match st {
+                LoaderV3State::Uninitialized => {}
+                LoaderV3State::Buffer { authority } => {
+                    if accounts.len() < 3 {
+                        return Err(11u64 << 32);
+                    }
+                    let Some(auth) = authority else {
+                        return Err(14u64 << 32);
+                    };
+                    if auth != accounts[2].key || !accounts[2].is_signer {
+                        return Err(15u64 << 32);
+                    }
+                }
+                LoaderV3State::ProgramData {
+                    slot: pd_slot,
+                    authority,
+                } => {
+                    if accounts.len() < 4 {
+                        return Err(11u64 << 32);
+                    }
+                    if !accounts[3].is_writable || accounts[3].account.owner != BPF_LOADER_UPGRADEABLE_ID {
+                        return Err(2u64 << 32);
+                    }
+                    if pd_slot == slot {
+                        return Err(2u64 << 32);
+                    }
+                    match parse_loader_v3_state(&accounts[3].account.data)? {
+                        LoaderV3State::Program { programdata_address }
+                            if programdata_address == accounts[0].key => {}
+                        _ => return Err(2u64 << 32),
+                    }
+                    let Some(auth) = authority else {
+                        return Err(14u64 << 32);
+                    };
+                    if auth != accounts[2].key || !accounts[2].is_signer {
+                        return Err(15u64 << 32);
+                    }
+                }
+                _ => return Err(2u64 << 32),
+            }
+            let lamports = accounts[0].account.lamports;
+            accounts[1].account.lamports = accounts[1]
+                .account
+                .lamports
+                .checked_add(lamports)
+                .ok_or(1u64)?;
+            accounts[0].account.lamports = 0;
+            accounts[0].account.data.resize(LOADER_V3_UNINIT_SIZE, 0);
+            write_loader_v3_state(&mut accounts[0].account.data, &LoaderV3State::Uninitialized)
+        }
+        // 6: ExtendProgram { additional_bytes: u32 }
+        6 => {
+            if data.len() < 8 || accounts.len() < 2 {
+                return Err(3u64 << 32);
+            }
+            let add_bytes = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+            if add_bytes == 0 {
+                return Err(3u64 << 32);
+            }
+            if !accounts[0].is_writable
+                || accounts[0].account.owner != BPF_LOADER_UPGRADEABLE_ID
+                || !accounts[1].is_writable
+                || accounts[1].account.owner != BPF_LOADER_UPGRADEABLE_ID
+            {
+                return Err(2u64 << 32);
+            }
+            match parse_loader_v3_state(&accounts[1].account.data)? {
+                LoaderV3State::Program { programdata_address }
+                    if programdata_address == accounts[0].key => {}
+                _ => return Err(2u64 << 32),
+            }
+            match parse_loader_v3_state(&accounts[0].account.data)? {
+                LoaderV3State::ProgramData { authority, .. } => {
+                    if authority.is_none() {
+                        return Err(14u64 << 32);
+                    }
+                }
+                _ => return Err(4u64 << 32),
+            }
+            let new_len = accounts[0].account.data.len().saturating_add(add_bytes);
+            if (new_len as u64) > MAX_PERMITTED_DATA_LENGTH {
+                return Err(2u64 << 32);
+            }
+            accounts[0].account.data.resize(new_len, 0);
+            let required = rent
+                .minimum_balance(new_len)
+                .max(1)
+                .saturating_sub(accounts[0].account.lamports);
+            if required > 0 {
+                if accounts.len() < 4 || !accounts[3].is_signer {
+                    return Err(8u64 << 32);
+                }
+                sys_transfer_verified(accounts, 3, 0, required)?;
+            }
+            Ok(())
+        }
+        _ => Err(3u64 << 32),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::RuntimeAccount;
+
+    fn mk_acc(key: [u8; 32], lamports: u64, data: Vec<u8>, owner: [u8; 32], signer: bool, writable: bool) -> InvokeAccount {
+        InvokeAccount {
+            key,
+            is_signer: signer,
+            is_writable: writable,
+            account: RuntimeAccount {
+                lamports,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn test_ed25519_precompile_rfc8032() {
+        // RFC 8032 test vector 1 (empty message) embedded in Ed25519SigVerify ix
+        let pk: [u8; 32] = [
+            0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64,
+            0x07, 0x3a, 0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 0xaf, 0x02, 0x1a, 0x68,
+            0xf7, 0x07, 0x51, 0x1a,
+        ];
+        let sig: [u8; 64] = [
+            0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e,
+            0x82, 0x8a, 0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 0xd8, 0x73, 0xe0, 0x65,
+            0x22, 0x49, 0x01, 0x55, 0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 0xc6, 0x1e,
+            0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b, 0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24,
+            0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+        ];
+        let mut ix = vec![1u8, 0u8];
+        // sig_off = 16+32 = 48, sig_ix = u16::MAX, pk_off = 16, pk_ix = u16::MAX, msg_off = 112, msg_len = 0, msg_ix = u16::MAX
+        ix.extend_from_slice(&48u16.to_le_bytes());
+        ix.extend_from_slice(&u16::MAX.to_le_bytes());
+        ix.extend_from_slice(&16u16.to_le_bytes());
+        ix.extend_from_slice(&u16::MAX.to_le_bytes());
+        ix.extend_from_slice(&112u16.to_le_bytes());
+        ix.extend_from_slice(&0u16.to_le_bytes());
+        ix.extend_from_slice(&u16::MAX.to_le_bytes());
+        ix.extend_from_slice(&pk);
+        ix.extend_from_slice(&sig);
+        let cu = execute_builtin_with_full_context(
+            &ED25519_PROGRAM_ID,
+            &mut [],
+            &ix,
+            &[0u8; 32],
+            100,
+            &RentData::default(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 0);
+        // Corrupt a signature byte -> must fail
+        ix[48] ^= 0x01;
+        assert!(verify_ed25519_precompile(&ix, &[]).is_err());
+    }
+
+    #[test]
+    fn test_address_lookup_table_lifecycle() {
+        let auth = [7u8; 32];
+        let payer = [8u8; 32];
+        let recent_slot = 42u64;
+        let (table_key, bump) = find_program_address(
+            &[&auth, &recent_slot.to_le_bytes()],
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+        )
+        .unwrap();
+        let rent = RentData::default();
+        let mut accs = vec![
+            mk_acc(table_key, 0, vec![], SYSTEM_PROGRAM_ID, false, true),
+            mk_acc(auth, 0, vec![], SYSTEM_PROGRAM_ID, true, false),
+            mk_acc(payer, 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, true),
+        ];
+        // CreateLookupTable
+        let mut create_ix = Vec::new();
+        create_ix.extend_from_slice(&0u32.to_le_bytes());
+        create_ix.extend_from_slice(&recent_slot.to_le_bytes());
+        create_ix.push(bump);
+        let cu = execute_builtin_with_full_context(
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            &mut accs,
+            &create_ix,
+            &[0u8; 32],
+            50,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 750);
+        assert_eq!(accs[0].account.owner, ADDRESS_LOOKUP_TABLE_PROGRAM_ID);
+        assert_eq!(accs[0].account.data.len(), 56);
+
+        // ExtendLookupTable with 2 addresses
+        let mut ext_ix = Vec::new();
+        ext_ix.extend_from_slice(&2u32.to_le_bytes());
+        ext_ix.extend_from_slice(&2u64.to_le_bytes());
+        ext_ix.extend_from_slice(&[11u8; 32]);
+        ext_ix.extend_from_slice(&[22u8; 32]);
+        let cu = execute_builtin_with_full_context(
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            &mut accs,
+            &ext_ix,
+            &[0u8; 32],
+            51,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 750);
+        assert_eq!(accs[0].account.data.len(), 56 + 64);
+
+        // Deactivate & Close after cooldown
+        let cu = execute_builtin_with_full_context(
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            &mut accs,
+            &3u32.to_le_bytes(),
+            &[0u8; 32],
+            52,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 750);
+        // Closing at slot 100 must fail (cooldown 512 slots)
+        assert!(execute_builtin_with_full_context(
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            &mut accs,
+            &4u32.to_le_bytes(),
+            &[0u8; 32],
+            100,
+            &rent,
+            &[],
+        )
+        .is_err());
+        // Closing at slot 600 must succeed and return all lamports to payer
+        let cu = execute_builtin_with_full_context(
+            &ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+            &mut accs,
+            &4u32.to_le_bytes(),
+            &[0u8; 32],
+            600,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 750);
+        assert_eq!(accs[0].account.lamports, 0);
+        assert_eq!(accs[2].account.lamports, 10_000_000);
+    }
+
+    #[test]
+    fn test_bpf_loader_upgradeable_buffer_write_close() {
+        let buf = [3u8; 32];
+        let auth = [4u8; 32];
+        let rent = RentData::default();
+        let mut accs = vec![
+            mk_acc(buf, 2_000_000, vec![0u8; 37 + 64], BPF_LOADER_UPGRADEABLE_ID, false, true),
+            mk_acc(auth, 0, vec![], SYSTEM_PROGRAM_ID, true, true),
+        ];
+        // InitializeBuffer
+        let cu = execute_builtin_with_full_context(
+            &BPF_LOADER_UPGRADEABLE_ID,
+            &mut accs,
+            &0u32.to_le_bytes(),
+            &[0u8; 32],
+            10,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 2_370);
+        // Write 8 bytes at offset 4
+        let mut w_ix = Vec::new();
+        w_ix.extend_from_slice(&1u32.to_le_bytes());
+        w_ix.extend_from_slice(&4u32.to_le_bytes());
+        w_ix.extend_from_slice(&8u64.to_le_bytes());
+        w_ix.extend_from_slice(b"DEADBEAF");
+        let cu = execute_builtin_with_full_context(
+            &BPF_LOADER_UPGRADEABLE_ID,
+            &mut accs,
+            &w_ix,
+            &[0u8; 32],
+            10,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 2_370);
+        assert_eq!(&accs[0].account.data[41..49], b"DEADBEAF");
+        // Close buffer -> drains lamports to recipient
+        let mut close_accs = vec![
+            accs[0].clone(),
+            mk_acc([9u8; 32], 0, vec![], SYSTEM_PROGRAM_ID, false, true),
+            accs[1].clone(),
+        ];
+        let cu = execute_builtin_with_full_context(
+            &BPF_LOADER_UPGRADEABLE_ID,
+            &mut close_accs,
+            &5u32.to_le_bytes(),
+            &[0u8; 32],
+            10,
+            &rent,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cu, 2_370);
+        assert_eq!(close_accs[0].account.lamports, 0);
+        assert_eq!(close_accs[1].account.lamports, 2_000_000);
+    }
 }

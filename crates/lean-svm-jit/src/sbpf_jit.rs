@@ -240,6 +240,9 @@ pub struct SbpfJitContext {
     pub fixed_fast_rend1: [u64; 4],       // offset 8320..8352 ((slot<<32) + read_len)
     pub fixed_fast_wend1: [u64; 4],       // offset 8352..8384 ((slot<<32) + write_len)
     pub fixed_fast_bias1: [u64; 4],       // offset 8384..8416 (host_ptr - (slot<<32))
+    /// Unified 5-slot direct region table (`slot = va >> 32` for `0..5`: V3 rodata, V0 rodata,
+    /// stack, heap, input) used by the AArch64 inline L1 fast path (`X8 = &ctx.flat_regions[0]`).
+    pub flat_regions: [TlbEntry; 5],      // offset 8416..8576
 }
 
 impl SbpfJitContext {
@@ -379,6 +382,7 @@ impl Default for SbpfJitContext {
             fixed_fast_rend1: [0; 4],
             fixed_fast_wend1: [0; 4],
             fixed_fast_bias1: [0; 4],
+            flat_regions: [TlbEntry::default(); 5],
         }
     }
 }

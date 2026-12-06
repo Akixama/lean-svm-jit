@@ -1,14 +1,16 @@
-//! Succinct, zero-dependency Solana native & SPL built-in programs:
+//! Succinct, zero-dependency Solana native built-in programs:
 //! - System Program (`11111111111111111111111111111111`)
 //! - Compute Budget Program (`ComputeBudget111111111111111111111111111111`)
-//! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`)
+//! - Ed25519SigVerify Precompile, Address Lookup Table, BPF Loader Upgradeable
 //!
 //! Bundled real mainnet sBPF ELFs automatically deployed by `SvmEngine::new()`:
 //! - SPL Token Program (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`): `pinocchio_token_program.so`
 //! - SPL Token-2022 Program (`TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`): `spl_token_2022.so`
+//! - Associated Token Account Program (`ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL`): `spl_associated_token_account.so`
 
 use crate::crypto::{create_program_address, ed25519_verify, find_program_address, Sha256};
 use crate::memory::InvokeAccount;
+use crate::runtime::{BuiltinError, ExecError};
 use crate::syscalls::RentData;
 
 pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
@@ -46,6 +48,11 @@ pub const ATA_PROGRAM_ID: [u8; 32] = [
     140, 151, 37, 143, 78, 36, 137, 241, 187, 61, 16, 41, 20, 142, 13, 131, 11, 90, 19, 153, 218,
     255, 16, 132, 4, 142, 123, 216, 219, 233, 248, 89,
 ];
+
+/// Real Solana mainnet Associated Token Account (`spl_associated_token_account.so`) sBPF ELF binary,
+/// automatically deployed at `ATA_PROGRAM_ID` by `SvmEngine::new()`.
+pub const SPL_ATA_PROGRAM_ELF: &[u8] =
+    include_bytes!("../programs/spl_associated_token_account.so");
 
 /// `BPFLoaderUpgradeab1e11111111111111111111111`
 pub const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] = [
@@ -140,10 +147,25 @@ pub const INCINERATOR_ID: [u8; 32] = [
 pub fn is_builtin_program(program_id: &[u8; 32]) -> bool {
     *program_id == SYSTEM_PROGRAM_ID
         || *program_id == COMPUTE_BUDGET_PROGRAM_ID
-        || *program_id == ATA_PROGRAM_ID
         || *program_id == ED25519_PROGRAM_ID
         || *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID
         || *program_id == BPF_LOADER_UPGRADEABLE_ID
+}
+
+fn exec_error_to_code(err: ExecError) -> u64 {
+    match err {
+        ExecError::Custom(0) => 1u64 << 32,
+        ExecError::Custom(c) => c,
+        ExecError::Builtin(b) => (b as u64) << 32,
+        ExecError::MissingAccount => (BuiltinError::NotEnoughAccountKeys as u64) << 32,
+        ExecError::ModifiedProgramId | ExecError::ExternalAccountLamportSpend | ExecError::ExternalAccountDataModified => {
+            (BuiltinError::InvalidAccountOwner as u64) << 32
+        }
+        ExecError::ReadonlyLamportChange | ExecError::ReadonlyDataModified => {
+            (BuiltinError::InvalidArgument as u64) << 32
+        }
+        _ => 1,
+    }
 }
 
 /// Execute a built-in program instruction in-place. Returns `Ok(cu_cost)` or `Err(error_code)`.
@@ -175,6 +197,39 @@ pub fn execute_builtin_with_context(
     execute_builtin_with_full_context(program_id, accounts, data, blockhash, 0, rent, &[])
 }
 
+/// Execute a built-in / precompile program instruction returning typed Agave `ExecError`
+/// (preserving runtime `InstructionError`s such as `ReadonlyLamportChange`,
+/// `ExternalAccountLamportSpend`, `ModifiedProgramId`, `ReadonlyDataModified`, `MissingAccount`).
+pub(crate) fn execute_builtin_typed(
+    program_id: &[u8; 32],
+    accounts: &mut [InvokeAccount],
+    data: &[u8],
+    blockhash: &[u8; 32],
+    slot: u64,
+    rent: &RentData,
+    tx_ix_datas: &[&[u8]],
+) -> Result<u64, ExecError> {
+    if *program_id == SYSTEM_PROGRAM_ID {
+        exec_system_program(accounts, data, blockhash, rent).map(|()| 150)
+    } else if *program_id == COMPUTE_BUDGET_PROGRAM_ID {
+        Ok(150)
+    } else if *program_id == ED25519_PROGRAM_ID {
+        verify_ed25519_precompile(data, tx_ix_datas)
+            .map(|()| 0)
+            .map_err(ExecError::from_program_return)
+    } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
+        exec_address_lookup_table_program(accounts, data, slot, rent)
+            .map(|()| 750)
+            .map_err(ExecError::from_program_return)
+    } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
+        exec_bpf_loader_upgradeable(accounts, data, slot, rent)
+            .map(|()| 2_370)
+            .map_err(ExecError::from_program_return)
+    } else {
+        Err(ExecError::ProgramNotFound)
+    }
+}
+
 /// Execute a built-in / precompile program instruction with full transaction context
 /// (`blockhash`, `slot`, `rent`, and all top-level transaction instruction data slices for
 /// cross-instruction `Ed25519SigVerify` references).
@@ -187,35 +242,27 @@ pub fn execute_builtin_with_full_context(
     rent: &RentData,
     tx_ix_datas: &[&[u8]],
 ) -> Result<u64, u64> {
-    if *program_id == SYSTEM_PROGRAM_ID {
-        exec_system_program(accounts, data, blockhash, rent).map(|()| 150)
-    } else if *program_id == COMPUTE_BUDGET_PROGRAM_ID {
-        Ok(150)
-    } else if *program_id == ED25519_PROGRAM_ID {
-        verify_ed25519_precompile(data, tx_ix_datas).map(|()| 0)
-    } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
-        exec_address_lookup_table_program(accounts, data, slot, rent).map(|()| 750)
-    } else if *program_id == BPF_LOADER_UPGRADEABLE_ID {
-        exec_bpf_loader_upgradeable(accounts, data, slot, rent).map(|()| 2_370)
-    } else if *program_id == ATA_PROGRAM_ID {
-        exec_ata_program(accounts, data, rent).map(|()| 5_000)
-    } else {
-        Err(1)
-    }
+    execute_builtin_typed(program_id, accounts, data, blockhash, slot, rent, tx_ix_datas)
+        .map_err(exec_error_to_code)
 }
 
 const MAX_PERMITTED_DATA_LENGTH: u64 = 10 * 1024 * 1024;
 const MAX_SEED_LEN: usize = 32;
+const PACKET_DATA_SIZE: usize = 1232;
 const PDA_MARKER: &[u8; 21] = b"ProgramDerivedAddress";
 const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 
-/// Exact Solana `Pubkey::create_with_seed(base, seed, owner)`.
-fn create_with_seed(base: &[u8; 32], seed: &str, owner: &[u8; 32]) -> Result<[u8; 32], u64> {
+/// Exact Agave `solana_system_program`: `Pubkey::create_with_seed(base, seed, owner).map_err(|e| e as u64)?`
+/// Note: Agave converts `PubkeyError` variants via `e as u64` into `InstructionError::from(u64)`:
+/// - `MaxSeedLengthExceeded` (`0`) -> `InstructionError::Custom(0)`
+/// - `InvalidSeeds` (`1`) -> `InstructionError::Custom(1)`
+/// - `IllegalOwner` (`2`) -> `InstructionError::Custom(2)`
+fn create_with_seed(base: &[u8; 32], seed: &str, owner: &[u8; 32]) -> Result<[u8; 32], ExecError> {
     if seed.len() > MAX_SEED_LEN {
-        return Err(13u64 << 32); // MaxSeedLengthExceeded
+        return Err(ExecError::Custom(0));
     }
     if &owner[owner.len() - PDA_MARKER.len()..] == PDA_MARKER {
-        return Err(18u64 << 32); // IllegalOwner
+        return Err(ExecError::Custom(2));
     }
     Ok(Sha256::hash_slices(&[base, seed.as_bytes(), owner]))
 }
@@ -225,17 +272,23 @@ fn durable_nonce_from_blockhash(blockhash: &[u8; 32]) -> [u8; 32] {
     Sha256::hash_slices(&[b"DURABLE_NONCE", blockhash])
 }
 
-/// Parse a bincode-encoded UTF-8 `String` (`u64` LE byte length + UTF-8 bytes).
-fn read_bincode_str<'a>(data: &'a [u8], off: &mut usize) -> Result<&'a str, u64> {
-    if *off + 8 > data.len() {
-        return Err(3u64 << 32); // InvalidInstructionData
+/// Parse a bincode-encoded UTF-8 `String` (`u64` LE byte length + UTF-8 bytes) enforcing
+/// Agave's `limited_deserialize(..., PACKET_DATA_SIZE)` byte-consumption limit (`1232`).
+fn read_bincode_str<'a>(data: &'a [u8], off: &mut usize) -> Result<&'a str, ExecError> {
+    if *off + 8 > data.len() || *off + 8 > PACKET_DATA_SIZE {
+        return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
     }
-    let len = u64::from_le_bytes(data[*off..*off + 8].try_into().unwrap()) as usize;
+    let len_u64 = u64::from_le_bytes(data[*off..*off + 8].try_into().unwrap());
     *off += 8;
-    if len > 1280 || *off + len > data.len() {
-        return Err(3u64 << 32);
+    if len_u64 > PACKET_DATA_SIZE as u64 {
+        return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
     }
-    let s = std::str::from_utf8(&data[*off..*off + len]).map_err(|_| 3u64 << 32)?;
+    let len = len_u64 as usize;
+    if *off + len > data.len() || *off + len > PACKET_DATA_SIZE {
+        return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
+    }
+    let s = std::str::from_utf8(&data[*off..*off + len])
+        .map_err(|_| ExecError::Builtin(BuiltinError::InvalidInstructionData))?;
     *off += len;
     Ok(s)
 }
@@ -244,96 +297,133 @@ fn has_signer(accounts: &[InvokeAccount], key: &[u8; 32]) -> bool {
     accounts.iter().any(|a| a.key == *key && a.is_signer)
 }
 
+/// Exact Agave `system_processor::allocate` + `BorrowedInstructionAccount::set_data_length`.
 fn sys_allocate(
     account: &mut InvokeAccount,
     signer_ok: bool,
     space: u64,
-) -> Result<(), u64> {
+) -> Result<(), ExecError> {
     if !signer_ok {
-        return Err(8u64 << 32); // MissingRequiredSignature
-    }
-    if !account.is_writable {
-        return Err(2u64 << 32); // InvalidArgument (readonly)
+        return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
     }
     if !account.account.data.is_empty() || account.account.owner != SYSTEM_PROGRAM_ID {
-        return Err(1u64 << 32); // SystemError::AccountAlreadyInUse (Custom(0))
+        return Err(ExecError::Custom(0)); // SystemError::AccountAlreadyInUse
     }
     if space > MAX_PERMITTED_DATA_LENGTH {
-        return Err(3); // SystemError::InvalidAccountDataLength
+        return Err(ExecError::Custom(3)); // SystemError::InvalidAccountDataLength
     }
-    account.account.data = vec![0u8; space as usize];
+    // `BorrowedInstructionAccount::set_data_length` -> `can_data_be_resized` -> `can_data_be_changed`:
+    if !account.is_writable {
+        return Err(ExecError::ReadonlyDataModified);
+    }
+    if account.account.owner != SYSTEM_PROGRAM_ID {
+        return Err(ExecError::ExternalAccountDataModified);
+    }
+    if space > 0 {
+        account.account.data = vec![0u8; space as usize];
+    }
     Ok(())
 }
 
+/// Exact Agave `system_processor::assign` + `BorrowedInstructionAccount::set_owner`.
 fn sys_assign(
     account: &mut InvokeAccount,
     signer_ok: bool,
     owner: &[u8; 32],
-) -> Result<(), u64> {
+) -> Result<(), ExecError> {
     if account.account.owner == *owner {
         return Ok(());
     }
     if !signer_ok {
-        return Err(8u64 << 32); // MissingRequiredSignature
+        return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
+    }
+    // `BorrowedInstructionAccount::set_owner`:
+    if account.account.owner != SYSTEM_PROGRAM_ID {
+        return Err(ExecError::ModifiedProgramId);
     }
     if !account.is_writable {
-        return Err(2u64 << 32); // InvalidArgument (readonly)
+        return Err(ExecError::ModifiedProgramId);
     }
-    if account.account.owner != SYSTEM_PROGRAM_ID {
-        return Err(23u64 << 32); // InvalidAccountOwner
+    if !account.account.data.iter().all(|&b| b == 0) {
+        return Err(ExecError::ModifiedProgramId);
     }
     account.account.owner = *owner;
     Ok(())
 }
 
+/// Exact Agave `system_processor::transfer_verified` + `BorrowedInstructionAccount::checked_{sub,add}_lamports`.
 fn sys_transfer_verified(
     accounts: &mut [InvokeAccount],
     from_idx: usize,
     to_idx: usize,
     lamports: u64,
-) -> Result<(), u64> {
-    if !accounts[from_idx].is_writable || !accounts[to_idx].is_writable {
-        return Err(2u64 << 32); // InvalidArgument (readonly)
-    }
-    if accounts[from_idx].account.owner != SYSTEM_PROGRAM_ID {
-        return Err(23u64 << 32); // InvalidAccountOwner: only system-owned accounts may be debited
-    }
+) -> Result<(), ExecError> {
     if !accounts[from_idx].account.data.is_empty() {
-        return Err(2u64 << 32); // InvalidArgument: Transfer from account with data disallowed
+        return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
     }
-    if accounts[from_idx].account.lamports < lamports {
-        return Err(1); // SystemError::ResultWithNegativeLamports
+    if lamports > accounts[from_idx].account.lamports {
+        return Err(ExecError::Custom(1)); // SystemError::ResultWithNegativeLamports
+    }
+    // `from.checked_sub_lamports(lamports)` -> `from.set_lamports(old - lamports)`:
+    // 1. An account not owned by System Program cannot have its balance decrease (`new < old`).
+    if accounts[from_idx].account.owner != SYSTEM_PROGRAM_ID && lamports > 0 {
+        return Err(ExecError::ExternalAccountLamportSpend);
+    }
+    // 2. Balance of read-only account may not change (checked even when `lamports == 0`!).
+    if !accounts[from_idx].is_writable {
+        return Err(ExecError::ReadonlyLamportChange);
     }
     if accounts[from_idx].key == accounts[to_idx].key {
+        // Same account: sub then add leaves balance unchanged, still checks `to.is_writable()`.
+        if !accounts[to_idx].is_writable {
+            return Err(ExecError::ReadonlyLamportChange);
+        }
         return Ok(());
     }
-    accounts[from_idx].account.lamports -= lamports;
-    accounts[to_idx].account.lamports = accounts[to_idx]
+    // `to.checked_add_lamports(lamports)` -> `checked_add` BEFORE `to.set_lamports`:
+    let new_to_lamports = accounts[to_idx]
         .account
         .lamports
         .checked_add(lamports)
-        .ok_or(24u64 << 32)?; // ArithmeticOverflow
+        .ok_or(ExecError::Builtin(BuiltinError::ArithmeticOverflow))?;
+    if !accounts[to_idx].is_writable {
+        return Err(ExecError::ReadonlyLamportChange);
+    }
+    accounts[from_idx].account.lamports -= lamports;
+    accounts[to_idx].account.lamports = new_to_lamports;
     Ok(())
+}
+
+fn sys_transfer(
+    accounts: &mut [InvokeAccount],
+    from_idx: usize,
+    to_idx: usize,
+    lamports: u64,
+) -> Result<(), ExecError> {
+    if !accounts[from_idx].is_signer {
+        return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
+    }
+    sys_transfer_verified(accounts, from_idx, to_idx, lamports)
 }
 
 /// Deserialize Solana `nonce::versions::Versions` (80-byte bincode format).
 /// Returns `(is_legacy, Option<(authority, durable_nonce, lamports_per_signature)>)`.
-fn parse_nonce_state(data: &[u8]) -> Result<(bool, Option<([u8; 32], [u8; 32], u64)>), u64> {
+fn parse_nonce_state(data: &[u8]) -> Result<(bool, Option<([u8; 32], [u8; 32], u64)>), ExecError> {
     if data.len() < 8 {
-        return Err(4u64 << 32); // InvalidAccountData
+        return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
     }
     let version = u32::from_le_bytes(data[0..4].try_into().unwrap());
     let is_legacy = match version {
         0 => true,
         1 => false,
-        _ => return Err(4u64 << 32),
+        _ => return Err(ExecError::Builtin(BuiltinError::InvalidAccountData)),
     };
     let state = u32::from_le_bytes(data[4..8].try_into().unwrap());
     match state {
         0 => Ok((is_legacy, None)), // Uninitialized
         1 => {
             if data.len() < 80 {
-                return Err(4u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
             }
             let mut authority = [0u8; 32];
             authority.copy_from_slice(&data[8..40]);
@@ -342,18 +432,26 @@ fn parse_nonce_state(data: &[u8]) -> Result<(bool, Option<([u8; 32], [u8; 32], u
             let lps = u64::from_le_bytes(data[72..80].try_into().unwrap());
             Ok((is_legacy, Some((authority, durable_nonce, lps))))
         }
-        _ => Err(4u64 << 32),
+        _ => Err(ExecError::Builtin(BuiltinError::InvalidAccountData)),
     }
 }
 
 fn write_nonce_state(
-    data: &mut [u8],
+    account: &mut InvokeAccount,
     initialized: Option<([u8; 32], [u8; 32], u64)>,
-) -> Result<(), u64> {
+) -> Result<(), ExecError> {
+    // `BorrowedInstructionAccount::set_state` -> `get_data_mut`:
+    if !account.is_writable {
+        return Err(ExecError::ReadonlyDataModified);
+    }
+    if account.account.owner != SYSTEM_PROGRAM_ID {
+        return Err(ExecError::ExternalAccountDataModified);
+    }
+    let data = &mut account.account.data;
     match initialized {
         None => {
             if data.len() < 8 {
-                return Err(5u64 << 32); // AccountDataTooSmall
+                return Err(ExecError::Builtin(BuiltinError::AccountDataTooSmall));
             }
             data[0..4].copy_from_slice(&1u32.to_le_bytes()); // Versions::Current
             data[4..8].copy_from_slice(&0u32.to_le_bytes()); // State::Uninitialized
@@ -361,7 +459,7 @@ fn write_nonce_state(
         }
         Some((authority, durable_nonce, lps)) => {
             if data.len() < 80 {
-                return Err(5u64 << 32); // AccountDataTooSmall
+                return Err(ExecError::Builtin(BuiltinError::AccountDataTooSmall));
             }
             data[0..4].copy_from_slice(&1u32.to_le_bytes()); // Versions::Current
             data[4..8].copy_from_slice(&1u32.to_le_bytes()); // State::Initialized
@@ -378,19 +476,19 @@ fn exec_system_program(
     data: &[u8],
     blockhash: &[u8; 32],
     rent: &RentData,
-) -> Result<(), u64> {
+) -> Result<(), ExecError> {
     if data.len() < 4 {
-        return Err(3u64 << 32); // InvalidInstructionData
+        return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
     }
     let disc = u32::from_le_bytes(data[0..4].try_into().unwrap());
     match disc {
         // 0: CreateAccount { lamports: u64, space: u64, owner: [u8; 32] }
         0 => {
             if data.len() < 52 {
-                return Err(3u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             if accounts.len() < 2 {
-                return Err(11u64 << 32); // NotEnoughAccountKeys
+                return Err(ExecError::MissingAccount);
             }
             let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
             let space = u64::from_le_bytes(data[12..20].try_into().unwrap());
@@ -398,34 +496,22 @@ fn exec_system_program(
             owner.copy_from_slice(&data[20..52]);
             let to_signer = has_signer(accounts, &accounts[1].key);
             if accounts[1].account.lamports > 0 {
-                return Err(1u64 << 32); // SystemError::AccountAlreadyInUse (Custom(0))
-            }
-            if !accounts[0].is_signer {
-                return Err(8u64 << 32); // MissingRequiredSignature
-            }
-            if !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(2u64 << 32); // InvalidArgument (readonly)
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32); // InvalidAccountOwner
-            }
-            if !accounts[0].account.data.is_empty() {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.lamports < lamports {
-                return Err(1); // SystemError::ResultWithNegativeLamports
+                return Err(ExecError::Custom(0)); // SystemError::AccountAlreadyInUse
             }
             sys_allocate(&mut accounts[1], to_signer, space)?;
             sys_assign(&mut accounts[1], to_signer, &owner)?;
-            sys_transfer_verified(accounts, 0, 1, lamports)
+            if accounts[0].key == accounts[1].key {
+                accounts[0].account = accounts[1].account.clone();
+            }
+            sys_transfer(accounts, 0, 1, lamports)
         }
         // 1: Assign { owner: [u8; 32] }
         1 => {
             if data.len() < 36 {
-                return Err(3u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             if accounts.is_empty() {
-                return Err(11u64 << 32);
+                return Err(ExecError::MissingAccount);
             }
             let mut owner = [0u8; 32];
             owner.copy_from_slice(&data[4..36]);
@@ -435,213 +521,209 @@ fn exec_system_program(
         // 2: Transfer { lamports: u64 }
         2 => {
             if data.len() < 12 {
-                return Err(3u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             if accounts.len() < 2 {
-                return Err(11u64 << 32);
+                return Err(ExecError::MissingAccount);
             }
             let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
-            if !accounts[0].is_signer {
-                return Err(8u64 << 32); // MissingRequiredSignature
-            }
-            sys_transfer_verified(accounts, 0, 1, lamports)
+            sys_transfer(accounts, 0, 1, lamports)
         }
         // 3: CreateAccountWithSeed { base: [u8; 32], seed: String, lamports: u64, space: u64, owner: [u8; 32] }
         3 => {
             if data.len() < 4 + 32 + 8 + 8 + 8 + 32 {
-                return Err(3u64 << 32);
-            }
-            if accounts.len() < 2 {
-                return Err(11u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let mut base = [0u8; 32];
             base.copy_from_slice(&data[4..36]);
             let mut off = 36;
             let seed = read_bincode_str(data, &mut off)?;
-            if off + 48 > data.len() {
-                return Err(3u64 << 32);
+            if off + 48 > data.len() || off + 48 > PACKET_DATA_SIZE {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let lamports = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
             let space = u64::from_le_bytes(data[off + 8..off + 16].try_into().unwrap());
             let mut owner = [0u8; 32];
             owner.copy_from_slice(&data[off + 16..off + 48]);
+            if accounts.len() < 2 {
+                return Err(ExecError::MissingAccount);
+            }
             let derived = create_with_seed(&base, seed, &owner)?;
             if accounts[1].key != derived {
-                return Err(6); // SystemError::AddressWithSeedMismatch
+                return Err(ExecError::Custom(5)); // SystemError::AddressWithSeedMismatch
             }
             let base_signer = has_signer(accounts, &base);
             if accounts[1].account.lamports > 0 {
-                return Err(1u64 << 32); // SystemError::AccountAlreadyInUse (Custom(0))
-            }
-            if !accounts[0].is_signer {
-                return Err(8u64 << 32);
-            }
-            if !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32);
-            }
-            if !accounts[0].account.data.is_empty() {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.lamports < lamports {
-                return Err(1);
+                return Err(ExecError::Custom(0)); // SystemError::AccountAlreadyInUse
             }
             sys_allocate(&mut accounts[1], base_signer, space)?;
             sys_assign(&mut accounts[1], base_signer, &owner)?;
-            sys_transfer_verified(accounts, 0, 1, lamports)
+            if accounts[0].key == accounts[1].key {
+                accounts[0].account = accounts[1].account.clone();
+            }
+            sys_transfer(accounts, 0, 1, lamports)
         }
         // 4: AdvanceNonceAccount
         4 => {
             if accounts.len() < 2 {
-                return Err(11u64 << 32); // NotEnoughAccountKeys
+                return Err(ExecError::MissingAccount);
             }
             if accounts[1].key != SYSVAR_RECENT_BLOCKHASHES_ID {
-                return Err(2u64 << 32); // InvalidArgument
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             if !accounts[0].is_writable {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32); // InvalidAccountOwner
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let (_, parsed) = parse_nonce_state(&accounts[0].account.data)?;
             let Some((authority, cur_nonce, _)) = parsed else {
-                return Err(4u64 << 32); // InvalidAccountData (Uninitialized)
+                return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
             };
             if !has_signer(accounts, &authority) {
-                return Err(8u64 << 32); // MissingRequiredSignature
+                return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
             }
             let next_nonce = durable_nonce_from_blockhash(blockhash);
             if cur_nonce == next_nonce {
-                return Err(6); // SystemError::NonceBlockhashNotExpired
+                return Err(ExecError::Custom(7)); // SystemError::NonceBlockhashNotExpired
             }
             write_nonce_state(
-                &mut accounts[0].account.data,
+                &mut accounts[0],
                 Some((authority, next_nonce, DEFAULT_LAMPORTS_PER_SIGNATURE)),
             )
         }
         // 5: WithdrawNonceAccount(lamports: u64)
         5 => {
-            if data.len() < 12 || accounts.len() < 4 {
-                return Err(2);
+            if data.len() < 12 {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
+            }
+            if accounts.len() < 4 {
+                return Err(ExecError::MissingAccount);
             }
             if accounts[2].key != SYSVAR_RECENT_BLOCKHASHES_ID
                 || accounts[3].key != SYSVAR_RENT_ID
             {
-                return Err(2u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
-            if !accounts[0].is_writable || !accounts[1].is_writable {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32);
+            if !accounts[0].is_writable {
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let (_, parsed) = parse_nonce_state(&accounts[0].account.data)?;
             match parsed {
                 None => {
                     if lamports > accounts[0].account.lamports {
-                        return Err(6u64 << 32); // InsufficientFunds
+                        return Err(ExecError::Builtin(BuiltinError::InsufficientFunds));
                     }
                     if !has_signer(accounts, &accounts[0].key) {
-                        return Err(8u64 << 32);
+                        return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
                     }
                 }
                 Some((authority, cur_nonce, _)) => {
                     if lamports == accounts[0].account.lamports {
                         let next_nonce = durable_nonce_from_blockhash(blockhash);
                         if cur_nonce == next_nonce {
-                            return Err(6); // NonceBlockhashNotExpired
+                            return Err(ExecError::Custom(7)); // NonceBlockhashNotExpired
                         }
                         if !has_signer(accounts, &authority) {
-                            return Err(8u64 << 32);
+                            return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
                         }
-                        write_nonce_state(&mut accounts[0].account.data, None)?;
+                        write_nonce_state(&mut accounts[0], None)?;
                     } else {
                         let min_bal = rent.minimum_balance(accounts[0].account.data.len());
-                        let needed = lamports.checked_add(min_bal).ok_or(6u64 << 32)?;
+                        let needed = lamports
+                            .checked_add(min_bal)
+                            .ok_or(ExecError::Builtin(BuiltinError::InsufficientFunds))?;
                         if needed > accounts[0].account.lamports {
-                            return Err(6u64 << 32);
+                            return Err(ExecError::Builtin(BuiltinError::InsufficientFunds));
                         }
                         if !has_signer(accounts, &authority) {
-                            return Err(8u64 << 32);
+                            return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
                         }
                     }
                 }
             }
+            if accounts[0].account.owner != SYSTEM_PROGRAM_ID && lamports > 0 {
+                return Err(ExecError::ExternalAccountLamportSpend);
+            }
+            if !accounts[0].is_writable {
+                return Err(ExecError::ReadonlyLamportChange);
+            }
             if accounts[0].key != accounts[1].key {
-                accounts[0].account.lamports -= lamports;
-                accounts[1].account.lamports = accounts[1]
+                let new_to = accounts[1]
                     .account
                     .lamports
                     .checked_add(lamports)
-                    .ok_or(6u64 << 32)?;
+                    .ok_or(ExecError::Builtin(BuiltinError::ArithmeticOverflow))?;
+                if !accounts[1].is_writable {
+                    return Err(ExecError::ReadonlyLamportChange);
+                }
+                accounts[0].account.lamports -= lamports;
+                accounts[1].account.lamports = new_to;
+            } else if !accounts[1].is_writable {
+                return Err(ExecError::ReadonlyLamportChange);
             }
             Ok(())
         }
         // 6: InitializeNonceAccount(authority: [u8; 32])
         6 => {
-            if data.len() < 36 || accounts.len() < 3 {
-                return Err(2);
+            if data.len() < 36 {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
+            }
+            if accounts.len() < 3 {
+                return Err(ExecError::MissingAccount);
             }
             if accounts[1].key != SYSVAR_RECENT_BLOCKHASHES_ID
                 || accounts[2].key != SYSVAR_RENT_ID
             {
-                return Err(2u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             if !accounts[0].is_writable {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let mut authority = [0u8; 32];
             authority.copy_from_slice(&data[4..36]);
             let (_, parsed) = parse_nonce_state(&accounts[0].account.data)?;
             if parsed.is_some() {
-                return Err(4u64 << 32); // Already initialized
+                return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
             }
             let min_bal = rent.minimum_balance(accounts[0].account.data.len());
             if accounts[0].account.lamports < min_bal {
-                return Err(6u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InsufficientFunds));
             }
             let next_nonce = durable_nonce_from_blockhash(blockhash);
             write_nonce_state(
-                &mut accounts[0].account.data,
+                &mut accounts[0],
                 Some((authority, next_nonce, DEFAULT_LAMPORTS_PER_SIGNATURE)),
             )
         }
         // 7: AuthorizeNonceAccount(new_authority: [u8; 32])
         7 => {
-            if data.len() < 36 || accounts.is_empty() {
-                return Err(2);
+            if data.len() < 36 {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
+            }
+            if accounts.is_empty() {
+                return Err(ExecError::MissingAccount);
             }
             if !accounts[0].is_writable {
-                return Err(2u64 << 32);
-            }
-            if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let mut new_auth = [0u8; 32];
             new_auth.copy_from_slice(&data[4..36]);
             let (_, parsed) = parse_nonce_state(&accounts[0].account.data)?;
             let Some((authority, cur_nonce, lps)) = parsed else {
-                return Err(4u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidAccountData));
             };
             if !has_signer(accounts, &authority) {
-                return Err(8u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
             }
-            write_nonce_state(&mut accounts[0].account.data, Some((new_auth, cur_nonce, lps)))
+            write_nonce_state(&mut accounts[0], Some((new_auth, cur_nonce, lps)))
         }
         // 8: Allocate { space: u64 }
         8 => {
             if data.len() < 12 {
-                return Err(3u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             if accounts.is_empty() {
-                return Err(11u64 << 32);
+                return Err(ExecError::MissingAccount);
             }
             let space = u64::from_le_bytes(data[4..12].try_into().unwrap());
             let signer_ok = has_signer(accounts, &accounts[0].key);
@@ -650,24 +732,24 @@ fn exec_system_program(
         // 9: AllocateWithSeed { base: [u8; 32], seed: String, space: u64, owner: [u8; 32] }
         9 => {
             if data.len() < 4 + 32 + 8 + 8 + 32 {
-                return Err(3u64 << 32);
-            }
-            if accounts.is_empty() {
-                return Err(11u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let mut base = [0u8; 32];
             base.copy_from_slice(&data[4..36]);
             let mut off = 36;
             let seed = read_bincode_str(data, &mut off)?;
-            if off + 40 > data.len() {
-                return Err(3u64 << 32);
+            if off + 40 > data.len() || off + 40 > PACKET_DATA_SIZE {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let space = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
             let mut owner = [0u8; 32];
             owner.copy_from_slice(&data[off + 8..off + 40]);
+            if accounts.is_empty() {
+                return Err(ExecError::MissingAccount);
+            }
             let derived = create_with_seed(&base, seed, &owner)?;
             if accounts[0].key != derived {
-                return Err(6); // AddressWithSeedMismatch
+                return Err(ExecError::Custom(5)); // AddressWithSeedMismatch
             }
             let base_signer = has_signer(accounts, &base);
             sys_allocate(&mut accounts[0], base_signer, space)?;
@@ -676,23 +758,23 @@ fn exec_system_program(
         // 10: AssignWithSeed { base: [u8; 32], seed: String, owner: [u8; 32] }
         10 => {
             if data.len() < 4 + 32 + 8 + 32 {
-                return Err(3u64 << 32);
-            }
-            if accounts.is_empty() {
-                return Err(11u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let mut base = [0u8; 32];
             base.copy_from_slice(&data[4..36]);
             let mut off = 36;
             let seed = read_bincode_str(data, &mut off)?;
-            if off + 32 > data.len() {
-                return Err(3u64 << 32);
+            if off + 32 > data.len() || off + 32 > PACKET_DATA_SIZE {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let mut owner = [0u8; 32];
             owner.copy_from_slice(&data[off..off + 32]);
+            if accounts.is_empty() {
+                return Err(ExecError::MissingAccount);
+            }
             let derived = create_with_seed(&base, seed, &owner)?;
             if accounts[0].key != derived {
-                return Err(6);
+                return Err(ExecError::Custom(5)); // AddressWithSeedMismatch
             }
             let base_signer = has_signer(accounts, &base);
             sys_assign(&mut accounts[0], base_signer, &owner)
@@ -700,115 +782,75 @@ fn exec_system_program(
         // 11: TransferWithSeed { lamports: u64, from_seed: String, from_owner: [u8; 32] }
         11 => {
             if data.len() < 4 + 8 + 8 + 32 {
-                return Err(3u64 << 32);
-            }
-            if accounts.len() < 3 {
-                return Err(11u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
             let mut off = 12;
             let from_seed = read_bincode_str(data, &mut off)?;
-            if off + 32 > data.len() {
-                return Err(3u64 << 32);
+            if off + 32 > data.len() || off + 32 > PACKET_DATA_SIZE {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
             }
             let mut from_owner = [0u8; 32];
             from_owner.copy_from_slice(&data[off..off + 32]);
+            if accounts.len() < 3 {
+                return Err(ExecError::MissingAccount);
+            }
             if !accounts[1].is_signer {
-                return Err(8u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::MissingRequiredSignature));
             }
             let derived = create_with_seed(&accounts[1].key, from_seed, &from_owner)?;
             if accounts[0].key != derived {
-                return Err(6);
+                return Err(ExecError::Custom(5)); // AddressWithSeedMismatch
             }
             sys_transfer_verified(accounts, 0, 2, lamports)
         }
         // 12: UpgradeNonceAccount
         12 => {
             if accounts.is_empty() {
-                return Err(11u64 << 32);
+                return Err(ExecError::MissingAccount);
             }
             if accounts[0].account.owner != SYSTEM_PROGRAM_ID {
-                return Err(23u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidAccountOwner));
             }
             if !accounts[0].is_writable {
-                return Err(2u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let (is_legacy, parsed) = parse_nonce_state(&accounts[0].account.data)?;
             if !is_legacy {
-                return Err(2u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             }
             let Some((authority, cur_bh, lps)) = parsed else {
-                return Err(2u64 << 32);
+                return Err(ExecError::Builtin(BuiltinError::InvalidArgument));
             };
             let upgraded_nonce = durable_nonce_from_blockhash(&cur_bh);
-            write_nonce_state(
-                &mut accounts[0].account.data,
-                Some((authority, upgraded_nonce, lps)),
-            )
+            write_nonce_state(&mut accounts[0], Some((authority, upgraded_nonce, lps)))
         }
-        _ => Err(3u64 << 32),
-    }
-}
-
-/// Associated Token Account program (`Create` = 0 / empty, `CreateIdempotent` = 1).
-fn exec_ata_program(
-    accounts: &mut [InvokeAccount],
-    data: &[u8],
-    rent: &RentData,
-) -> Result<(), u64> {
-    let idempotent = match data.first().copied() {
-        None | Some(0) => false,
-        Some(1) => true,
-        _ => return Err(3u64 << 32), // InvalidInstructionData
-    };
-    if accounts.len() < 6 {
-        return Err(11u64 << 32); // NotEnoughAccountKeys
-    }
-    let owner = accounts[2].key;
-    let mint = accounts[3].key;
-    let token_prog = accounts[5].key;
-    let (expected_ata, _) = find_program_address(&[&owner, &token_prog, &mint], &ATA_PROGRAM_ID)
-        .ok_or(2u64 << 32)?;
-    if accounts[1].key != expected_ata {
-        return Err(2u64 << 32); // InvalidArgument
-    }
-    if !accounts[1].account.data.is_empty() {
-        if !idempotent {
-            return Err(18u64 << 32); // IllegalOwner (account already exists)
+        // 13: CreateAccountAllowPrefund { lamports: u64, space: u64, owner: [u8; 32] }
+        13 => {
+            if data.len() < 52 {
+                return Err(ExecError::Builtin(BuiltinError::InvalidInstructionData));
+            }
+            let lamports = u64::from_le_bytes(data[4..12].try_into().unwrap());
+            let space = u64::from_le_bytes(data[12..20].try_into().unwrap());
+            let mut owner = [0u8; 32];
+            owner.copy_from_slice(&data[20..52]);
+            let required_accs = if lamports > 0 { 2 } else { 1 };
+            if accounts.len() < required_accs {
+                return Err(ExecError::MissingAccount);
+            }
+            let to_signer = has_signer(accounts, &accounts[0].key);
+            sys_allocate(&mut accounts[0], to_signer, space)?;
+            sys_assign(&mut accounts[0], to_signer, &owner)?;
+            if lamports > 0 {
+                if accounts[1].key == accounts[0].key {
+                    accounts[1].account = accounts[0].account.clone();
+                }
+                sys_transfer(accounts, 1, 0, lamports)?;
+            }
+            Ok(())
         }
-        // `CreateIdempotent`: verify existing account is owned by `token_prog` and matches `(mint, owner)`.
-        if accounts[1].account.owner != token_prog {
-            return Err(18u64 << 32); // IllegalOwner
-        }
-        if accounts[1].account.data.len() < 64 {
-            return Err(4u64 << 32); // InvalidAccountData
-        }
-        if accounts[1].account.data[0..32] != mint || accounts[1].account.data[32..64] != owner {
-            return Err(1u64 << 32); // AssociatedTokenAccountError::InvalidOwner (Custom(0))
-        }
-        return Ok(());
+        _ => Err(ExecError::Builtin(BuiltinError::InvalidInstructionData)),
     }
-    if !accounts[0].is_signer {
-        return Err(8u64 << 32); // MissingRequiredSignature
-    }
-    if !accounts[0].is_writable || !accounts[1].is_writable {
-        return Err(2u64 << 32); // InvalidArgument (readonly funder or ATA)
-    }
-    if accounts[1].account.owner != SYSTEM_PROGRAM_ID {
-        return Err(18u64 << 32); // IllegalOwner
-    }
-    let rent_lamports = rent
-        .minimum_balance(165)
-        .saturating_sub(accounts[1].account.lamports);
-    if rent_lamports > 0 {
-        sys_transfer_verified(accounts, 0, 1, rent_lamports)?;
-    }
-    accounts[1].account.owner = token_prog;
-    accounts[1].account.data = vec![0u8; 165];
-    accounts[1].account.data[0..32].copy_from_slice(&mint);
-    accounts[1].account.data[32..64].copy_from_slice(&owner);
-    accounts[1].account.data[108] = 1; // Initialized
-    Ok(())
 }
 
 // ============================================================================
@@ -970,7 +1012,7 @@ fn exec_address_lookup_table_program(
                 .max(1)
                 .saturating_sub(accounts[0].account.lamports);
             if required > 0 {
-                sys_transfer_verified(accounts, 2, 0, required)?;
+                sys_transfer_verified(accounts, 2, 0, required).map_err(exec_error_to_code)?;
             }
             if !accounts[0].account.data.is_empty() || accounts[0].account.owner != SYSTEM_PROGRAM_ID {
                 return Err(1u64 << 32);
@@ -1074,7 +1116,7 @@ fn exec_address_lookup_table_program(
                 if accounts.len() < 3 || !accounts[2].is_signer {
                     return Err(8u64 << 32);
                 }
-                sys_transfer_verified(accounts, 2, 0, required)?;
+                sys_transfer_verified(accounts, 2, 0, required).map_err(exec_error_to_code)?;
             }
             Ok(())
         }
@@ -1389,7 +1431,7 @@ fn exec_bpf_loader_upgradeable(
             accounts[3].account.lamports = 0;
             // Create ProgramData account
             let pd_lamports = rent.minimum_balance(pd_len).max(1);
-            sys_transfer_verified(accounts, 0, 1, pd_lamports)?;
+            sys_transfer_verified(accounts, 0, 1, pd_lamports).map_err(exec_error_to_code)?;
             accounts[1].account.owner = BPF_LOADER_UPGRADEABLE_ID;
             accounts[1].account.data = vec![0u8; pd_len];
             write_loader_v3_state(
@@ -1660,7 +1702,7 @@ fn exec_bpf_loader_upgradeable(
                 if accounts.len() < 4 || !accounts[3].is_signer {
                     return Err(8u64 << 32);
                 }
-                sys_transfer_verified(accounts, 3, 0, required)?;
+                sys_transfer_verified(accounts, 3, 0, required).map_err(exec_error_to_code)?;
             }
             Ok(())
         }

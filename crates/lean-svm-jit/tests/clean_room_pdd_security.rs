@@ -699,13 +699,19 @@ fn test_builtins_ata_and_system_security() {
     )
     .unwrap();
 
+    // Valid initialized SPL Token mint (byte 45 = is_initialized = 1)
+    let mut mint_data = vec![0u8; 82];
+    mint_data[45] = 1;
+
     // 5a. CRITICAL: Read-only signer funder MUST NOT be allowed to mint lamports via ATA!
+    // Real `spl_associated_token_account.so` CPIs into SystemProgram requesting `funder` writable,
+    // which Agave/LiteSVM rejects with `PrivilegeEscalation`.
     let mut engine = SvmEngine::new();
     let mut ro_funder_accs = vec![
         mk_acc(funder, 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, false), // READ-ONLY signer!
         mk_acc(ata_key, 0, vec![], SYSTEM_PROGRAM_ID, false, true),
         mk_acc(wallet, 0, vec![], SYSTEM_PROGRAM_ID, false, false),
-        mk_acc(mint, 0, vec![0u8; 82], SPL_TOKEN_PROGRAM_ID, false, false),
+        mk_acc(mint, 1_461_600, mint_data.clone(), SPL_TOKEN_PROGRAM_ID, false, false),
         mk_acc(SYSTEM_PROGRAM_ID, 1, vec![], [0xFF; 32], false, false),
         mk_acc(SPL_TOKEN_PROGRAM_ID, 1, vec![], [0xFF; 32], false, false),
     ];
@@ -723,7 +729,7 @@ fn test_builtins_ata_and_system_security() {
             1,
         )
         .unwrap_err();
-    assert_eq!(err, ExecError::Builtin(BuiltinError::InvalidArgument));
+    assert_eq!(err, ExecError::PrivilegeEscalation);
     assert_eq!(ro_funder_accs[0].account.lamports, 10_000_000);
     assert_eq!(ro_funder_accs[1].account.lamports, 0);
 
@@ -732,7 +738,7 @@ fn test_builtins_ata_and_system_security() {
         mk_acc(funder, 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, true),
         mk_acc(ata_key, 0, vec![], SYSTEM_PROGRAM_ID, false, true),
         mk_acc(wallet, 0, vec![], SYSTEM_PROGRAM_ID, false, false),
-        mk_acc(mint, 0, vec![0u8; 82], SPL_TOKEN_PROGRAM_ID, false, false),
+        mk_acc(mint, 1_461_600, mint_data, SPL_TOKEN_PROGRAM_ID, false, false),
         mk_acc(SYSTEM_PROGRAM_ID, 1, vec![], [0xFF; 32], false, false),
         mk_acc(SPL_TOKEN_PROGRAM_ID, 1, vec![], [0xFF; 32], false, false),
     ];
@@ -755,16 +761,24 @@ fn test_builtins_ata_and_system_security() {
             .unwrap_err(),
         ExecError::Builtin(BuiltinError::IllegalOwner)
     );
+    let mut bad_wallet_accs = ok_accs.clone();
+    bad_wallet_accs[1].account.data[32] ^= 0xFF;
+    assert_eq!(
+        engine
+            .invoke_instruction(&ATA_PROGRAM_ID, &[1], &mut bad_wallet_accs, &mut cu, &mut logs, &mut ret, 1)
+            .unwrap_err(),
+        ExecError::Custom(0)
+    );
     let mut bad_mint_accs = ok_accs.clone();
     bad_mint_accs[1].account.data[0] ^= 0xFF;
     assert_eq!(
         engine
             .invoke_instruction(&ATA_PROGRAM_ID, &[1], &mut bad_mint_accs, &mut cu, &mut logs, &mut ret, 1)
             .unwrap_err(),
-        ExecError::Custom(0)
+        ExecError::Builtin(BuiltinError::InvalidAccountData)
     );
 
-    // 5d. System Transfer from non-system-owned 0-data account MUST FAIL (`InvalidAccountOwner`)!
+    // 5d. System Transfer from non-system-owned 0-data account MUST FAIL (`ExternalAccountLamportSpend`)!
     let mut non_sys_from = vec![
         mk_acc([1u8; 32], 5_000_000, vec![], [42u8; 32], true, true), // owner != SYSTEM_PROGRAM_ID!
         mk_acc([2u8; 32], 0, vec![], SYSTEM_PROGRAM_ID, false, true),
@@ -783,7 +797,7 @@ fn test_builtins_ata_and_system_security() {
             1,
         )
         .unwrap_err();
-    assert_eq!(err, ExecError::Builtin(BuiltinError::InvalidAccountOwner));
+    assert_eq!(err, ExecError::ExternalAccountLamportSpend);
 
     // 5e. System Allocate > 10 MiB OOM cap MUST FAIL!
     let mut alloc_acc = vec![mk_acc([3u8; 32], 10_000_000, vec![], SYSTEM_PROGRAM_ID, true, true)];

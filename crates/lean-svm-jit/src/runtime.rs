@@ -6,10 +6,11 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::builtins::{
-    execute_builtin_with_full_context, is_builtin_program, ADDRESS_LOOKUP_TABLE_PROGRAM_ID,
+    execute_builtin_typed, is_builtin_program, ADDRESS_LOOKUP_TABLE_PROGRAM_ID, ATA_PROGRAM_ID,
     BPF_LOADER_UPGRADEABLE_ID, COMPUTE_BUDGET_PROGRAM_ID, ED25519_PROGRAM_ID, INCINERATOR_ID,
-    PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ID,
-    SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID, SYSVAR_RENT_ID,
+    PINOCCHIO_TOKEN_PROGRAM_ELF, SPL_ATA_PROGRAM_ELF, SPL_TOKEN_2022_PROGRAM_ELF,
+    SPL_TOKEN_2022_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, SYSVAR_CLOCK_ID,
+    SYSVAR_RENT_ID,
 };
 use crate::crypto::Sha256;
 use crate::jit::{ExitCode, JitContext, JitMode, JitProgram, JitRegion};
@@ -77,6 +78,12 @@ pub enum ExecError {
     ExecutionOverrun,
     SyscallAbort,
     PrivilegeEscalation,
+    ModifiedProgramId,
+    ExternalAccountLamportSpend,
+    ExternalAccountDataModified,
+    ReadonlyLamportChange,
+    ReadonlyDataModified,
+    MissingAccount,
     CopyOverlapping,
     RuntimeViolation(&'static str),
     InsufficientFundsForFee,
@@ -290,6 +297,28 @@ fn bundled_token_2022_program(mode: JitMode) -> Arc<JitProgram> {
     .clone()
 }
 
+/// Cached compiled real mainnet Associated Token Account (`spl_associated_token_account.so`)
+/// instances keyed by `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary
+/// identically to SPL Token and Token-2022.
+fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
+    static ATA_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    static ATA_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    let slot = match mode {
+        JitMode::OnTheFly => &ATA_ONTHEFLY,
+        JitMode::Eager => &ATA_EAGER,
+    };
+    slot.get_or_init(|| {
+        let elf = parse_elf(SPL_ATA_PROGRAM_ELF)
+            .expect("bundled spl_associated_token_account.so must be valid ELF");
+        let verified = verify_loaded_elf(&elf)
+            .expect("bundled spl_associated_token_account.so must pass sBPF verification");
+        let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
+            .expect("bundled spl_associated_token_account.so must JIT-compile cleanly");
+        Arc::new(jit_prog)
+    })
+    .clone()
+}
+
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator
 /// with `--no-default-features` — zero external Cargo dependencies!).
 pub struct SvmEngine {
@@ -307,6 +336,7 @@ pub struct SvmEngine {
     pub relax_post_exec_min_balance_check: bool,
     custom_spl_token: bool,
     custom_spl_token_2022: bool,
+    custom_ata: bool,
     stack_pool: Vec<Vec<u8>>,
     heap_pool: Vec<Vec<u8>>,
     input_pool: Vec<Vec<u8>>,
@@ -334,6 +364,7 @@ impl SvmEngine {
             relax_post_exec_min_balance_check: true,
             custom_spl_token: false,
             custom_spl_token_2022: false,
+            custom_ata: false,
             stack_pool: Vec::new(),
             heap_pool: Vec::new(),
             input_pool: Vec::new(),
@@ -342,6 +373,7 @@ impl SvmEngine {
         engine.sync_sysvar_accounts();
         engine.install_bundled_spl_token(engine.jit_mode);
         engine.install_bundled_spl_token_2022(engine.jit_mode);
+        engine.install_bundled_ata(engine.jit_mode);
         engine
     }
 
@@ -360,6 +392,10 @@ impl SvmEngine {
             if !self.custom_spl_token_2022 {
                 self.programs
                     .insert(SPL_TOKEN_2022_PROGRAM_ID, bundled_token_2022_program(mode));
+            }
+            if !self.custom_ata {
+                self.programs
+                    .insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
             }
         }
     }
@@ -392,6 +428,25 @@ impl SvmEngine {
         prog_acc_data[4..36].copy_from_slice(&pd_hash);
         self.accounts.insert(
             SPL_TOKEN_2022_PROGRAM_ID,
+            RuntimeAccount {
+                lamports: self.rent.minimum_balance(36).max(1),
+                data: prog_acc_data.to_vec(),
+                owner: BPF_LOADER_UPGRADEABLE_ID,
+                executable: true,
+                rent_epoch: 0,
+            },
+        );
+    }
+
+    fn install_bundled_ata(&mut self, mode: JitMode) {
+        self.programs
+            .insert(ATA_PROGRAM_ID, bundled_ata_program(mode));
+        let mut prog_acc_data = [0u8; 36];
+        prog_acc_data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        let pd_hash = Sha256::hash_slices(&[b"programdata", &ATA_PROGRAM_ID]);
+        prog_acc_data[4..36].copy_from_slice(&pd_hash);
+        self.accounts.insert(
+            ATA_PROGRAM_ID,
             RuntimeAccount {
                 lamports: self.rent.minimum_balance(36).max(1),
                 data: prog_acc_data.to_vec(),
@@ -460,6 +515,8 @@ impl SvmEngine {
             self.custom_spl_token = true;
         } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
             self.custom_spl_token_2022 = true;
+        } else if program_id == ATA_PROGRAM_ID {
+            self.custom_ata = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         // Standard BPFLoaderUpgradeable Program account (36 bytes: tag=2 + programdata pubkey)
@@ -500,6 +557,8 @@ impl SvmEngine {
             self.custom_spl_token = true;
         } else if program_id == SPL_TOKEN_2022_PROGRAM_ID {
             self.custom_spl_token_2022 = true;
+        } else if program_id == ATA_PROGRAM_ID {
+            self.custom_ata = true;
         }
         self.programs.insert(program_id, Arc::new(jit_prog));
         self.accounts.insert(
@@ -584,10 +643,11 @@ impl SvmEngine {
             if pre_cost > 0 {
                 *cu_remaining -= pre_cost as i64;
                 if *cu_remaining < 0 {
+                    *cu_remaining = 0;
                     return Err(ExecError::OutOfCompute);
                 }
             }
-            let cost = execute_builtin_with_full_context(
+            let cost = execute_builtin_typed(
                 program_id,
                 accounts,
                 ix_data,
@@ -595,8 +655,7 @@ impl SvmEngine {
                 self.clock.slot,
                 &self.rent,
                 &[],
-            )
-            .map_err(ExecError::from_program_return)?;
+            )?;
             if let Some(pre) = pre_snap {
                 // Merge net lamport deltas and data/owner updates across duplicate positions so
                 // untouched duplicate copies can never clobber mutated earlier copies on writeback.
@@ -921,21 +980,22 @@ impl SvmEngine {
                 return Err(ExecError::HardwareTrap(trap));
             }
         };
+        // Exact Agave 4.3.2 `vm.rs`: log non-empty return data under the exiting `program_id`
+        // unconditionally after VM execution (both Ok and Err!).
+        if !return_data.1.is_empty() {
+            logs.push(format!(
+                "Program return: {} {}",
+                base58_encode(program_id),
+                base64_encode(&return_data.1)
+            ));
+        }
         let out = match exit_code {
             ExitCode::Ok => {
                 if ctx.regs[0] != 0 {
                     Err(ExecError::from_program_return(ctx.regs[0]))
                 } else {
-                    let res = deserialize_parameters(program_id, &ser, accounts)
-                        .map_err(ExecError::RuntimeViolation);
-                    if res.is_ok() && !return_data.1.is_empty() && return_data.0 == *program_id {
-                        logs.push(format!(
-                            "Program return: {} {}",
-                            base58_encode(&return_data.0),
-                            base64_encode(&return_data.1)
-                        ));
-                    }
-                    res
+                    deserialize_parameters(program_id, &ser, accounts)
+                        .map_err(ExecError::RuntimeViolation)
                 }
             }
             ExitCode::OutOfCompute => {

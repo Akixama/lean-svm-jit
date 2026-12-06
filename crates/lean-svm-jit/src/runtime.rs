@@ -255,16 +255,18 @@ pub fn check_rent_state_with_account(
     }
 }
 
-/// Cached compiled real mainnet SPL Token (`pinocchio_token_program.so`) instances keyed by
+/// Per-thread cached compiled real mainnet SPL Token (`pinocchio_token_program.so`) instances keyed by
 /// `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary with ~0 startup overhead.
 fn bundled_ptoken_program(mode: JitMode) -> Arc<JitProgram> {
-    static PTOKEN_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
-    static PTOKEN_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    thread_local! {
+        static PTOKEN_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+        static PTOKEN_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    }
     let slot = match mode {
         JitMode::OnTheFly => &PTOKEN_ONTHEFLY,
         JitMode::Eager => &PTOKEN_EAGER,
     };
-    slot.get_or_init(|| {
+    slot.with(|cell| cell.get_or_init(|| {
         let elf = parse_elf(PINOCCHIO_TOKEN_PROGRAM_ELF)
             .expect("bundled pinocchio_token_program.so must be valid ELF");
         let verified = verify_loaded_elf(&elf)
@@ -272,20 +274,21 @@ fn bundled_ptoken_program(mode: JitMode) -> Arc<JitProgram> {
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
             .expect("bundled pinocchio_token_program.so must JIT-compile cleanly");
         Arc::new(jit_prog)
-    })
-    .clone()
+    }).clone())
 }
 
-/// Cached compiled real mainnet SPL Token-2022 (`spl_token_2022.so`) instances keyed by
+/// Per-thread cached compiled real mainnet SPL Token-2022 (`spl_token_2022.so`) instances keyed by
 /// `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary with minimal startup cost.
 fn bundled_token_2022_program(mode: JitMode) -> Arc<JitProgram> {
-    static TOKEN2022_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
-    static TOKEN2022_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    thread_local! {
+        static TOKEN2022_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+        static TOKEN2022_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    }
     let slot = match mode {
         JitMode::OnTheFly => &TOKEN2022_ONTHEFLY,
         JitMode::Eager => &TOKEN2022_EAGER,
     };
-    slot.get_or_init(|| {
+    slot.with(|cell| cell.get_or_init(|| {
         let elf = parse_elf(SPL_TOKEN_2022_PROGRAM_ELF)
             .expect("bundled spl_token_2022.so must be valid ELF");
         let verified = verify_loaded_elf(&elf)
@@ -293,21 +296,22 @@ fn bundled_token_2022_program(mode: JitMode) -> Arc<JitProgram> {
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
             .expect("bundled spl_token_2022.so must JIT-compile cleanly");
         Arc::new(jit_prog)
-    })
-    .clone()
+    }).clone())
 }
 
-/// Cached compiled real mainnet Associated Token Account (`spl_associated_token_account.so`)
+/// Per-thread cached compiled real mainnet Associated Token Account (`spl_associated_token_account.so`)
 /// instances keyed by `JitMode` so `SvmEngine::new()` deploys the real mainnet sBPF binary
 /// identically to SPL Token and Token-2022.
 fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
-    static ATA_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
-    static ATA_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    thread_local! {
+        static ATA_ONTHEFLY: OnceLock<Arc<JitProgram>> = OnceLock::new();
+        static ATA_EAGER: OnceLock<Arc<JitProgram>> = OnceLock::new();
+    }
     let slot = match mode {
         JitMode::OnTheFly => &ATA_ONTHEFLY,
         JitMode::Eager => &ATA_EAGER,
     };
-    slot.get_or_init(|| {
+    slot.with(|cell| cell.get_or_init(|| {
         let elf = parse_elf(SPL_ATA_PROGRAM_ELF)
             .expect("bundled spl_associated_token_account.so must be valid ELF");
         let verified = verify_loaded_elf(&elf)
@@ -315,8 +319,7 @@ fn bundled_ata_program(mode: JitMode) -> Arc<JitProgram> {
         let jit_prog = JitProgram::new(verified, elf.rodata, elf.rodata_vaddr, mode)
             .expect("bundled spl_associated_token_account.so must JIT-compile cleanly");
         Arc::new(jit_prog)
-    })
-    .clone()
+    }).clone())
 }
 
 /// Core zero-dependency transaction & program execution engine (usable directly in a validator

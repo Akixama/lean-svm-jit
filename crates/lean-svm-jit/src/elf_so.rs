@@ -76,21 +76,25 @@ pub fn parse_and_audit_shared_lib(elf: &[u8]) -> Result<ParsedSharedLib, String>
     let mut dyn_bytes = Vec::new();
 
     for i in 0..phnum {
-        let off = phoff + i * phentsize;
+        let off = i
+            .checked_mul(phentsize)
+            .and_then(|d| phoff.checked_add(d))
+            .ok_or("program header offset overflow")?;
         let p_type = rd_u32(elf, off)?;
         let p_flags = rd_u32(elf, off + 4)?;
-        let p_offset = rd_u64(elf, off + 8)? as usize;
+        let p_offset = usize::try_from(rd_u64(elf, off + 8)?).map_err(|_| "p_offset overflow")?;
         let p_vaddr = rd_u64(elf, off + 16)?;
-        let p_filesz = rd_u64(elf, off + 32)? as usize;
+        let p_filesz = usize::try_from(rd_u64(elf, off + 32)?).map_err(|_| "p_filesz overflow")?;
 
         if p_type == 1 {
             // PT_LOAD
             if (p_flags & 3) == 3 {
                 wx_strict = false;
             }
-            let slice = elf
-                .get(p_offset..p_offset + p_filesz)
-                .ok_or("PT_LOAD out of bounds")?;
+            let p_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or("PT_LOAD offset+size overflow")?;
+            let slice = elf.get(p_offset..p_end).ok_or("PT_LOAD out of bounds")?;
             if (p_flags & 1) != 0 {
                 text_vaddr = p_vaddr;
                 text_bytes = slice.to_vec();
@@ -120,48 +124,73 @@ pub fn parse_and_audit_shared_lib(elf: &[u8]) -> Result<ParsedSharedLib, String>
         match tag {
             0 => break,
             1 => dt_needed_count += 1,
-            4 => hash_va = val as usize,
-            5 => strtab_va = val as usize,
-            6 => symtab_va = val as usize,
-            10 => strsz = val as usize,
+            4 => hash_va = usize::try_from(val).map_err(|_| "DT_HASH overflow")?,
+            5 => strtab_va = usize::try_from(val).map_err(|_| "DT_STRTAB overflow")?,
+            6 => symtab_va = usize::try_from(val).map_err(|_| "DT_SYMTAB overflow")?,
+            10 => strsz = usize::try_from(val).map_err(|_| "DT_STRSZ overflow")?,
             _ => {}
         }
     }
 
-    // Resolve `.dynsym` using nchain from SysV DT_HASH
+    // Resolve `.dynsym` using nchain from SysV DT_HASH (strictly bounds-checked & capped)
+    const MAX_DYNSYM_CHAINS: usize = 65_536;
     let mut exports = BTreeMap::new();
     if hash_va > 0 && symtab_va > 0 && strtab_va > 0 {
-        let nchain = rd_u32(elf, hash_va + 4)? as usize;
+        let strtab_end = strtab_va
+            .checked_add(strsz)
+            .ok_or("DT_STRTAB + DT_STRSZ overflow")?;
+        if strtab_end > elf.len() {
+            return Err("DT_STRTAB out of bounds".into());
+        }
+        let nchain_off = hash_va.checked_add(4).ok_or("DT_HASH offset overflow")?;
+        let nchain = rd_u32(elf, nchain_off)? as usize;
+        if nchain > MAX_DYNSYM_CHAINS {
+            return Err(format!("DT_HASH nchain {nchain} exceeds cap {MAX_DYNSYM_CHAINS}"));
+        }
+        let symtab_end = nchain
+            .checked_mul(24)
+            .and_then(|sz| symtab_va.checked_add(sz))
+            .ok_or("DT_SYMTAB size overflow")?;
+        if symtab_end > elf.len() {
+            return Err("DT_SYMTAB out of bounds".into());
+        }
         for idx in 1..nchain {
             let soff = symtab_va + idx * 24;
             let st_name = rd_u32(elf, soff)? as usize;
             let st_value = rd_u64(elf, soff + 8)?;
             if st_name < strsz {
-                let start = strtab_va + st_name;
-                let end = elf[start..strtab_va + strsz]
-                    .iter()
-                    .position(|&c| c == 0)
-                    .map(|p| start + p)
-                    .unwrap_or(strtab_va + strsz);
-                if let Ok(name) = std::str::from_utf8(&elf[start..end]) {
+                let start = strtab_va
+                    .checked_add(st_name)
+                    .ok_or("symbol name offset overflow")?;
+                let slice = elf
+                    .get(start..strtab_end)
+                    .ok_or("symbol name out of bounds")?;
+                let rel_end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                if let Ok(name) = std::str::from_utf8(&slice[..rel_end]) {
                     exports.insert(name.to_string(), st_value);
                 }
             }
         }
     }
 
-    // Also locate `.rodata` from section headers (informational)
-    let shoff = rd_u64(elf, 40)? as usize;
+    // Also locate `.rodata` from section headers (informational, checked arithmetic)
+    let shoff = usize::try_from(rd_u64(elf, 40)?).map_err(|_| "shoff overflow")?;
     let shnum = rd_u16(elf, 60)? as usize;
     let mut rodata_vaddr = 0u64;
     let mut rodata_bytes = Vec::new();
-    if shnum > 4 && shoff + 5 * 64 <= elf.len() {
-        let s4 = shoff + 4 * 64;
-        rodata_vaddr = rd_u64(elf, s4 + 16)?;
-        let ro_off = rd_u64(elf, s4 + 24)? as usize;
-        let ro_sz = rd_u64(elf, s4 + 32)? as usize;
-        if let Some(sl) = elf.get(ro_off..ro_off + ro_sz) {
-            rodata_bytes = sl.to_vec();
+    if shnum > 4 {
+        if let Some(s4_end) = shoff.checked_add(5 * 64) {
+            if s4_end <= elf.len() {
+                let s4 = shoff + 4 * 64;
+                rodata_vaddr = rd_u64(elf, s4 + 16)?;
+                let ro_off = usize::try_from(rd_u64(elf, s4 + 24)?).unwrap_or(usize::MAX);
+                let ro_sz = usize::try_from(rd_u64(elf, s4 + 32)?).unwrap_or(usize::MAX);
+                if let Some(ro_end) = ro_off.checked_add(ro_sz) {
+                    if let Some(sl) = elf.get(ro_off..ro_end) {
+                        rodata_bytes = sl.to_vec();
+                    }
+                }
+            }
         }
     }
 
@@ -902,13 +931,41 @@ impl SharedLibVm {
                         }
                         9 => {
                             // SYS_mmap(addr, len, prot, flags, fd, off)
-                            let len = ((regs[Reg::Rsi as usize] as usize + 4095) / 4096) * 4096;
+                            const MAX_SIM_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+                            let raw_len = regs[Reg::Rsi as usize];
                             let prot = regs[Reg::Rdx as usize] as u32;
                             if (prot & 6) == 6 {
-                                self.wx_violations += 1; // W+X forbidden!
+                                self.wx_violations += 1; // W+X strictly forbidden!
+                                regs[Reg::Rax as usize] = (-13i64) as u64; // -EACCES
+                                continue;
+                            }
+                            if raw_len == 0 {
+                                regs[Reg::Rax as usize] = (-22i64) as u64; // -EINVAL
+                                continue;
+                            }
+                            let Some(len) = usize::try_from(raw_len)
+                                .ok()
+                                .and_then(|n| n.checked_add(4095))
+                                .map(|n| (n / 4096) * 4096)
+                            else {
+                                regs[Reg::Rax as usize] = (-12i64) as u64; // -ENOMEM
+                                continue;
+                            };
+                            let current_bytes: usize = self
+                                .regions
+                                .iter()
+                                .fold(0usize, |acc, r| acc.saturating_add(r.data.len()));
+                            if len > MAX_SIM_ALLOC_BYTES
+                                || current_bytes.saturating_add(len) > MAX_SIM_ALLOC_BYTES
+                            {
+                                regs[Reg::Rax as usize] = (-12i64) as u64; // -ENOMEM
+                                continue;
                             }
                             let base = self.next_mmap_addr;
-                            self.next_mmap_addr += (len as u64) + 0x10000;
+                            self.next_mmap_addr = self
+                                .next_mmap_addr
+                                .saturating_add(len as u64)
+                                .saturating_add(0x10000);
                             self.regions.push(SimRegion {
                                 base,
                                 data: vec![0u8; len],
@@ -922,7 +979,9 @@ impl SharedLibVm {
                             let addr = regs[Reg::Rdi as usize];
                             let prot = regs[Reg::Rdx as usize] as u32;
                             if (prot & 6) == 6 {
-                                self.wx_violations += 1;
+                                self.wx_violations += 1; // W+X strictly forbidden!
+                                regs[Reg::Rax as usize] = (-13i64) as u64; // -EACCES
+                                continue;
                             }
                             if (prot & 4) != 0 {
                                 self.mprotect_rx_count += 1;

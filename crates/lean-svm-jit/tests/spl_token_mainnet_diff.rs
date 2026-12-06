@@ -992,10 +992,11 @@ fn duplicate_account_builtin_writeback_ata_and_system() {
 
     let payer_after = h.jit_svm.get_account(&payer_pk).unwrap().lamports;
     let ata_acc = h.jit_svm.get_account(&ata_pk).unwrap();
-    assert_eq!(ata_acc.lamports, TOKEN_ACC_RENT);
+    let expected_ata_rent = h.jit_svm.engine.rent.minimum_balance(165);
+    assert_eq!(ata_acc.lamports, expected_ata_rent);
     assert_eq!(
         payer_after,
-        payer_before - 5_000 - TOKEN_ACC_RENT,
+        payer_before - 5_000 - expected_ata_rent,
         "ATA builtin with duplicate payer==wallet MUST NOT clobber payer's rent debit!"
     );
 }

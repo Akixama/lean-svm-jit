@@ -18,7 +18,10 @@ use crate::memory::{
     MAX_CALL_DEPTH, MM_HEAP_START, MM_INPUT_START, MM_STACK_START, STACK_FRAME_SIZE,
 };
 use crate::sbpf::{parse_elf, verify_loaded_elf, verify_program, VerifyError, Version};
-use crate::syscalls::{syscall_trampoline, ClockData, RentData, SyscallState};
+use crate::syscalls::{
+    base58_encode, base64_encode, syscall_trampoline, ClockData, RentData, SyscallState,
+    SYSCALL_ERR_COPY_OVERLAPPING,
+};
 
 pub const DEFAULT_COMPUTE_BUDGET: u64 = 200_000;
 pub const MAX_COMPUTE_BUDGET: u64 = 1_400_000;
@@ -73,6 +76,8 @@ pub enum ExecError {
     InvalidCallTarget,
     ExecutionOverrun,
     SyscallAbort,
+    PrivilegeEscalation,
+    CopyOverlapping,
     RuntimeViolation(&'static str),
     InsufficientFundsForFee,
     InsufficientFundsForRent { account_index: u8 },
@@ -550,6 +555,21 @@ impl SvmEngine {
             } else {
                 None
             };
+            // Defensive pre-builtin snapshot: exact unique-account lamport total and read-only
+            // account states, verified post-builtin so no builtin can ever mint/burn lamports or
+            // mutate a read-only account.
+            let mut pre_lamports_sum: u128 = 0;
+            let mut ro_pre_snaps: Vec<(usize, RuntimeAccount)> = Vec::new();
+            for i in 0..accounts.len() {
+                let k = accounts[i].key;
+                if accounts[..i].iter().any(|prev| prev.key == k) {
+                    continue;
+                }
+                pre_lamports_sum += accounts[i].account.lamports as u128;
+                if !accounts[i].is_writable {
+                    ro_pre_snaps.push((i, accounts[i].account.clone()));
+                }
+            }
             let pre_cost = if *program_id == SYSTEM_PROGRAM_ID || *program_id == COMPUTE_BUDGET_PROGRAM_ID {
                 150u64
             } else if *program_id == ADDRESS_LOOKUP_TABLE_PROGRAM_ID {
@@ -616,6 +636,32 @@ impl SvmEngine {
                         }
                     }
                 }
+            }
+            // Enforce post-builtin read-only immutability and exact lamport conservation.
+            for (idx, pre_ro) in &ro_pre_snaps {
+                let post_ro = &accounts[*idx].account;
+                if post_ro.lamports != pre_ro.lamports
+                    || post_ro.owner != pre_ro.owner
+                    || post_ro.executable != pre_ro.executable
+                    || post_ro.data != pre_ro.data
+                {
+                    return Err(ExecError::RuntimeViolation(
+                        "builtin mutated read-only account",
+                    ));
+                }
+            }
+            let mut post_lamports_sum: u128 = 0;
+            for i in 0..accounts.len() {
+                let k = accounts[i].key;
+                if accounts[..i].iter().any(|prev| prev.key == k) {
+                    continue;
+                }
+                post_lamports_sum += accounts[i].account.lamports as u128;
+            }
+            if post_lamports_sum != pre_lamports_sum {
+                return Err(ExecError::RuntimeViolation(
+                    "builtin violated lamport conservation",
+                ));
             }
             let rem_cost = cost.saturating_sub(pre_cost);
             if rem_cost > 0 {
@@ -762,10 +808,12 @@ impl SvmEngine {
                     let is_pda_signer = pda_signers.contains(&pk);
                     let eff_signer = caller_any_signer || is_pda_signer;
                     if req_signer && !eff_signer {
-                        return Err(8); // PrivilegeEscalation (signer)
+                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
+                        return Err(1);
                     }
                     if req_writable && !caller_any_writable {
-                        return Err(5); // PrivilegeEscalation (writable)
+                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
+                        return Err(1);
                     }
                     callee_accs.push(InvokeAccount {
                         key: pk,
@@ -778,7 +826,8 @@ impl SvmEngine {
                     // Check if it's a read-only program or sysvar in `self.accounts`
                     let acc = self.accounts.get(&pk).cloned().unwrap_or_default();
                     if req_signer || req_writable {
-                        return Err(8);
+                        cpi_exec_err = Some(ExecError::PrivilegeEscalation);
+                        return Err(1);
                     }
                     callee_accs.push(InvokeAccount {
                         key: pk,
@@ -877,8 +926,16 @@ impl SvmEngine {
                 if ctx.regs[0] != 0 {
                     Err(ExecError::from_program_return(ctx.regs[0]))
                 } else {
-                    deserialize_parameters(program_id, &ser, accounts)
-                        .map_err(ExecError::RuntimeViolation)
+                    let res = deserialize_parameters(program_id, &ser, accounts)
+                        .map_err(ExecError::RuntimeViolation);
+                    if res.is_ok() && !return_data.1.is_empty() && return_data.0 == *program_id {
+                        logs.push(format!(
+                            "Program return: {} {}",
+                            base58_encode(&return_data.0),
+                            base64_encode(&return_data.1)
+                        ));
+                    }
+                    res
                 }
             }
             ExitCode::OutOfCompute => {
@@ -908,6 +965,8 @@ impl SvmEngine {
             ExitCode::SyscallAbort => {
                 if let Some(e) = cpi_exec_err {
                     Err(e)
+                } else if custom_err == Some(SYSCALL_ERR_COPY_OVERLAPPING) {
+                    Err(ExecError::CopyOverlapping)
                 } else if let Some(c) = custom_err {
                     Err(ExecError::from_program_return(c))
                 } else {

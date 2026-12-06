@@ -792,6 +792,71 @@ theorem jit_jcc32_refines_sbpf (c : JmpCond) (a b : UInt64) :
     simp only [evalCond, mapJmpCond, evalJcc32, hZf, hEqI, hGe, a32, b32]
     apply Bool.eq_iff_iff.mpr; simp; omega
 
+/-- **Issue #2 Closed (`jit_alu64Reg_compileInsnFull_refines_sbpf`):**
+    Direct compiler-to-execution semantic refinement for `compileInsnFull` on ALU64 register ops
+    across BOTH JIT modes (`.eager` / `.onTheFly`) and ARBITRARY initial emitter state `s : EmitState`:
+    `compileInsnFull ver mode pc (.alu64Reg op dst src) s` appends a single concrete x86-64
+    instruction `xInsn` (`(compileInsnFull ... s).items = s.items.push (.insn xInsn)`), and
+    executing that EXACT emitted instruction via `execInsn st ilen xInsn` yields `.ok st'`
+    matching `evalAlu64 ver op false`, while preserving `r15` (`ctx`), `rsp` (host stack),
+    and every other valid guest register `r ≤ 10` with `r ≠ dst`. -/
+theorem jit_alu64Reg_compileInsnFull_refines_sbpf (ver : Version) (mode : JitMode) (pc : Nat)
+    (s : EmitState) (st : MachineState) (ilen : UInt64)
+    (dst src : Sbpf.Reg) (hDst : dst ≤ 10) (op : AluOp)
+    (hOp : op ∈ [AluOp.add, .sub, .mul, .or, .and, .xor, .mov, .neg]) :
+    ∃ xInsn st',
+      (compileInsnFull ver mode pc (.alu64Reg op dst src) s).items =
+        s.items.push (.insn xInsn) ∧
+      execInsn st ilen xInsn = .ok st' ∧
+      evalAlu64 ver op false (st.regs (mapReg dst)) (st.regs (mapReg src)) =
+        some (st'.regs (mapReg dst)) ∧
+      st'.regs .r15 = st.regs .r15 ∧
+      st'.regs .rsp = st.regs .rsp ∧
+      (∀ r : Sbpf.Reg, r ≤ 10 → r ≠ dst → st'.regs (mapReg r) = st.regs (mapReg r)) := by
+  have hDisj := mapReg_disjoint_runtime dst
+  have hEqDst : (mapReg dst == mapReg dst) = true := x64_reg_beq_eq_true (mapReg dst)
+  have hNeR15 : (.r15 == mapReg dst) = false := x64_reg_beq_eq_false hDisj.2.2.2.2.symm
+  have hNeRsp : (.rsp == mapReg dst) = false := x64_reg_beq_eq_false hDisj.2.2.2.1.symm
+  have hOther : ∀ (v : UInt64) (r : Sbpf.Reg), r ≤ 10 → r ≠ dst →
+      (st.setReg (mapReg dst) v).regs (mapReg r) = st.regs (mapReg r) := by
+    intro v r hr hne
+    have hNeX : mapReg r ≠ mapReg dst := fun heq => hne (mapReg_injective hr hDst heq)
+    simp [MachineState.setReg, x64_reg_beq_eq_false hNeX]
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hOp
+  rcases hOp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact ⟨.addRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.subRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.imulRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.orRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.andRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.xorRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.movRR64 (mapReg dst) (mapReg src), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+  · exact ⟨.neg64 (mapReg dst), _, rfl, rfl,
+      by simp [evalAlu64, MachineState.setReg, hEqDst],
+      by simp [MachineState.setReg, hNeR15], by simp [MachineState.setReg, hNeRsp],
+      fun r hr hne => hOther _ r hr hne⟩
+
 /-- Single-instruction ALU64-register semantic refinement (non-div ALU ops):
     executing the emitted x86-64 instruction updates `mapReg dst` to exact `evalAlu64`
     while leaving `r15` (`ctx`), `rsp` (host stack), and all other guest registers untouched. -/

@@ -532,29 +532,44 @@ fn verify_div_safety(
             };
             if is_neg1_cmp && idx + 4 < div_idx {
                 if is_64 && idx + 5 < div_idx {
-                    if matches!(
-                        (dec[idx + 1].1, dec[idx + 2].1, dec[idx + 3].1, dec[idx + 4].1, dec[idx + 5].1),
-                        (
-                            Insn::JccRel32(x64::Cond::Ne, 20),
-                            Insn::MovImm64(Reg::Rdx, 0x8000_0000_0000_0000),
-                            Insn::CmpRR64(_, Reg::Rdx),
-                            Insn::JccRel32(x64::Cond::Ne, 5),
-                            Insn::CallRel32(_),
-                        )
+                    if let (
+                        Insn::JccRel32(x64::Cond::Ne, rel1),
+                        Insn::MovImm64(Reg::Rdx, 0x8000_0000_0000_0000),
+                        Insn::CmpRR64(_, Reg::Rdx),
+                        Insn::JccRel32(x64::Cond::Ne, rel2),
+                        Insn::CallRel32(_),
+                    ) = (
+                        dec[idx + 1].1,
+                        dec[idx + 2].1,
+                        dec[idx + 3].1,
+                        dec[idx + 4].1,
+                        dec[idx + 5].1,
                     ) {
-                        overflow_guarded = true;
+                        let call_end = (dec[idx + 5].0 + dec[idx + 5].2) as isize;
+                        let tgt1 = (dec[idx + 1].0 + dec[idx + 1].2) as isize + rel1 as isize;
+                        let tgt2 = (dec[idx + 4].0 + dec[idx + 4].2) as isize + rel2 as isize;
+                        if tgt1 == call_end && tgt2 == call_end {
+                            overflow_guarded = true;
+                        }
                     }
                 } else if !is_64 {
-                    if matches!(
-                        (dec[idx + 1].1, dec[idx + 2].1, dec[idx + 3].1, dec[idx + 4].1),
-                        (
-                            Insn::JccRel32(x64::Cond::Ne, 14),
-                            Insn::CmpImm32(_, i32::MIN),
-                            Insn::JccRel32(x64::Cond::Ne, 5),
-                            Insn::CallRel32(_),
-                        )
+                    if let (
+                        Insn::JccRel32(x64::Cond::Ne, rel1),
+                        Insn::CmpImm32(_, i32::MIN),
+                        Insn::JccRel32(x64::Cond::Ne, rel2),
+                        Insn::CallRel32(_),
+                    ) = (
+                        dec[idx + 1].1,
+                        dec[idx + 2].1,
+                        dec[idx + 3].1,
+                        dec[idx + 4].1,
                     ) {
-                        overflow_guarded = true;
+                        let call_end = (dec[idx + 4].0 + dec[idx + 4].2) as isize;
+                        let tgt1 = (dec[idx + 1].0 + dec[idx + 1].2) as isize + rel1 as isize;
+                        let tgt2 = (dec[idx + 3].0 + dec[idx + 3].2) as isize + rel2 as isize;
+                        if tgt1 == call_end && tgt2 == call_end {
+                            overflow_guarded = true;
+                        }
                     }
                 }
             }

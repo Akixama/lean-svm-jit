@@ -266,23 +266,77 @@ impl SyscallHashes {
 /// Compile-time precomputed Murmur3-32 syscall hash table (ZERO runtime hashing per syscall!).
 pub const SYSCALL_HASHES: SyscallHashes = SyscallHashes::compute();
 
-fn consume_cu(ctx: &mut JitContext, cost: i64) -> bool {
-    ctx.cu_remaining -= cost;
-    if ctx.cu_remaining < 0 {
+/// Sentinel stored in `SyscallState::custom_error` when `sol_memcpy_` detects overlapping buffers.
+pub const SYSCALL_ERR_COPY_OVERLAPPING: u64 = u64::MAX - 1;
+
+/// Unsigned, overflow-proof compute-unit deduction.
+/// Monotonically decreases `ctx.cu_remaining` (never wraps, never adds CUs for any `cost: u64`).
+fn consume_cu(ctx: &mut JitContext, cost: u64) -> bool {
+    if ctx.cu_remaining < 0 || cost > (ctx.cu_remaining as u64) {
+        ctx.cu_remaining = -1;
         ctx.exit_code = ExitCode::OutOfCompute as u32;
         false
     } else {
+        ctx.cu_remaining -= cost as i64;
         true
     }
 }
 
-fn hex_pubkey(k: &[u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in k {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
+/// Zero-dependency Base58 encoder (Bitcoin/Solana alphabet) for `sol_log_pubkey` and `Program return:`.
+pub(crate) fn base58_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    let zeros = input.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity((input.len() - zeros) * 138 / 100 + 1);
+    for &byte in &input[zeros..] {
+        let mut carry = byte as u32;
+        for d in digits.iter_mut() {
+            carry += (*d as u32) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
     }
-    s
+    let mut out = String::with_capacity(zeros + digits.len());
+    for _ in 0..zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(ALPHABET[d as usize] as char);
+    }
+    out
+}
+
+/// Zero-dependency standard Base64 encoder (RFC 4648 with `=` padding) for `Program data:` / `Program return:`.
+pub(crate) fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push('=');
+    }
+    out
 }
 
 /// System V AMD64 C trampoline called directly by JITted x86-64 code on `callSyscall`.
@@ -310,12 +364,14 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     if hash == h.abort || hash == h.sol_panic {
         if hash == h.sol_panic {
             // Exact Agave 4.x `SyscallPanic`: charges `len` CUs before aborting!
-            if !consume_cu(ctx, r2 as i64) {
+            if !consume_cu(ctx, r2) {
                 return 1;
             }
-            if let Some(msg) = translate_guest_slice(&ctx.regions, r1, r2 as usize, false) {
-                let s = String::from_utf8_lossy(msg);
-                state.logs.push(format!("Program panicked: {s}"));
+            if let Ok(len) = usize::try_from(r2) {
+                if let Some(msg) = translate_guest_slice(&ctx.regions, r1, len, false) {
+                    let s = String::from_utf8_lossy(msg);
+                    state.logs.push(format!("Program panicked: {s}"));
+                }
             }
         }
         ctx.exit_code = ExitCode::SyscallAbort as u32;
@@ -323,11 +379,14 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_log {
-        let len = r2 as usize;
         // Exact Agave 4.x: `max(syscall_base_cost (100), len)`
-        if !consume_cu(ctx, 100i64.max(len as i64)) {
+        if !consume_cu(ctx, 100u64.max(r2)) {
             return 1;
         }
+        let Ok(len) = usize::try_from(r2) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
         let Some(bytes) = translate_guest_slice(&ctx.regions, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -371,42 +430,72 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         let mut k = [0u8; 32];
         k.copy_from_slice(bytes);
-        state.logs.push(format!("Program log: {}", hex_pubkey(&k)));
+        state.logs.push(format!("Program log: {}", base58_encode(&k)));
         ctx.regs[0] = 0;
         return 0;
     }
 
     if hash == h.sol_log_data {
-        // Exact Agave 4.x: `100 + 100 * fields.len + sum(field.len)`
+        // Exact Agave 4.x: `100 + 100 * fields.len + sum(field.len)` using overflow-proof `u64`
         if !consume_cu(ctx, 100) {
             return 1;
         }
-        let count = r2 as usize;
-        let Some(fields_bytes) = translate_guest_slice(&ctx.regions, r1, count.saturating_mul(16), false) else {
+        let Some(hdr_bytes) = r2.checked_mul(16).and_then(|n| usize::try_from(n).ok()) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
         };
-        if !consume_cu(ctx, (count as i64).saturating_mul(100)) {
+        let Ok(count) = usize::try_from(r2) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        let Some(fields_bytes) = translate_guest_slice(&ctx.regions, r1, hdr_bytes, false) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
+        if !consume_cu(ctx, r2.saturating_mul(100)) {
             return 1;
         }
-        let mut total_bytes: i64 = 0;
+        let mut total_bytes: u64 = 0;
         for i in 0..count {
-            let len = u64::from_le_bytes(fields_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as i64;
-            total_bytes = total_bytes.saturating_add(len);
+            let len_u64 = u64::from_le_bytes(fields_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            total_bytes = total_bytes.saturating_add(len_u64);
         }
         if !consume_cu(ctx, total_bytes) {
             return 1;
         }
+        let mut encoded = Vec::with_capacity(count);
+        for i in 0..count {
+            let ptr = u64::from_le_bytes(fields_bytes[i * 16..i * 16 + 8].try_into().unwrap());
+            let len_u64 = u64::from_le_bytes(fields_bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            let Ok(len) = usize::try_from(len_u64) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            let Some(slice) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
+            encoded.push(base64_encode(slice));
+        }
+        state.logs.push(format!("Program data: {}", encoded.join(" ")));
         ctx.regs[0] = 0;
         return 0;
     }
 
     if hash == h.sol_memcpy || hash == h.sol_memmove {
-        let len = r3 as usize;
         // Exact Agave 4.x `mem_op_consume`: `max(mem_op_base_cost (10), len / cpi_bytes_per_unit (250))`
-        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
+        if !consume_cu(ctx, 10u64.max(r3 / 250)) {
             return 1;
         }
+        if hash == h.sol_memcpy && r3 > 0 && r1.abs_diff(r2) < r3 {
+            state.custom_error = Some(SYSCALL_ERR_COPY_OVERLAPPING);
+            ctx.exit_code = ExitCode::SyscallAbort as u32;
+            return 1;
+        }
+        let Ok(len) = usize::try_from(r3) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
         let Some(src_bytes) = translate_guest_slice(&ctx.regions, r2, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -427,10 +516,13 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_memset {
-        let len = r3 as usize;
-        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
+        if !consume_cu(ctx, 10u64.max(r3 / 250)) {
             return 1;
         }
+        let Ok(len) = usize::try_from(r3) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
         let Some(dst_bytes) = translate_guest_slice_mut(&ctx.regions, r1, len) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -441,10 +533,13 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_memcmp {
-        let len = r3 as usize;
-        if !consume_cu(ctx, 10i64.max((len as i64) / 250)) {
+        if !consume_cu(ctx, 10u64.max(r3 / 250)) {
             return 1;
         }
+        let Ok(len) = usize::try_from(r3) else {
+            ctx.exit_code = ExitCode::AccessViolation as u32;
+            return 1;
+        };
         let Some(s1) = translate_guest_slice(&ctx.regions, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -505,12 +600,16 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         };
         for i in 0..count {
             let ptr = u64::from_le_bytes(vecs[i * 16..i * 16 + 8].try_into().unwrap());
-            let len = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as usize;
+            let len_u64 = u64::from_le_bytes(vecs[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            let Ok(len) = usize::try_from(len_u64) else {
+                ctx.exit_code = ExitCode::AccessViolation as u32;
+                return 1;
+            };
             let Some(chunk) = translate_guest_slice(&ctx.regions, ptr, len, false) else {
                 ctx.exit_code = ExitCode::AccessViolation as u32;
                 return 1;
             };
-            if !consume_cu(ctx, 10i64.max((len as i64) / 2)) {
+            if !consume_cu(ctx, 10u64.max(len_u64 / 2)) {
                 return 1;
             }
             match &mut hasher {
@@ -586,8 +685,8 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     if hash == h.sol_curve_validate_point {
         // CURVE25519_EDWARDS = 0 (159 CU), CURVE25519_RISTRETTO = 1 (169 CU)
         let (cost, is_ristretto) = match r1 {
-            0 => (159i64, false),
-            1 => (169i64, true),
+            0 => (159u64, false),
+            1 => (169u64, true),
             _ => {
                 ctx.exit_code = ExitCode::SyscallAbort as u32;
                 return 1;
@@ -613,12 +712,12 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     if hash == h.sol_curve_group_op {
         // curve_id: 0 = Edwards, 1 = Ristretto; group_op: 0 = ADD, 1 = SUB, 2 = MUL
         let cost = match (r1, r2) {
-            (0, 0) => 473i64,
-            (0, 1) => 475i64,
-            (0, 2) => 2_177i64,
-            (1, 0) => 521i64,
-            (1, 1) => 519i64,
-            (1, 2) => 2_208i64,
+            (0, 0) => 473u64,
+            (0, 1) => 475u64,
+            (0, 2) => 2_177u64,
+            (1, 0) => 521u64,
+            (1, 1) => 519u64,
+            (1, 2) => 2_208u64,
             _ => {
                 ctx.exit_code = ExitCode::SyscallAbort as u32;
                 return 1;
@@ -678,7 +777,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
         };
         let cost = base_cost.saturating_add(inc_cost.saturating_mul(r4.saturating_sub(1)));
-        if !consume_cu(ctx, cost as i64) {
+        if !consume_cu(ctx, cost) {
             return 1;
         }
         let n = r4 as usize;
@@ -747,7 +846,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::OutOfCompute as u32;
             return 1;
         };
-        if !consume_cu(ctx, op_cost as i64) {
+        if !consume_cu(ctx, op_cost) {
             return 1;
         }
         let Some(base_slice) = translate_guest_slice(&ctx.regions, base_addr, base_len as usize, false) else {
@@ -780,7 +879,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         let cost = 61u64.saturating_mul(r4.saturating_mul(r4)).saturating_add(542);
-        if !consume_cu(ctx, cost as i64) {
+        if !consume_cu(ctx, cost) {
             return 1;
         }
         if translate_guest_slice_mut(&ctx.regions, r5, 32).is_none() {
@@ -842,7 +941,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 return 1;
             }
         };
-        if !consume_cu(ctx, cost as i64) {
+        if !consume_cu(ctx, cost) {
             return 1;
         }
         if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
@@ -892,7 +991,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
                 return 1;
             }
         };
-        if !consume_cu(ctx, cost as i64) {
+        if !consume_cu(ctx, cost) {
             return 1;
         }
         if translate_guest_slice_mut(&ctx.regions, r4, out_len).is_none() {
@@ -1037,7 +1136,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     if hash == h.sol_get_sysvar {
         let len_u64 = r4;
         // Exact Agave 4.x: `sysvar_base_cost (100) + (32 / 250) + max(len / 250, 10)`
-        let cost = 100i64 + 10i64.max((len_u64 / 250) as i64);
+        let cost = 100u64.saturating_add(10u64.max(len_u64 / 250));
         if !consume_cu(ctx, cost) {
             return 1;
         }
@@ -1116,15 +1215,15 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
         if !consume_cu(ctx, 1500) {
             return 1;
         }
+        if r2 > 16 {
+            ctx.regs[0] = 1;
+            return 0;
+        }
+        if hash == h.sol_try_find_pda && r2 > 15 {
+            ctx.regs[0] = 1;
+            return 0;
+        }
         let seeds_len = r2 as usize;
-        if seeds_len > 16 {
-            ctx.regs[0] = 1;
-            return 0;
-        }
-        if hash == h.sol_try_find_pda && seeds_len > 15 {
-            ctx.regs[0] = 1;
-            return 0;
-        }
         let Some(seed_hdrs) = translate_guest_slice(&ctx.regions, r1, seeds_len * 16, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1208,16 +1307,16 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
     }
 
     if hash == h.sol_set_return_data {
-        let len = r2 as usize;
-        // Exact Agave 4.x: `100 + len / 250`
-        let cost = 100i64 + (len as i64) / 250;
+        // Exact Agave 4.x: `100 + len / 250` (unsigned — never mints CUs on bit-63 lengths!)
+        let cost = 100u64.saturating_add(r2 / 250);
         if !consume_cu(ctx, cost) {
             return 1;
         }
-        if len > 1024 {
+        if r2 > 1024 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
+        let len = r2 as usize;
         let Some(data) = translate_guest_slice(&ctx.regions, r1, len, false) else {
             ctx.exit_code = ExitCode::AccessViolation as u32;
             return 1;
@@ -1232,10 +1331,10 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             return 1;
         }
         let total_len = state.return_data.1.len();
-        let copy_len = total_len.min(r2 as usize);
+        let copy_len = total_len.min(usize::try_from(r2).unwrap_or(usize::MAX));
         if copy_len > 0 {
             // Exact Agave 4.x: `(copy_len + 32) / 250`
-            if !consume_cu(ctx, ((copy_len + 32) as i64) / 250) {
+            if !consume_cu(ctx, ((copy_len as u64).saturating_add(32)) / 250) {
                 return 1;
             }
             let Some(out) = translate_guest_slice_mut(&ctx.regions, r1, copy_len) else {
@@ -1320,7 +1419,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             let accs_len = accs_len_u64 as usize;
             let data_len = data_len_u64 as usize;
             // Exact Agave 4.x translation cost: data_len / 250 + (accs_len * 34) / 250
-            let trans_cost = (data_len as i64) / 250 + ((accs_len as i64) * 34) / 250;
+            let trans_cost = (data_len as u64) / 250 + ((accs_len as u64) * 34) / 250;
             if !consume_cu(ctx, trans_cost) {
                 return 1;
             }
@@ -1384,7 +1483,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             }
             let accs_len = accs_len_u64 as usize;
             let data_len = data_len_u64 as usize;
-            let trans_cost = (data_len as i64) / 250 + ((accs_len as i64) * 34) / 250;
+            let trans_cost = (data_len as u64) / 250 + ((accs_len as u64) * 34) / 250;
             if !consume_cu(ctx, trans_cost) {
                 return 1;
             }
@@ -1470,7 +1569,7 @@ pub unsafe extern "C" fn syscall_trampoline(ctx_ptr: u64) -> u32 {
             ctx.exit_code = ExitCode::SyscallAbort as u32;
             return 1;
         }
-        if !consume_cu(ctx, ((account_infos_len as i64) * 80) / 250) {
+        if !consume_cu(ctx, (account_infos_len * 80) / 250) {
             return 1;
         }
 

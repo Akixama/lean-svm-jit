@@ -766,6 +766,33 @@ const CONTROL_OP_LUT: [u8; 256] = {
 
 const STACK_OFF_UNKNOWN: i32 = i32::MIN;
 const VN_NONE: u16 = 0xFFFF;
+const RCE_ALIAS_MIN: i32 = -32768;
+const RCE_ALIAS_MAX: i32 = 32767;
+
+/// Unified RCE alias-offset transition for `add64 dst, imm` shared identically by
+/// `find_rce_window`, `emit_sbpf_insn` (`0x07`), and `try_emit_lea_fusion` (Pattern D).
+/// Guarantees analysis and code emission agree bit-for-bit on alias liveness and range.
+#[inline(always)]
+fn rce_step_alias_add(cur: i32, delta: i32) -> i32 {
+    if cur == STACK_OFF_UNKNOWN {
+        return STACK_OFF_UNKNOWN;
+    }
+    cur.checked_add(delta)
+        .filter(|&v| (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(&v))
+        .unwrap_or(STACK_OFF_UNKNOWN)
+}
+
+/// Unified RCE alias-offset transition for `sub64 dst, imm` (`!swap_sub`) shared identically by
+/// `find_rce_window` and `emit_sbpf_insn` (`0x17`).
+#[inline(always)]
+fn rce_step_alias_sub(cur: i32, imm: i32) -> i32 {
+    if cur == STACK_OFF_UNKNOWN {
+        return STACK_OFF_UNKNOWN;
+    }
+    cur.checked_sub(imm)
+        .filter(|&v| (RCE_ALIAS_MIN..=RCE_ALIAS_MAX).contains(&v))
+        .unwrap_or(STACK_OFF_UNKNOWN)
+}
 
 /// 256-byte LUT for per-block `r10`-alias tracking (`stack_reg_off`):
 /// 0 = modifies `dst` (invalidate `stack_reg_off[dst]` immediately),
@@ -1286,8 +1313,14 @@ struct FastEmitter {
     /// - `rce_base_reg2 < 10`: `Rdx` holds `host_ptr(base1 + rce_min_off2)`
     rce_base_reg: u8,
     rce_min_off: i32,
+    rce_span: u32,
+    rce_rax_bias: i32,
+    rce_needs_write: bool,
     rce_base_reg2: u8,
     rce_min_off2: i32,
+    rce_span2: u32,
+    rce_rdx_bias: i32,
+    rce_needs_write2: bool,
     rce_end_pc: usize,
     rce_block_limit: usize,
     rce_has_bypass: bool,
@@ -1552,8 +1585,14 @@ impl FastEmitter {
             loop_pc_stream: [0xFF; 64],
             rce_base_reg: 0xFF,
             rce_min_off: 0,
+            rce_span: 0,
+            rce_rax_bias: 0,
+            rce_needs_write: false,
             rce_base_reg2: 0xFF,
             rce_min_off2: 0,
+            rce_span2: 0,
+            rce_rdx_bias: 0,
+            rce_needs_write2: false,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -1677,8 +1716,14 @@ impl FastEmitter {
             loop_pc_stream: [0xFF; 64],
             rce_base_reg: 0xFF,
             rce_min_off: 0,
+            rce_span: 0,
+            rce_rax_bias: 0,
+            rce_needs_write: false,
             rce_base_reg2: 0xFF,
             rce_min_off2: 0,
+            rce_span2: 0,
+            rce_rdx_bias: 0,
+            rce_needs_write2: false,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -1802,8 +1847,14 @@ impl FastEmitter {
             loop_pc_stream: [0xFF; 64],
             rce_base_reg: 0xFF,
             rce_min_off: 0,
+            rce_span: 0,
+            rce_rax_bias: 0,
+            rce_needs_write: false,
             rce_base_reg2: 0xFF,
             rce_min_off2: 0,
+            rce_span2: 0,
+            rce_rdx_bias: 0,
+            rce_needs_write2: false,
             rce_end_pc: 0,
             rce_block_limit: 0,
             rce_has_bypass: false,
@@ -1944,7 +1995,15 @@ impl FastEmitter {
         self.loop_fast_streams = 0;
         self.loop_fast_start_pc = 0;
         self.rce_base_reg = 0xFF;
+        self.rce_min_off = 0;
+        self.rce_span = 0;
+        self.rce_rax_bias = 0;
+        self.rce_needs_write = false;
         self.rce_base_reg2 = 0xFF;
+        self.rce_min_off2 = 0;
+        self.rce_span2 = 0;
+        self.rce_rdx_bias = 0;
+        self.rce_needs_write2 = false;
         self.rce_end_pc = 0;
         self.rce_block_limit = 0;
         self.rce_has_bypass = false;
@@ -8123,12 +8182,17 @@ fn emit_trap_hot(e: &mut FastEmitter, fault_pc: usize, trap_lbl: u32) {
 #[inline(always)]
 fn emit_udiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     e.reserve_hot(36);
-    unsafe {
+    let dz_rel8_pos = unsafe {
         e.fast_rr(1, 0x85, Reg::Rcx, Reg::Rcx); // test rcx, rcx
-        e.fast_jcc_rel8(Cond::Ne, 5);
-    }
+        let pos = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        pos
+    };
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
     e.record_fault_site();
+    let dz_skip = e.hot.len() - (dz_rel8_pos + 1);
+    assert!(dz_skip <= 127, "emit_udiv64 rel8 overflow: {dz_skip}");
+    e.hot[dz_rel8_pos] = dz_skip as u8;
     unsafe {
         e.fast_mov64_rr(Reg::Rax, dst);
         e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx); // xor edx, edx
@@ -8140,12 +8204,17 @@ fn emit_udiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
 #[inline(always)]
 fn emit_udiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     e.reserve_hot(36);
-    unsafe {
+    let dz_rel8_pos = unsafe {
         e.fast_rr(0, 0x85, Reg::Rcx, Reg::Rcx); // test ecx, ecx
-        e.fast_jcc_rel8(Cond::Ne, 5);
-    }
+        let pos = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        pos
+    };
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
     e.record_fault_site();
+    let dz_skip = e.hot.len() - (dz_rel8_pos + 1);
+    assert!(dz_skip <= 127, "emit_udiv32 rel8 overflow: {dz_skip}");
+    e.hot[dz_rel8_pos] = dz_skip as u8;
     unsafe {
         e.fast_mov32_rr(Reg::Rax, dst);
         e.fast_rr(0, 0x31, Reg::Rdx, Reg::Rdx); // xor edx, edx
@@ -8157,21 +8226,35 @@ fn emit_udiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
 #[inline(always)]
 fn emit_sdiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     e.reserve_hot(72);
-    unsafe {
+    let dz_rel8_pos = unsafe {
         e.fast_rr(1, 0x85, Reg::Rcx, Reg::Rcx); // test rcx, rcx
-        e.fast_jcc_rel8(Cond::Ne, 5);
-    }
+        let pos = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        pos
+    };
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
     e.record_fault_site();
-    unsafe {
-        e.fast_imm32(1, 0x81, 7, Reg::Rcx, -1); // cmp rcx, -1 (4B via 0x83)
-        e.fast_jcc_rel8(Cond::Ne, 20); // skip 10 + 3 + 2 + 5 = 20B
-        e.fast_mov_imm64(Reg::Rdx, 0x8000_0000_0000_0000); // 10B
-        e.fast_rr(1, 0x39, dst, Reg::Rdx); // cmp dst, rdx (3B)
-        e.fast_jcc_rel8(Cond::Ne, 5); // 2B
-    }
-    e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP); // 5B
+    let dz_skip = e.hot.len() - (dz_rel8_pos + 1);
+    assert!(dz_skip <= 127, "emit_sdiv64 dz rel8 overflow: {dz_skip}");
+    e.hot[dz_rel8_pos] = dz_skip as u8;
+    let (ov_outer_rel8_pos, ov_inner_rel8_pos) = unsafe {
+        e.fast_imm32(1, 0x81, 7, Reg::Rcx, -1); // cmp rcx, -1
+        let outer = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        e.fast_mov_imm64(Reg::Rdx, 0x8000_0000_0000_0000);
+        e.fast_rr(1, 0x39, dst, Reg::Rdx); // cmp dst, rdx
+        let inner = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        (outer, inner)
+    };
+    e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP);
     e.record_fault_site();
+    let after_ov = e.hot.len();
+    let outer_skip = after_ov - (ov_outer_rel8_pos + 1);
+    let inner_skip = after_ov - (ov_inner_rel8_pos + 1);
+    assert!(outer_skip <= 127 && inner_skip <= 127, "emit_sdiv64 ov rel8 overflow: {outer_skip}/{inner_skip}");
+    e.hot[ov_outer_rel8_pos] = outer_skip as u8;
+    e.hot[ov_inner_rel8_pos] = inner_skip as u8;
     unsafe {
         e.fast_mov64_rr(Reg::Rax, dst);
         e.put2(0x48, 0x99); // cqo
@@ -8183,20 +8266,37 @@ fn emit_sdiv64(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
 #[inline(always)]
 fn emit_sdiv32(e: &mut FastEmitter, dst: Reg, is_mod: bool) {
     e.reserve_hot(64);
-    unsafe {
-        e.fast_rr(0, 0x85, Reg::Rcx, Reg::Rcx);
-        e.fast_jcc_rel8(Cond::Ne, 5);
-    }
+    let dz_rel8_pos = unsafe {
+        e.fast_rr(0, 0x85, Reg::Rcx, Reg::Rcx); // test ecx, ecx
+        let pos = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        pos
+    };
     e.call_hot(LBL_TRAP_DIV_ZERO_RIP);
     e.record_fault_site();
-    unsafe {
-        e.fast_imm32(0, 0x81, 7, Reg::Rcx, -1); // cmp ecx, -1 (4B via 0x83)
-        e.fast_jcc_rel8(Cond::Ne, 14); // skip 7 + 2 + 5 = 14B
-        e.fast_imm32(0, 0x81, 7, dst, i32::MIN); // cmp dst32, i32::MIN (7B)
-        e.fast_jcc_rel8(Cond::Ne, 5); // 2B
-    }
-    e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP); // 5B
+    let dz_skip = e.hot.len() - (dz_rel8_pos + 1);
+    assert!(dz_skip <= 127, "emit_sdiv32 dz rel8 overflow: {dz_skip}");
+    e.hot[dz_rel8_pos] = dz_skip as u8;
+    let (ov_outer_rel8_pos, ov_inner_rel8_pos) = unsafe {
+        e.fast_imm32(0, 0x81, 7, Reg::Rcx, -1); // cmp ecx, -1
+        let outer = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        // Note: `fast_imm32` emits 6 bytes when `!canonical_encode && dst.hi1() == 0`
+        // (`r1`/`Rdi`, `r2`/`Rsi`, `r6`/`Rbx`) and 7 bytes otherwise; patching `rel8` from
+        // actual emitted offsets below guarantees exact instruction-boundary landing in all modes!
+        e.fast_imm32(0, 0x81, 7, dst, i32::MIN); // cmp dst32, i32::MIN (6B or 7B)
+        let inner = e.hot.len() + 1;
+        e.fast_jcc_rel8(Cond::Ne, 0);
+        (outer, inner)
+    };
+    e.call_hot(LBL_TRAP_DIV_OVERFLOW_RIP);
     e.record_fault_site();
+    let after_ov = e.hot.len();
+    let outer_skip = after_ov - (ov_outer_rel8_pos + 1);
+    let inner_skip = after_ov - (ov_inner_rel8_pos + 1);
+    assert!(outer_skip <= 127 && inner_skip <= 127, "emit_sdiv32 ov rel8 overflow: {outer_skip}/{inner_skip}");
+    e.hot[ov_outer_rel8_pos] = outer_skip as u8;
+    e.hot[ov_inner_rel8_pos] = inner_skip as u8;
     unsafe {
         e.fast_mov32_rr(Reg::Rax, dst);
         e.put1(0x99); // cdq
@@ -8585,8 +8685,16 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
     e.rax_fixed_slot = 0xFF;
     e.vn_kill(dst);
     if (src as usize) < 11 && e.rce_alias0[src as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias0[src as usize] - e.rce_min_off;
+        let unbiased = (disp as i64) + (e.rce_rax_bias as i64);
+        assert!(
+            unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span as i64),
+            "RCE0 load OOB invariant violation: unbiased={unbiased} width={} span={}",
+            w.bytes(),
+            e.rce_span
+        );
         unsafe {
-            e.fast_load_rax(w, xd, (off as i32) + e.rce_alias0[src as usize] - e.rce_min_off);
+            e.fast_load_rax(w, xd, disp);
         }
         if (dst as usize) < 10 {
             e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
@@ -8600,8 +8708,16 @@ fn emit_ldx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         return;
     }
     if (src as usize) < 11 && e.rce_alias1[src as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias1[src as usize] - e.rce_min_off2;
+        let unbiased = (disp as i64) + (e.rce_rdx_bias as i64);
+        assert!(
+            unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span2 as i64),
+            "RCE1 load OOB invariant violation: unbiased={unbiased} width={} span2={}",
+            w.bytes(),
+            e.rce_span2
+        );
         unsafe {
-            e.fast_load_rdx(w, xd, (off as i32) + e.rce_alias1[src as usize] - e.rce_min_off2);
+            e.fast_load_rdx(w, xd, disp);
         }
         if (dst as usize) < 10 {
             e.stack_reg_off[dst as usize] = STACK_OFF_UNKNOWN;
@@ -8723,8 +8839,17 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         return;
     }
     if (dst as usize) < 11 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off;
+        let unbiased = (disp as i64) + (e.rce_rax_bias as i64);
+        assert!(
+            e.rce_needs_write && unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span as i64),
+            "RCE0 stx invariant violation: needs_write={} unbiased={unbiased} width={} span={}",
+            e.rce_needs_write,
+            w.bytes(),
+            e.rce_span
+        );
         unsafe {
-            e.fast_store_rax(w, map_reg(src), (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off);
+            e.fast_store_rax(w, map_reg(src), disp);
         }
         e.svc_reset();
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
@@ -8733,8 +8858,17 @@ fn emit_stx(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidth,
         return;
     }
     if (dst as usize) < 11 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
+        let disp = (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2;
+        let unbiased = (disp as i64) + (e.rce_rdx_bias as i64);
+        assert!(
+            e.rce_needs_write2 && unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span2 as i64),
+            "RCE1 stx invariant violation: needs_write2={} unbiased={unbiased} width={} span2={}",
+            e.rce_needs_write2,
+            w.bytes(),
+            e.rce_span2
+        );
         unsafe {
-            e.fast_store_rdx(w, map_reg(src), (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2);
+            e.fast_store_rdx(w, map_reg(src), disp);
         }
         e.svc_reset();
         if e.rce_stack_alias_min >= e.rce_stack_alias_max {
@@ -8849,6 +8983,14 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     }
     if (dst as usize) < 11 && e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
         let disp = (off as i32) + e.rce_alias0[dst as usize] - e.rce_min_off;
+        let unbiased = (disp as i64) + (e.rce_rax_bias as i64);
+        assert!(
+            e.rce_needs_write && unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span as i64),
+            "RCE0 stimm invariant violation: needs_write={} unbiased={unbiased} width={} span={}",
+            e.rce_needs_write,
+            w.bytes(),
+            e.rce_span
+        );
         unsafe {
             if let Some(xs) = cached_src_reg {
                 e.fast_store_rax(w, xs, disp);
@@ -8864,6 +9006,14 @@ fn emit_stimm(cfg: SbpfCompileConfig, e: &mut FastEmitter, pc: usize, w: MemWidt
     }
     if (dst as usize) < 11 && e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
         let disp = (off as i32) + e.rce_alias1[dst as usize] - e.rce_min_off2;
+        let unbiased = (disp as i64) + (e.rce_rdx_bias as i64);
+        assert!(
+            e.rce_needs_write2 && unbiased >= 0 && unbiased + (w.bytes() as i64) <= (e.rce_span2 as i64),
+            "RCE1 stimm invariant violation: needs_write2={} unbiased={unbiased} width={} span2={}",
+            e.rce_needs_write2,
+            w.bytes(),
+            e.rce_span2
+        );
         unsafe {
             if let Some(xs) = cached_src_reg {
                 e.fast_store_rdx(w, xs, disp);
@@ -11027,16 +11177,10 @@ fn emit_sbpf_insn(
                             .map(|v| v.wrapping_add(imm_s as i64 as u64));
                         e.vn_add_imm(dst, dst, imm_s);
                         if e.rce_base_reg != 0xFF {
-                            if e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
-                                e.rce_alias0[dst as usize] = e.rce_alias0[dst as usize]
-                                    .checked_add(imm_s)
-                                    .unwrap_or(STACK_OFF_UNKNOWN);
-                            }
-                            if e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
-                                e.rce_alias1[dst as usize] = e.rce_alias1[dst as usize]
-                                    .checked_add(imm_s)
-                                    .unwrap_or(STACK_OFF_UNKNOWN);
-                            }
+                            e.rce_alias0[dst as usize] =
+                                rce_step_alias_add(e.rce_alias0[dst as usize], imm_s);
+                            e.rce_alias1[dst as usize] =
+                                rce_step_alias_add(e.rce_alias1[dst as usize], imm_s);
                         }
                     }
                 }
@@ -11079,16 +11223,10 @@ fn emit_sbpf_insn(
                             e.vn_kill(dst);
                         }
                         if e.rce_base_reg != 0xFF {
-                            if e.rce_alias0[dst as usize] != STACK_OFF_UNKNOWN {
-                                e.rce_alias0[dst as usize] = e.rce_alias0[dst as usize]
-                                    .checked_sub(imm_s)
-                                    .unwrap_or(STACK_OFF_UNKNOWN);
-                            }
-                            if e.rce_alias1[dst as usize] != STACK_OFF_UNKNOWN {
-                                e.rce_alias1[dst as usize] = e.rce_alias1[dst as usize]
-                                    .checked_sub(imm_s)
-                                    .unwrap_or(STACK_OFF_UNKNOWN);
-                            }
+                            e.rce_alias0[dst as usize] =
+                                rce_step_alias_sub(e.rce_alias0[dst as usize], imm_s);
+                            e.rce_alias1[dst as usize] =
+                                rce_step_alias_sub(e.rce_alias1[dst as usize], imm_s);
                         }
                     }
                 }
@@ -13869,23 +14007,10 @@ fn try_emit_lea_fusion(
         e.const_reg_val[d as usize] = e.const_reg_val[a as usize]
             .map(|v| v.wrapping_add(disp as i64 as u64));
         if e.rce_base_reg != 0xFF {
-            e.rce_alias0[d as usize] = if e.rce_alias0[a as usize] != STACK_OFF_UNKNOWN {
-                e.rce_alias0[a as usize]
-                    .checked_add(disp)
-                    .unwrap_or(STACK_OFF_UNKNOWN)
-            } else {
-                STACK_OFF_UNKNOWN
-            };
-            e.rce_alias1[d as usize] = if e.rce_alias1[a as usize] != STACK_OFF_UNKNOWN {
-                e.rce_alias1[a as usize]
-                    .checked_add(disp)
-                    .unwrap_or(STACK_OFF_UNKNOWN)
-            } else {
-                STACK_OFF_UNKNOWN
-            };
+            e.rce_alias0[d as usize] = rce_step_alias_add(e.rce_alias0[a as usize], disp);
+            e.rce_alias1[d as usize] = rce_step_alias_add(e.rce_alias1[a as usize], disp);
         }
         e.vn_add_imm(d, a, disp);
-        e.vn_sync_rce_alias(d);
         if !is_dead_rce_addr_def(cfg, text, cur + 2, end_limit, max_remaining - 2, d, e) {
             e.reserve_hot(12);
             unsafe {
@@ -14661,10 +14786,14 @@ fn find_rce_window(
                 steps += 1;
                 continue;
             }
-            // Borsh slice-cursor bypass inside 1-base RCE (up to 2 sequential bypasses): allow
-            // dereferencing newly-loaded pointers (`br` in `written_mask`, e.g. `ptr = [r2+0];
-            // val = [ptr+0]; [r2+8] = len; [r2+0] = ptr+N`) by spilling `Rax` across `LBL_MEM_*`!
-            if br < 10
+            // Borsh slice-cursor bypass inside 1-base RCE (up to 2 sequential load bypasses):
+            // allow dereferencing newly-loaded pointers (`br` in `written_mask`, e.g.
+            // `ptr = [r2+0]; val = [ptr+0]; [r2+8] = len; [r2+0] = ptr+N`) by spilling `Rax`
+            // across `LBL_MEM_R_*`. Bypassed STORES are strictly disallowed: in a read-only
+            // (`!needs_write`) RCE window a bypassed store could trigger CoW relocation of the
+            // base account while `PopReg(Rax)` restores the stale RO host pointer!
+            if !is_st
+                && br < 10
                 && base_r2 == 0xFF
                 && (bypass_cnt == 0 || (bypass_cnt == 1 && cnt0 > bypass_snap_cnt0))
                 && (written_mask & (1u16 << br)) != 0
@@ -14678,12 +14807,6 @@ fn find_rce_window(
                 bypass_snap_sa_max = stack_alias_max;
                 bypass_snap_dc = num_dirty_checks;
                 bypass_cnt += 1;
-                if is_st {
-                    // CRITICAL-2: Bypassed stores are NOT guarded by `emit_rce_stack_disjoint` and
-                    // run AFTER preheader `dirty_checks`. Completely invalidate `vn_stack` so no
-                    // post-store stack load can alias via a stale preheader `dirty_checks`!
-                    vn_stack = [(0, VN_NONE, 0, false); 8];
-                }
                 if is_ld && (ld_dst as usize) < 10 {
                     stack_off[ld_dst as usize] = STACK_OFF_UNKNOWN;
                     alias0[ld_dst as usize] = STACK_OFF_UNKNOWN;
@@ -14752,18 +14875,8 @@ fn find_rce_window(
                         .checked_add(imm_s)
                         .unwrap_or(STACK_OFF_UNKNOWN);
                 }
-                if alias0[dst as usize] != STACK_OFF_UNKNOWN {
-                    let nv = alias0[dst as usize].checked_add(imm_s);
-                    alias0[dst as usize] = nv
-                        .filter(|&v| (-32768..=32767).contains(&v))
-                        .unwrap_or(STACK_OFF_UNKNOWN);
-                }
-                if alias1[dst as usize] != STACK_OFF_UNKNOWN {
-                    let nv = alias1[dst as usize].checked_add(imm_s);
-                    alias1[dst as usize] = nv
-                        .filter(|&v| (-32768..=32767).contains(&v))
-                        .unwrap_or(STACK_OFF_UNKNOWN);
-                }
+                alias0[dst as usize] = rce_step_alias_add(alias0[dst as usize], imm_s);
+                alias1[dst as usize] = rce_step_alias_add(alias1[dst as usize], imm_s);
                 let (vid, vo) = vn_reg[dst as usize];
                 if let Some(no) = vo.checked_add(imm_s) {
                     vn_reg[dst as usize] = (vid, no);
@@ -14787,18 +14900,8 @@ fn find_rce_window(
                         .checked_sub(imm_s)
                         .unwrap_or(STACK_OFF_UNKNOWN);
                 }
-                if alias0[dst as usize] != STACK_OFF_UNKNOWN {
-                    let nv = alias0[dst as usize].checked_sub(imm_s);
-                    alias0[dst as usize] = nv
-                        .filter(|&v| (-32768..=32767).contains(&v))
-                        .unwrap_or(STACK_OFF_UNKNOWN);
-                }
-                if alias1[dst as usize] != STACK_OFF_UNKNOWN {
-                    let nv = alias1[dst as usize].checked_sub(imm_s);
-                    alias1[dst as usize] = nv
-                        .filter(|&v| (-32768..=32767).contains(&v))
-                        .unwrap_or(STACK_OFF_UNKNOWN);
-                }
+                alias0[dst as usize] = rce_step_alias_sub(alias0[dst as usize], imm_s);
+                alias1[dst as usize] = rce_step_alias_sub(alias1[dst as usize], imm_s);
                 let (vid, vo) = vn_reg[dst as usize];
                 if let Some(no) = vo.checked_sub(imm_s) {
                     vn_reg[dst as usize] = (vid, no);
@@ -15203,6 +15306,13 @@ fn try_emit_mem_rmw_fusion(
             let disp = (mo0 as i32)
                 .wrapping_add(e.rce_alias0[br0 as usize])
                 .wrapping_sub(e.rce_min_off);
+            let unbiased = (disp as i64) + (e.rce_rax_bias as i64);
+            assert!(
+                e.rce_needs_write && unbiased >= 0 && unbiased + 8 <= (e.rce_span as i64),
+                "RCE0 RMW invariant violation: needs_write={} unbiased={unbiased} span={}",
+                e.rce_needs_write,
+                e.rce_span
+            );
             (Reg::Rax, disp, None)
         } else if rce_w1
             && e.rce_base_reg2 != 0xFF
@@ -15212,6 +15322,13 @@ fn try_emit_mem_rmw_fusion(
             let disp = (mo0 as i32)
                 .wrapping_add(e.rce_alias1[br0 as usize])
                 .wrapping_sub(e.rce_min_off2);
+            let unbiased = (disp as i64) + (e.rce_rdx_bias as i64);
+            assert!(
+                e.rce_needs_write2 && unbiased >= 0 && unbiased + 8 <= (e.rce_span2 as i64),
+                "RCE1 RMW invariant violation: needs_write2={} unbiased={unbiased} span2={}",
+                e.rce_needs_write2,
+                e.rce_span2
+            );
             (Reg::Rdx, disp, None)
         } else {
             return false;
@@ -15329,7 +15446,9 @@ fn try_emit_jlt_sub_fusion(
                         | 0xc6 | 0xce | 0xd6 | 0xde | 0xe6 | 0xee | 0xf6 | 0xfe
                 )
             };
-            let is_pure_alu = (clsq == 0x07 || clsq == 0x04) && !is_div;
+            let is_pure_alu = (clsq == 0x07 || clsq == 0x04)
+                && !is_div
+                && decode_mem_meta(ver, oq, dq, sq, 0).is_none();
             if !is_pure_alu || dq >= 10 || dq == target_rd || dq == sub_src_reg {
                 break;
             }
@@ -17102,8 +17221,14 @@ fn emit_block_body(
                 e.zf_reg = None;
                 e.rce_base_reg = win.base_r;
                 e.rce_min_off = (win.min_off as i32).wrapping_add(rax_bias);
+                e.rce_span = const_span;
+                e.rce_rax_bias = rax_bias;
+                e.rce_needs_write = win.needs_write;
                 e.rce_base_reg2 = win.base_r2;
                 e.rce_min_off2 = (win.min_off2 as i32).wrapping_add(rdx_bias);
+                e.rce_span2 = const_span2_val;
+                e.rce_rdx_bias = rdx_bias;
+                e.rce_needs_write2 = win.needs_write2;
                 e.rce_end_pc = win.end_pc_excl;
                 e.rce_block_limit = limit;
                 e.rce_has_bypass = win.has_bypass;
@@ -17471,7 +17596,11 @@ fn emit_block_body(
                             f_step += fused as u32;
                             continue;
                         }
-                    } else if (op_p == 0x0f || op_p == 0x07 || op_p == 0x17) && p + 1 < win.end_pc_excl {
+                    } else if (op_p == 0x0f || op_p == 0x07 || op_p == 0x17)
+                        && p + 1 < win.end_pc_excl
+                        && e.rce_sum0.0 == VN_NONE
+                        && e.rce_sum1.0 == VN_NONE
+                    {
                         let o1 = unsafe { *text_ptr.add((p + 1) * 8) };
                         let swap_sub = cfg.version.swap_sub_imm();
                         let pair_ok = (op_p == 0x0f && (o1 == 0x07 || (o1 == 0x17 && !swap_sub)))
@@ -17598,7 +17727,15 @@ fn emit_block_body(
                     f_step += 1;
                 }
                 e.rce_base_reg = 0xFF;
+                e.rce_min_off = 0;
+                e.rce_span = 0;
+                e.rce_rax_bias = 0;
+                e.rce_needs_write = false;
                 e.rce_base_reg2 = 0xFF;
+                e.rce_min_off2 = 0;
+                e.rce_span2 = 0;
+                e.rce_rdx_bias = 0;
+                e.rce_needs_write2 = false;
                 e.rce_end_pc = 0;
                 e.rce_block_limit = 0;
                 e.rce_has_bypass = false;
@@ -17726,16 +17863,19 @@ fn emit_block_body(
                             e.call_hot(LBL_RCE_COW_RESOLVE_W);
                             if rax_bias == 0 && const_span > 1 {
                                 let span_m1 = (const_span - 1) as i32;
-                                let sub_len = if span_m1 <= 127 { 4i8 } else { 7i8 };
                                 e.reserve_hot(24);
+                                let skip_rel8_pos = e.hot.len() + 1;
                                 unsafe {
-                                    e.fast_jcc_rel8(Cond::E, sub_len + 5);
+                                    e.fast_jcc_rel8(Cond::E, 0);
                                 }
                                 e.emit_hot(X64Insn::SubImm64(Reg::Rax, span_m1));
                                 let resume_patch = (e.hot.len() + 1) as u32;
                                 unsafe {
                                     e.put1_u32(0xE9, 0);
                                 }
+                                let skip_len = e.hot.len() - (skip_rel8_pos + 1);
+                                assert!(skip_len <= 127, "RCE1 CoW rel8 overflow: {skip_len}");
+                                e.hot[skip_rel8_pos] = skip_len as u8;
                                 e.fixups_cold_to_hot.push((resume_patch, cow_base1_resume_off));
                             } else {
                                 e.reserve_hot(8);
@@ -17827,16 +17967,19 @@ fn emit_block_body(
                             e.call_hot(LBL_RCE_COW_RESOLVE_W);
                             if rdx_bias == 0 && const_span2_val > 1 {
                                 let span2_m1 = (const_span2_val - 1) as i32;
-                                let sub_len = if span2_m1 <= 127 { 4i8 } else { 7i8 };
                                 e.reserve_hot(24);
+                                let skip_rel8_pos = e.hot.len() + 1;
                                 unsafe {
-                                    e.fast_jcc_rel8(Cond::E, sub_len + 5);
+                                    e.fast_jcc_rel8(Cond::E, 0);
                                 }
                                 e.emit_hot(X64Insn::SubImm64(Reg::Rax, span2_m1));
                                 let resume_patch = (e.hot.len() + 1) as u32;
                                 unsafe {
                                     e.put1_u32(0xE9, 0);
                                 }
+                                let skip_len = e.hot.len() - (skip_rel8_pos + 1);
+                                assert!(skip_len <= 127, "RCE2 CoW rel8 overflow: {skip_len}");
+                                e.hot[skip_rel8_pos] = skip_len as u8;
                                 e.fixups_cold_to_hot.push((resume_patch, cow_base2_resume_off));
                             } else {
                                 e.reserve_hot(8);
